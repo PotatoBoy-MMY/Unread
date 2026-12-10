@@ -1,0 +1,39 @@
+# Swift / SwiftPM
+.build/
+.swiftpm/
+DerivedData/
+*.xcuserstate
+
+# macOS
+.DS_Store
+
+# 打包与本地产物
+dist/
+*.dmg
+*.app
+*.zip
+
+# Python 缓存
+__pycache__/
+*.pyc
+*.pyo
+
+# 依赖
+node_modules/
+
+# 本地工具与代理工作目录
+.claude/
+.codex/
+.superpowers/
+.workbuddy-ai/
+
+# Secret 与本地凭据
+.env
+.env.*
+!.env.example
+Credentials/
+secrets.json
+*.key
+*.pem
+*.p12
+*.pfx

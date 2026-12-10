@@ -1,0 +1,896 @@
+<!DOCTYPE html>
+<!--
+  作用：PaperReader 富文本/Markdown 块级笔记编辑器与只读预览界面（支持表格、任务列表、行内/块级公式与页码跳转）。
+  运行：由 BlockNoteWebEditorView 通过 WKWebView 加载，并与 Swift 侧双向同步 Markdown 与主题样式。
+  输入：Swift 调用注入的 Markdown 文本、配色主题参数及用户编辑操作。
+  输出：编辑后的 Markdown 内容、公式渲染预览以及 `paperreader-page://` 页码跳转事件。
+  注意事项：预览模式下仅放行安全链接协议（http/https/mailto/#/paperreader-page），禁用不安全 URL 协议。
+-->
+<html lang="zh-CN">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0">
+<style>
+  /* 配色由 Swift 侧通过 applyTheme() 注入，跟随 App 主题；
+     这里的默认值只在注入前生效，深色回退由 prefers-color-scheme 提供。 */
+  :root {
+    color-scheme: light dark;
+    --pr-bg: #FFFFFF;
+    --pr-fg: #111113;
+    --pr-fg-muted: #5C5C66;
+    --pr-accent: #141416;
+    --pr-accent-fg: #FFFFFF;
+    --pr-border: rgba(0, 0, 0, 0.14);
+    --pr-toolbar-bg: #F5F5F7;
+    --pr-btn-hover: rgba(0, 0, 0, 0.06);
+    --pr-code-bg: #FAFAFB;
+    --pr-pre-bg: #F5F5F7;
+    --pr-placeholder: #8E8E98;
+  }
+
+  @media (prefers-color-scheme: dark) {
+    :root {
+      --pr-bg: #111113;
+      --pr-fg: #F5F5F7;
+      --pr-fg-muted: #9B9BA3;
+      --pr-accent: #FAFAFA;
+      --pr-accent-fg: #0F0F11;
+      --pr-border: rgba(255, 255, 255, 0.16);
+      --pr-toolbar-bg: #18181B;
+      --pr-btn-hover: rgba(255, 255, 255, 0.08);
+      --pr-code-bg: #202126;
+      --pr-pre-bg: #111113;
+      --pr-placeholder: #6C6C75;
+    }
+  }
+
+  * { margin: 0; padding: 0; box-sizing: border-box; }
+
+  body {
+    font-family: -apple-system, BlinkMacSystemFont, "Helvetica Neue", sans-serif;
+    background: var(--pr-bg);
+    color: var(--pr-fg);
+    height: 100vh;
+    display: flex;
+    flex-direction: column;
+    overflow: hidden;
+  }
+
+  .toolbar {
+    display: flex;
+    gap: 2px;
+    padding: 6px 10px;
+    background: var(--pr-toolbar-bg);
+    border-bottom: 1px solid var(--pr-border);
+    flex-shrink: 0;
+    flex-wrap: wrap;
+    align-items: center;
+  }
+
+  .toolbar button {
+    background: none;
+    border: none;
+    color: var(--pr-fg);
+    padding: 4px 8px;
+    border-radius: 4px;
+    cursor: pointer;
+    font-size: 13px;
+    min-width: 28px;
+    height: 28px;
+    display: flex;
+    align-items: center;
+    justify-content: center;
+    transition: background 0.15s;
+  }
+
+  .toolbar button:hover { background: var(--pr-btn-hover); }
+  .toolbar button.active { background: var(--pr-accent); color: var(--pr-accent-fg); }
+  .toolbar .separator { width: 1px; height: 20px; background: var(--pr-border); margin: 0 4px; }
+
+  .editor-wrap {
+    flex: 1;
+    overflow-y: auto;
+    padding: 16px 20px;
+  }
+
+  .ProseMirror {
+    outline: none;
+    min-height: 100%;
+    font-size: 14px;
+    line-height: 1.7;
+  }
+
+  .ProseMirror p.is-editor-empty:first-child::before {
+    content: attr(data-placeholder);
+    float: left;
+    color: var(--pr-placeholder);
+    pointer-events: none;
+    height: 0;
+  }
+
+  .ProseMirror h1 { font-size: 22px; font-weight: 700; margin: 16px 0 8px; }
+  .ProseMirror h2 { font-size: 18px; font-weight: 600; margin: 14px 0 6px; }
+  .ProseMirror h3 { font-size: 16px; font-weight: 600; margin: 12px 0 4px; }
+  .ProseMirror p { margin: 4px 0; }
+  .ProseMirror ul, .ProseMirror ol { padding-left: 24px; margin: 4px 0; }
+  .ProseMirror li { margin: 2px 0; }
+  .ProseMirror blockquote {
+    border-left: 3px solid var(--pr-accent);
+    padding-left: 12px;
+    margin: 8px 0;
+    color: var(--pr-fg-muted);
+  }
+  .ProseMirror code {
+    background: var(--pr-code-bg);
+    padding: 2px 5px;
+    border-radius: 3px;
+    font-size: 13px;
+    font-family: "SF Mono", "Menlo", monospace;
+  }
+  .ProseMirror pre {
+    background: var(--pr-pre-bg);
+    border: 1px solid var(--pr-border);
+    padding: 12px;
+    border-radius: 6px;
+    overflow-x: auto;
+    margin: 8px 0;
+  }
+  .ProseMirror pre code {
+    background: none;
+    padding: 0;
+  }
+  .ProseMirror hr {
+    border: none;
+    border-top: 1px solid var(--pr-border);
+    margin: 16px 0;
+  }
+  .ProseMirror img {
+    max-width: 100%;
+    border-radius: 6px;
+    margin: 8px 0;
+  }
+  .ProseMirror a {
+    color: var(--pr-accent);
+    text-decoration: underline;
+    cursor: pointer;
+  }
+  .ProseMirror a.page-link {
+    text-decoration: none;
+    font-weight: 500;
+    padding: 1px 6px;
+    border-radius: 4px;
+    background: var(--pr-btn-hover);
+    cursor: pointer;
+  }
+
+  .math-live-preview {
+    display: none;
+    padding: 8px 14px;
+    background: var(--pr-toolbar-bg);
+    border-top: 1px solid var(--pr-border);
+    font-size: 14px;
+    overflow-x: auto;
+    align-items: center;
+    gap: 8px;
+    flex-shrink: 0;
+  }
+
+  .math-live-preview.visible {
+    display: flex;
+  }
+
+  .math-live-label {
+    font-size: 11px;
+    font-weight: 600;
+    color: var(--pr-fg-muted);
+    white-space: nowrap;
+  }
+
+  .preview-wrap {
+    flex: 1;
+    overflow-y: auto;
+    padding: 18px 22px;
+    font-size: 14px;
+    line-height: 1.7;
+    display: none;
+  }
+
+  .preview-wrap h1 { font-size: 22px; font-weight: 700; margin: 14px 0 8px; }
+  .preview-wrap h2 { font-size: 18px; font-weight: 600; margin: 12px 0 6px; }
+  .preview-wrap h3 { font-size: 16px; font-weight: 600; margin: 10px 0 4px; }
+  .preview-wrap p { margin: 6px 0; }
+  .preview-wrap blockquote {
+    border-left: 3px solid var(--pr-accent);
+    padding-left: 12px;
+    margin: 8px 0;
+    color: var(--pr-fg-muted);
+  }
+  .preview-wrap pre {
+    background: var(--pr-pre-bg);
+    border: 1px solid var(--pr-border);
+    padding: 10px 12px;
+    border-radius: 6px;
+    overflow-x: auto;
+    margin: 8px 0;
+  }
+  .preview-wrap code {
+    background: var(--pr-code-bg);
+    padding: 2px 5px;
+    border-radius: 3px;
+    font-family: "SF Mono", "Menlo", monospace;
+    font-size: 13px;
+  }
+  .preview-wrap pre code { background: none; padding: 0; }
+  .preview-wrap table {
+    width: 100%;
+    border-collapse: collapse;
+    margin: 10px 0;
+    font-size: 13px;
+  }
+  .preview-wrap th, .preview-wrap td {
+    border: 1px solid var(--pr-border);
+    padding: 6px 10px;
+    text-align: left;
+  }
+  .preview-wrap th {
+    background: var(--pr-toolbar-bg);
+    font-weight: 600;
+  }
+  .preview-wrap ul, .preview-wrap ol { padding-left: 22px; margin: 6px 0; }
+  .preview-wrap .task-item { list-style: none; margin-left: -16px; display: flex; gap: 6px; align-items: baseline; }
+  .preview-wrap .math-block {
+    margin: 10px 0;
+    padding: 10px 14px;
+    background: var(--pr-pre-bg);
+    border: 1px solid var(--pr-border);
+    border-radius: 6px;
+    overflow-x: auto;
+    text-align: center;
+  }
+  .preview-wrap a.page-link {
+    color: var(--pr-accent);
+    text-decoration: none;
+    font-weight: 500;
+    padding: 1px 6px;
+    border-radius: 4px;
+    background: var(--pr-btn-hover);
+    cursor: pointer;
+  }
+  .preview-wrap img { max-width: 100%; border-radius: 6px; margin: 8px 0; }
+</style>
+</head>
+<body>
+
+<div class="toolbar" id="toolbar">
+  <button data-action="heading1" title="标题 1">H1</button>
+  <button data-action="heading2" title="标题 2">H2</button>
+  <button data-action="heading3" title="标题 3">H3</button>
+  <div class="separator"></div>
+  <button data-action="bold" title="粗体"><b>B</b></button>
+  <button data-action="italic" title="斜体"><i>I</i></button>
+  <button data-action="strike" title="删除线"><s>S</s></button>
+  <div class="separator"></div>
+  <button data-action="bulletList" title="无序列表">&#8226;</button>
+  <button data-action="orderedList" title="有序列表">1.</button>
+  <button data-action="taskList" title="待办事项">&#9745;</button>
+  <button data-action="blockquote" title="引用">&#8220;</button>
+  <button data-action="codeBlock" title="代码块">&lt;/&gt;</button>
+  <button data-action="horizontalRule" title="分割线">&mdash;</button>
+  <div class="separator"></div>
+  <button data-action="table" title="插入 Markdown 表格">表格</button>
+  <button data-action="inlineMath" title="插入行内公式">$</button>
+  <button data-action="blockMath" title="插入块级公式">$$</button>
+  <button data-action="image" title="插入图片">&#128247;</button>
+  <div class="separator"></div>
+  <button data-action="togglePreview" title="预览公式、表格与页码跳转" id="previewToggleBtn">预览排版</button>
+</div>
+
+<div class="editor-wrap" id="editorWrap">
+  <div id="editor"></div>
+</div>
+<div class="preview-wrap" id="markdownPreview"></div>
+<div class="math-live-preview" id="mathLivePreview">
+  <span class="math-live-label">公式预览</span>
+  <span id="mathLiveContent"></span>
+</div>
+
+<script src="tiptap-bundle.min.js"></script>
+<script>
+const { Editor, StarterKit, Image, Markdown } = window.TiptapEditor
+
+let isSettingContent = false
+let isPreviewMode = false
+
+// 注册自定义 Link Mark，使 [第 N 页](paperreader-page://N) 与外部安全链接在默认编辑模式下即可点击且保存不丢失
+const LinkMark = (() => {
+  try {
+    const starterExts = StarterKit.config?.addExtensions?.call({ options: {} }) || []
+    const sampleMark = starterExts.find(ext => ext && ext.type === 'mark' && ext.constructor && typeof ext.constructor.create === 'function')
+    if (!sampleMark) return null
+    return sampleMark.constructor.create({
+      name: 'link',
+      priority: 1000,
+      inclusive: false,
+      addAttributes() {
+        return {
+          href: { default: null },
+          title: { default: null },
+        }
+      },
+      parseHTML() {
+        return [{ tag: 'a[href]' }]
+      },
+      renderHTML({ HTMLAttributes }) {
+        const rawHref = String(HTMLAttributes.href || '').trim()
+        const isPageLink = rawHref.startsWith('paperreader-page://')
+        const isSafeHref = isPageLink || /^(https?:\/\/|mailto:|#)/i.test(rawHref)
+        if (!isSafeHref) {
+          return ['span', {}, 0]
+        }
+        const attrs = { href: rawHref }
+        if (HTMLAttributes.title) attrs.title = HTMLAttributes.title
+        if (isPageLink) {
+          const page = parseInt(rawHref.replace('paperreader-page://', ''), 10)
+          attrs.class = 'page-link'
+          if (!Number.isNaN(page) && page > 0) {
+            attrs['data-jump-page'] = String(page)
+          }
+        } else {
+          attrs.rel = 'noopener noreferrer'
+        }
+        return ['a', attrs, 0]
+      },
+    })
+  } catch {
+    return null
+  }
+})()
+
+// 还原 tiptap-markdown 对纯文本待办事项与 Markdown 表格分隔符的转义，保证预览与导出一致
+function cleanSerializedMarkdown(md) {
+  if (!md) return ''
+  return String(md)
+    .split('\n')
+    .map(line => {
+      let next = line.replace(/^(\s*)\\-\s+\\\[([ xX])\\\]/, '$1- [$2]')
+      if (/^\s*\\\|/.test(next) && next.includes('\\|')) {
+        next = next.replace(/\\\|/g, '|')
+      }
+      return next
+    })
+    .join('\n')
+}
+
+const editorExtensions = [
+  StarterKit.configure({
+    heading: { levels: [1, 2, 3] },
+  }),
+  Image.configure({ inline: false, allowBase64: true }),
+  Markdown.configure({
+    html: true,
+    transformPastedText: true,
+    transformCopiedText: true,
+  }),
+]
+if (LinkMark) {
+  editorExtensions.splice(1, 0, LinkMark)
+}
+
+const editor = new Editor({
+  element: document.getElementById('editor'),
+  extensions: editorExtensions,
+  content: '',
+  editorProps: {
+    attributes: {
+      'data-placeholder': '开始输入...',
+    },
+  },
+  onUpdate: ({ editor }) => {
+    updateLiveMathPreview()
+    if (isSettingContent) return
+    const md = cleanSerializedMarkdown(editor.storage.markdown.getMarkdown())
+    window.webkit.messageHandlers.contentChange.postMessage({ markdown: md })
+  },
+  onSelectionUpdate: () => {
+    updateToolbarState()
+    updateLiveMathPreview()
+  },
+})
+
+function escapeHtml(str) {
+  return String(str)
+    .replace(/&/g, '&amp;')
+    .replace(/</g, '&lt;')
+    .replace(/>/g, '&gt;')
+    .replace(/"/g, '&quot;')
+    .replace(/'/g, '&#39;')
+}
+
+const MATH_SYMBOLS = {
+  alpha: 'α', beta: 'β', gamma: 'γ', delta: 'δ', epsilon: 'ε', varepsilon: 'ε',
+  zeta: 'ζ', eta: 'η', theta: 'θ', iota: 'ι', kappa: 'κ', lambda: 'λ',
+  mu: 'μ', nu: 'ν', xi: 'ξ', pi: 'π', rho: 'ρ', sigma: 'σ', tau: 'τ',
+  upsilon: 'υ', phi: 'φ', varphi: 'ϕ', chi: 'χ', psi: 'ψ', omega: 'ω',
+  Gamma: 'Γ', Delta: 'Δ', Theta: 'Θ', Lambda: 'Λ', Xi: 'Ξ', Pi: 'Π',
+  Sigma: 'Σ', Phi: 'Φ', Psi: 'Ψ', Omega: 'Ω',
+  times: '×', div: '÷', cdot: '·', pm: '±', mp: '∓',
+  leq: '≤', le: '≤', geq: '≥', ge: '≥', neq: '≠', ne: '≠', approx: '≈', equiv: '≡',
+  in: '∈', notin: '∉', subset: '⊂', subseteq: '⊆', cup: '∪', cap: '∩',
+  forall: '∀', exists: '∃', to: '→', rightarrow: '→', leftarrow: '←',
+  Rightarrow: '⇒', Leftarrow: '⇐', Leftrightarrow: '⇔', mapsto: '↦',
+  partial: '∂', nabla: '∇', infty: '∞', sum: '∑', prod: '∏', int: '∫',
+  cdots: '⋯', ldots: '…', dots: '…', langle: '⟨', rangle: '⟩'
+}
+
+function latexToMathMLInner(tex) {
+  let i = 0
+  function skipWs() {
+    while (i < tex.length && /\s/.test(tex[i])) i++
+  }
+  function readBrace() {
+    skipWs()
+    if (tex[i] !== '{') return readAtom()
+    i++
+    const nodes = parseSeq('}')
+    if (tex[i] === '}') i++
+    return '<mrow>' + nodes + '</mrow>'
+  }
+  function readAtom() {
+    skipWs()
+    if (i >= tex.length) return ''
+    if (tex[i] === '{') return readBrace()
+    if (tex[i] === '\\') {
+      i++
+      if (i >= tex.length) return ''
+      if (!/[A-Za-z]/.test(tex[i])) {
+        const ch = tex[i++]
+        if (ch === '\\') return '<mo linebreak="newline"></mo>'
+        if (ch === ',' || ch === ';') return '<mspace width="0.2em"/>'
+        return '<mo>' + escapeHtml(ch) + '</mo>'
+      }
+      let cmd = ''
+      while (i < tex.length && /[A-Za-z]/.test(tex[i])) cmd += tex[i++]
+      if (cmd === 'frac' || cmd === 'dfrac' || cmd === 'tfrac') {
+        return '<mfrac>' + readBrace() + readBrace() + '</mfrac>'
+      }
+      if (cmd === 'sqrt') {
+        skipWs()
+        if (tex[i] === '[') {
+          i++
+          let idx = ''
+          while (i < tex.length && tex[i] !== ']') idx += tex[i++]
+          if (tex[i] === ']') i++
+          return '<mroot>' + readBrace() + '<mrow>' + latexToMathMLInner(idx) + '</mrow></mroot>'
+        }
+        return '<msqrt>' + readBrace() + '</msqrt>'
+      }
+      if (cmd === 'text' || cmd === 'mathrm' || cmd === 'operatorname') {
+        skipWs()
+        if (tex[i] === '{') {
+          i++
+          let depth = 1, raw = ''
+          while (i < tex.length && depth > 0) {
+            const c = tex[i++]
+            if (c === '{') depth++
+            else if (c === '}') { depth--; if (depth === 0) break }
+            raw += c
+          }
+          return '<mtext>' + escapeHtml(raw) + '</mtext>'
+        }
+        return '<mi>' + escapeHtml(cmd) + '</mi>'
+      }
+      if (cmd === 'left' || cmd === 'right') {
+        skipWs()
+        let d = tex[i] || ''
+        if (d === '\\') { i++; d = tex[i++] || '' }
+        else if (d) { i++ }
+        return d === '.' ? '' : '<mo>' + escapeHtml(d) + '</mo>'
+      }
+      if (cmd === 'begin') {
+        skipWs()
+        let env = ''
+        if (tex[i] === '{') {
+          i++
+          while (i < tex.length && tex[i] !== '}') env += tex[i++]
+          if (tex[i] === '}') i++
+        }
+        const endMark = '\\end{' + env + '}'
+        const endPos = tex.indexOf(endMark, i)
+        const body = endPos >= 0 ? tex.slice(i, endPos) : tex.slice(i)
+        i = endPos >= 0 ? endPos + endMark.length : tex.length
+        const rows = body.split('\\\\').filter(r => r.trim().length > 0)
+        const mrows = rows.map(r => '<mtr>' + r.split('&').map(c => '<mtd>' + latexToMathMLInner(c.trim()) + '</mtd>').join('') + '</mtr>').join('')
+        const lp = env === 'pmatrix' ? '(' : env === 'bmatrix' ? '[' : env === 'cases' ? '{' : ''
+        const rp = env === 'pmatrix' ? ')' : env === 'bmatrix' ? ']' : ''
+        return (lp ? '<mo>' + lp + '</mo>' : '') + '<mtable>' + mrows + '</mtable>' + (rp ? '<mo>' + rp + '</mo>' : '')
+      }
+      if (MATH_SYMBOLS[cmd]) return '<mo>' + escapeHtml(MATH_SYMBOLS[cmd]) + '</mo>'
+      return '<mi>' + escapeHtml(cmd) + '</mi>'
+    }
+    const ch = tex[i++]
+    if (/[0-9.]/.test(ch)) return '<mn>' + ch + '</mn>'
+    if (/[A-Za-z]/.test(ch)) return '<mi>' + ch + '</mi>'
+    return '<mo>' + escapeHtml(ch) + '</mo>'
+  }
+  function parseSeq(stopChar) {
+    const items = []
+    while (i < tex.length) {
+      skipWs()
+      if (i >= tex.length || (stopChar && tex[i] === stopChar)) break
+      if (tex[i] === '^' || tex[i] === '_') {
+        const base = items.pop() || '<mrow/>'
+        let sup = null, sub = null
+        while (i < tex.length && (tex[i] === '^' || tex[i] === '_')) {
+          const kind = tex[i++]
+          const arg = readAtom()
+          if (kind === '^') sup = arg; else sub = arg
+        }
+        if (sup && sub) items.push('<msubsup>' + base + sub + sup + '</msubsup>')
+        else if (sup) items.push('<msup>' + base + sup + '</msup>')
+        else if (sub) items.push('<msub>' + base + sub + '</msub>')
+        continue
+      }
+      items.push(readAtom())
+    }
+    return items.join('')
+  }
+  return parseSeq(null)
+}
+
+function renderLatexToMathML(tex, displayMode) {
+  const inner = latexToMathMLInner(tex.trim())
+  return '<math xmlns="http://www.w3.org/1998/Math/MathML" display="' + (displayMode ? 'block' : 'inline') + '">' + inner + '</math>'
+}
+
+function updateLiveMathPreview() {
+  const bar = document.getElementById('mathLivePreview')
+  const content = document.getElementById('mathLiveContent')
+  if (isPreviewMode) {
+    bar.classList.remove('visible')
+    return
+  }
+  const { $from } = editor.state.selection
+  const lineText = $from.parent.textContent || ''
+  const offset = $from.parentOffset
+  const regex = /\$\$([\s\S]+?)\$\$|\$([^\n$]+?)\$|\\\(([^\n]+?)\\\)/g
+  let matched = null
+  let m
+  while ((m = regex.exec(lineText)) !== null) {
+    if (offset >= m.index && offset <= m.index + m[0].length) {
+      matched = { tex: m[1] || m[2] || m[3], display: Boolean(m[1]) }
+      break
+    }
+  }
+  if (matched && matched.tex.trim()) {
+    content.innerHTML = renderLatexToMathML(matched.tex, matched.display)
+    bar.classList.add('visible')
+  } else {
+    bar.classList.remove('visible')
+    content.innerHTML = ''
+  }
+}
+
+function formatInlineMarkdownHtml(raw) {
+  let out = ''
+  let plainBuffer = ''
+  let idx = 0
+  const flushPlain = () => {
+    if (plainBuffer) {
+      out += formatInlineTextOnly(plainBuffer)
+      plainBuffer = ''
+    }
+  }
+  while (idx < raw.length) {
+    if (raw[idx] === '$' && raw[idx + 1] !== '$') {
+      const end = raw.indexOf('$', idx + 1)
+      if (end > idx + 1 && !raw.slice(idx + 1, end).includes('\n')) {
+        flushPlain()
+        out += renderLatexToMathML(raw.slice(idx + 1, end), false)
+        idx = end + 1
+        continue
+      }
+    }
+    if (raw.slice(idx, idx + 2) === '\\(') {
+      const end = raw.indexOf('\\)', idx + 2)
+      if (end > idx + 2) {
+        flushPlain()
+        out += renderLatexToMathML(raw.slice(idx + 2, end), false)
+        idx = end + 2
+        continue
+      }
+    }
+    if (raw[idx] === '[') {
+      const linkMatch = /^\[([^\]]+)\]\(([^)]+)\)/.exec(raw.slice(idx))
+      if (linkMatch) {
+        flushPlain()
+        const label = formatInlineTextOnly(linkMatch[1])
+        const href = linkMatch[2].trim()
+        if (href.startsWith('paperreader-page://')) {
+          const page = parseInt(href.replace('paperreader-page://', ''), 10)
+          if (!Number.isNaN(page) && page > 0) {
+            out += '<a class="page-link" href="#" data-jump-page="' + page + '">' + label + '</a>'
+            idx += linkMatch[0].length
+            continue
+          }
+        }
+        if (/^(https?:\/\/|mailto:|#)/i.test(href)) {
+          out += '<a href="' + escapeHtml(href) + '" rel="noopener noreferrer">' + label + '</a>'
+        } else {
+          out += escapeHtml(linkMatch[0])
+        }
+        idx += linkMatch[0].length
+        continue
+      }
+    }
+    if (raw[idx] === '`') {
+      const end = raw.indexOf('`', idx + 1)
+      if (end > idx) {
+        flushPlain()
+        out += '<code>' + escapeHtml(raw.slice(idx + 1, end)) + '</code>'
+        idx = end + 1
+        continue
+      }
+    }
+    plainBuffer += raw[idx]
+    idx++
+  }
+  flushPlain()
+  return out
+}
+
+function formatInlineTextOnly(text) {
+  let s = escapeHtml(text)
+  s = s.replace(/\*\*(.+?)\*\*/g, '<strong>$1</strong>')
+  s = s.replace(/\*(.+?)\*/g, '<em>$1</em>')
+  s = s.replace(/~~(.+?)~~/g, '<del>$1</del>')
+  return s
+}
+
+function renderMarkdownPreview(md) {
+  const lines = String(md || '').replace(/\r\n/g, '\n').split('\n')
+  const html = []
+  let i = 0
+  while (i < lines.length) {
+    const trimmed = lines[i].trim()
+    if (!trimmed) { i++; continue }
+    if (trimmed.startsWith('```')) {
+      const code = []
+      i++
+      while (i < lines.length && !lines[i].trim().startsWith('```')) {
+        code.push(escapeHtml(lines[i]))
+        i++
+      }
+      i++
+      html.push('<pre><code>' + code.join('\n') + '</code></pre>')
+      continue
+    }
+    if (trimmed.startsWith('$$')) {
+      if (trimmed.endsWith('$$') && trimmed.length > 4) {
+        html.push('<div class="math-block">' + renderLatexToMathML(trimmed.slice(2, -2), true) + '</div>')
+        i++
+        continue
+      }
+      const mathLines = [trimmed.slice(2)]
+      i++
+      while (i < lines.length && !lines[i].trim().includes('$$')) {
+        mathLines.push(lines[i])
+        i++
+      }
+      if (i < lines.length) {
+        const endLine = lines[i].trim()
+        const pos = endLine.indexOf('$$')
+        if (pos > 0) mathLines.push(endLine.slice(0, pos))
+        i++
+      }
+      html.push('<div class="math-block">' + renderLatexToMathML(mathLines.join('\n'), true) + '</div>')
+      continue
+    }
+    if (trimmed.includes('|') && i + 1 < lines.length && /^\|?[\s:|-]+\|/.test(lines[i + 1].trim()) && lines[i + 1].includes('-')) {
+      const splitRow = (line) => line.trim().replace(/^\|/, '').replace(/\|$/, '').split('|').map(c => c.trim())
+      const headers = splitRow(trimmed)
+      i += 2
+      const rows = []
+      while (i < lines.length && lines[i].trim().includes('|')) {
+        rows.push(splitRow(lines[i]))
+        i++
+      }
+      const thead = '<thead><tr>' + headers.map(h => '<th>' + formatInlineMarkdownHtml(h) + '</th>').join('') + '</tr></thead>'
+      const tbody = '<tbody>' + rows.map(r => '<tr>' + headers.map((_, col) => '<td>' + formatInlineMarkdownHtml(r[col] || '') + '</td>').join('') + '</tr>').join('') + '</tbody>'
+      html.push('<table>' + thead + tbody + '</table>')
+      continue
+    }
+    const imgMatch = /^!\[([^\]]*)\]\(([^)]+)\)$/.exec(trimmed)
+    if (imgMatch && (imgMatch[2].startsWith('data:image/') || imgMatch[2].startsWith('https://') || imgMatch[2].startsWith('http://'))) {
+      html.push('<img src="' + escapeHtml(imgMatch[2]) + '" alt="' + escapeHtml(imgMatch[1]) + '">')
+      i++
+      continue
+    }
+    const hMatch = /^(#{1,3})\s+(.*)$/.exec(trimmed)
+    if (hMatch) {
+      const level = hMatch[1].length
+      html.push('<h' + level + '>' + formatInlineMarkdownHtml(hMatch[2]) + '</h' + level + '>')
+      i++
+      continue
+    }
+    if (/^[-*]\s+\[( |x|X)\]\s+/.test(trimmed)) {
+      html.push('<ul>')
+      while (i < lines.length) {
+        const tm = /^[-*]\s+\[( |x|X)\]\s+(.*)$/.exec(lines[i].trim())
+        if (!tm) break
+        const checked = tm[1].toLowerCase() === 'x'
+        html.push('<li class="task-item"><input type="checkbox" disabled ' + (checked ? 'checked' : '') + '><span>' + formatInlineMarkdownHtml(tm[2]) + '</span></li>')
+        i++
+      }
+      html.push('</ul>')
+      continue
+    }
+    if (/^[-*]\s+/.test(trimmed)) {
+      html.push('<ul>')
+      while (i < lines.length) {
+        const currentTrimmed = lines[i].trim()
+        if (/^[-*]\s+\[( |x|X)\]\s+/.test(currentTrimmed)) break
+        const ulMatch = /^[-*]\s+(.*)$/.exec(currentTrimmed)
+        if (!ulMatch) break
+        html.push('<li>' + formatInlineMarkdownHtml(ulMatch[1]) + '</li>')
+        i++
+      }
+      html.push('</ul>')
+      continue
+    }
+    if (/^\d+\.\s+/.test(trimmed)) {
+      html.push('<ol>')
+      while (i < lines.length) {
+        const olMatch = /^\d+\.\s+(.*)$/.exec(lines[i].trim())
+        if (!olMatch) break
+        html.push('<li>' + formatInlineMarkdownHtml(olMatch[1]) + '</li>')
+        i++
+      }
+      html.push('</ol>')
+      continue
+    }
+    if (trimmed.startsWith('>')) {
+      html.push('<blockquote>' + formatInlineMarkdownHtml(trimmed.slice(1).trim()) + '</blockquote>')
+      i++
+      continue
+    }
+    html.push('<p>' + formatInlineMarkdownHtml(trimmed) + '</p>')
+    i++
+  }
+  return html.join('\n')
+}
+
+function togglePreviewMode() {
+  isPreviewMode = !isPreviewMode
+  const editorWrap = document.getElementById('editorWrap')
+  const preview = document.getElementById('markdownPreview')
+  const btn = document.getElementById('previewToggleBtn')
+  if (isPreviewMode) {
+    preview.innerHTML = renderMarkdownPreview(cleanSerializedMarkdown(editor.storage.markdown.getMarkdown()))
+    editorWrap.style.display = 'none'
+    preview.style.display = 'block'
+    btn.classList.add('active')
+  } else {
+    preview.style.display = 'none'
+    editorWrap.style.display = 'block'
+    btn.classList.remove('active')
+  }
+  updateLiveMathPreview()
+}
+
+document.addEventListener('click', (e) => {
+  const link = e.target.closest('a[data-jump-page], a[href^="paperreader-page://"]')
+  if (!link) return
+  e.preventDefault()
+  const rawPage = link.dataset.jumpPage || link.getAttribute('href').replace('paperreader-page://', '')
+  const page = parseInt(rawPage, 10)
+  if (!Number.isNaN(page) && page > 0) {
+    window.webkit.messageHandlers.jumpToPage.postMessage({ page })
+  }
+})
+
+// 工具栏按钮点击
+document.getElementById('toolbar').addEventListener('click', (e) => {
+  const btn = e.target.closest('button[data-action]')
+  if (!btn) return
+  const action = btn.dataset.action
+  if (action === 'togglePreview') {
+    togglePreviewMode()
+    return
+  }
+  if (isPreviewMode) togglePreviewMode()
+
+  switch (action) {
+    case 'heading1': editor.chain().focus().toggleHeading({ level: 1 }).run(); break
+    case 'heading2': editor.chain().focus().toggleHeading({ level: 2 }).run(); break
+    case 'heading3': editor.chain().focus().toggleHeading({ level: 3 }).run(); break
+    case 'bold': editor.chain().focus().toggleBold().run(); break
+    case 'italic': editor.chain().focus().toggleItalic().run(); break
+    case 'strike': editor.chain().focus().toggleStrike().run(); break
+    case 'bulletList': editor.chain().focus().toggleBulletList().run(); break
+    case 'orderedList': editor.chain().focus().toggleOrderedList().run(); break
+    case 'taskList': editor.chain().focus().insertContent('- [ ] 待办事项').run(); break
+    case 'blockquote': editor.chain().focus().toggleBlockquote().run(); break
+    case 'codeBlock': editor.chain().focus().toggleCodeBlock().run(); break
+    case 'horizontalRule': editor.chain().focus().setHorizontalRule().run(); break
+    case 'table':
+      editor.chain().focus().insertContent('\n| 列1 | 列2 |\n| --- | --- |\n| 内容 | 内容 |\n').run()
+      break
+    case 'inlineMath':
+      editor.chain().focus().insertContent('$E = mc^2$').run()
+      break
+    case 'blockMath':
+      editor.chain().focus().insertContent('\n$$\n\\sum_{i=1}^{n} x_i\n$$\n').run()
+      break
+    case 'image':
+      window.webkit.messageHandlers.requestImage.postMessage({})
+      break
+  }
+  updateToolbarState()
+  updateLiveMathPreview()
+})
+
+// 更新工具栏按钮状态
+function updateToolbarState() {
+  document.querySelectorAll('#toolbar button[data-action]').forEach(btn => {
+    const action = btn.dataset.action
+    if (action === 'togglePreview') {
+      btn.classList.toggle('active', isPreviewMode)
+      return
+    }
+    let active = false
+    switch (action) {
+      case 'heading1': active = editor.isActive('heading', { level: 1 }); break
+      case 'heading2': active = editor.isActive('heading', { level: 2 }); break
+      case 'heading3': active = editor.isActive('heading', { level: 3 }); break
+      case 'bold': active = editor.isActive('bold'); break
+      case 'italic': active = editor.isActive('italic'); break
+      case 'strike': active = editor.isActive('strike'); break
+      case 'bulletList': active = editor.isActive('bulletList'); break
+      case 'orderedList': active = editor.isActive('orderedList'); break
+      case 'blockquote': active = editor.isActive('blockquote'); break
+      case 'codeBlock': active = editor.isActive('codeBlock'); break
+    }
+    btn.classList.toggle('active', active)
+  })
+}
+
+// Swift → JS: 注入主题配色（CSS 变量）
+window.applyTheme = function(vars) {
+  if (!vars || typeof vars !== 'object') return
+  const root = document.documentElement
+  Object.keys(vars).forEach(function(name) {
+    root.style.setProperty(name, vars[name])
+  })
+}
+
+// Swift → JS: 加载 Markdown 内容
+window.loadMarkdown = function(md) {
+  isSettingContent = true
+  editor.commands.setContent(md)
+  isSettingContent = false
+  if (isPreviewMode) {
+    document.getElementById('markdownPreview').innerHTML = renderMarkdownPreview(cleanSerializedMarkdown(editor.storage.markdown.getMarkdown()))
+  }
+  updateLiveMathPreview()
+}
+
+// Swift → JS: 获取当前 Markdown 内容
+window.getMarkdown = function() {
+  return cleanSerializedMarkdown(editor.storage.markdown.getMarkdown())
+}
+
+// Swift → JS: 插入图片
+window.insertImage = function(url) {
+  editor.chain().focus().setImage({ src: url }).run()
+}
+
+// Swift → JS: 聚焦编辑器
+window.focusEditor = function() {
+  editor.commands.focus()
+}
+
+// 通知 Swift 编辑器已就绪
+window.webkit.messageHandlers.editorReady.postMessage({})
+</script>
+</body>
+</html>

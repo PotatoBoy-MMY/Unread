@@ -1,0 +1,121 @@
+:root {
+  color-scheme: light dark;
+  font-family: -apple-system, BlinkMacSystemFont, "SF Pro Text", "Segoe UI", sans-serif;
+  background: #f7f7f4;
+  color: #202124;
+}
+
+body {
+  width: 320px;
+  margin: 0;
+  background: #f7f7f4;
+}
+
+main {
+  padding: 16px;
+}
+
+header {
+  display: grid;
+  gap: 4px;
+  margin-bottom: 14px;
+}
+
+h1 {
+  margin: 0;
+  font-size: 18px;
+  line-height: 1.25;
+  font-weight: 700;
+}
+
+p {
+  margin: 0;
+  color: #626764;
+  font-size: 13px;
+  line-height: 1.45;
+}
+
+#paper-preview {
+  display: grid;
+  gap: 5px;
+  padding: 12px;
+  border: 1px solid #dadbd4;
+  border-radius: 8px;
+  background: #ffffff;
+  margin-bottom: 12px;
+}
+
+.label {
+  color: #70746f;
+  font-size: 12px;
+}
+
+.title {
+  color: #202124;
+  font-size: 14px;
+  font-weight: 650;
+  line-height: 1.35;
+  overflow-wrap: anywhere;
+}
+
+.url {
+  color: #626764;
+  font-size: 12px;
+  line-height: 1.35;
+  overflow-wrap: anywhere;
+}
+
+button {
+  width: 100%;
+  height: 36px;
+  border: 0;
+  border-radius: 8px;
+  background: #1d5f54;
+  color: #ffffff;
+  font-size: 14px;
+  font-weight: 650;
+  cursor: pointer;
+}
+
+button:disabled {
+  background: #b6b9b3;
+  cursor: default;
+}
+
+#message {
+  min-height: 18px;
+  margin-top: 10px;
+}
+
+@media (prefers-color-scheme: dark) {
+  :root,
+  body {
+    background: #1d1f1d;
+    color: #f1f2ed;
+  }
+
+  p,
+  .label,
+  .url {
+    color: #b6bab2;
+  }
+
+  #paper-preview {
+    background: #252824;
+    border-color: #3a3f39;
+  }
+
+  .title {
+    color: #f1f2ed;
+  }
+
+  button {
+    background: #46a08f;
+    color: #0f1714;
+  }
+
+  button:disabled {
+    background: #555a54;
+    color: #c8cbc4;
+  }
+}

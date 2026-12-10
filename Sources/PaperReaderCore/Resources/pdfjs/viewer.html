@@ -1,0 +1,343 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>PaperReader PDF.js Viewer</title>
+  <link rel="stylesheet" href="./web/pdf_viewer.css">
+  <style>
+    :root {
+      --paper-bg: #262a33;
+      --paper-fg: #e0e4ec;
+      --paper-canvas-bg: #1c1f26;
+      --scanned-dark-filter: invert(1) hue-rotate(180deg) saturate(0.85) contrast(0.92);
+    }
+
+    html,
+    body {
+      width: 100%;
+      height: 100%;
+      margin: 0;
+      overflow: hidden;
+      background: var(--paper-canvas-bg);
+      color: var(--paper-fg);
+    }
+
+    #viewerContainer {
+      position: absolute;
+      inset: 0;
+      overflow: auto;
+      background: var(--paper-canvas-bg);
+    }
+
+    #viewer.pdfViewer {
+      padding: 18px 0 28px;
+    }
+
+    #viewer.pdfViewer .page {
+      margin: 0 auto 18px;
+      border: 0;
+      background: var(--paper-bg);
+      box-shadow: none;
+    }
+
+    #viewer.pdfViewer .canvasWrapper {
+      background: var(--paper-bg);
+    }
+
+    #viewer.pdfViewer .page.paperReaderScannedDarkPage .canvasWrapper > canvas {
+      filter: invert(1) hue-rotate(180deg) saturate(0.85) contrast(0.92);
+    }
+
+    html[data-custom-scanned-filter="1"] #viewer.pdfViewer .page.paperReaderScannedDarkPage .canvasWrapper > canvas {
+      filter: var(--scanned-dark-filter);
+    }
+
+    #viewer.pdfViewer .page.paperReaderScannedLightPage .canvasWrapper {
+      position: relative;
+    }
+
+    #viewer.pdfViewer .page.paperReaderScannedLightPage .canvasWrapper::after {
+      content: "";
+      position: absolute;
+      inset: 0;
+      background: var(--paper-bg);
+      mix-blend-mode: multiply;
+      pointer-events: none;
+    }
+
+    .textLayer {
+      opacity: 1;
+      mix-blend-mode: normal;
+    }
+
+    .textLayer ::selection {
+      background: rgba(255, 255, 255, 0.24);
+    }
+
+    html[data-paper-polarity="light"] .textLayer ::selection {
+      background: rgba(38, 108, 214, 0.24);
+    }
+
+    .annotationLayer .linkAnnotation > a:hover {
+      background: rgba(228, 228, 231, 0.12);
+      box-shadow: 0 0 0 1px rgba(228, 228, 231, 0.16) inset;
+    }
+
+    html[data-paper-polarity="light"] .annotationLayer .linkAnnotation > a:hover {
+      background: rgba(43, 41, 38, 0.08);
+      box-shadow: 0 0 0 1px rgba(43, 41, 38, 0.14) inset;
+    }
+
+    .pr-highlight-layer {
+      position: absolute;
+      inset: 0;
+      pointer-events: none;
+      z-index: 3;
+    }
+
+    .pr-highlight-rect {
+      position: absolute;
+      border-radius: 2px;
+      pointer-events: none;
+      mix-blend-mode: screen;
+    }
+
+    html[data-paper-polarity="light"] .pr-highlight-rect {
+      mix-blend-mode: multiply;
+    }
+
+    .textLayer .highlight {
+      background-color: rgba(250, 204, 21, 0.35);
+      border-radius: 2px;
+    }
+
+    .textLayer .highlight.selected {
+      background-color: rgba(249, 115, 22, 0.58);
+      box-shadow: 0 0 0 1.5px rgba(255, 255, 255, 0.85);
+    }
+
+    #status {
+      position: fixed;
+      inset: 0;
+      display: grid;
+      place-items: center;
+      padding: 24px;
+      box-sizing: border-box;
+      font: 14px -apple-system, BlinkMacSystemFont, "SF Pro Text", sans-serif;
+      color: rgba(228, 228, 231, 0.72);
+      background: var(--paper-canvas-bg);
+      z-index: 10;
+    }
+
+    html[data-paper-polarity="light"] #status {
+      color: rgba(43, 41, 38, 0.72);
+    }
+
+    #status[hidden] {
+      display: none;
+    }
+
+    html.paperReaderImmersive,
+    html.paperReaderImmersive body {
+      color-scheme: dark;
+    }
+
+    html.paperReaderImmersive[data-paper-polarity="light"],
+    html.paperReaderImmersive[data-paper-polarity="light"] body {
+      color-scheme: light;
+    }
+
+    html.paperReaderImmersive,
+    html.paperReaderImmersive body,
+    html.paperReaderImmersive #viewerContainer {
+      scrollbar-width: none;
+    }
+
+    html.paperReaderImmersive::-webkit-scrollbar,
+    html.paperReaderImmersive body::-webkit-scrollbar,
+    html.paperReaderImmersive #viewerContainer::-webkit-scrollbar,
+    html.paperReaderImmersive #viewerContainer::-webkit-scrollbar-track,
+    html.paperReaderImmersive #viewerContainer::-webkit-scrollbar-thumb,
+    html.paperReaderImmersive #viewerContainer::-webkit-scrollbar-corner {
+      display: none;
+      width: 0;
+      height: 0;
+      background: transparent;
+    }
+
+    .pr-immersive-scrollbars {
+      position: fixed;
+      inset: 0;
+      pointer-events: none;
+      z-index: 9;
+      display: none;
+    }
+
+    html.paperReaderImmersive .pr-immersive-scrollbars {
+      display: block;
+    }
+
+    .pr-scrollbar {
+      position: fixed;
+      pointer-events: none;
+      opacity: 0;
+      transition: opacity 0.32s ease-out;
+      user-select: none;
+      -webkit-user-select: none;
+      touch-action: none;
+    }
+
+    .pr-scrollbar.is-interactive {
+      pointer-events: auto;
+    }
+
+    .pr-scrollbar.is-visible {
+      opacity: 1;
+      transition: opacity 0.12s ease-out;
+    }
+
+    .pr-scrollbar-vertical {
+      top: 0;
+      right: 0;
+      bottom: 0;
+      width: 18px;
+    }
+
+    .pr-scrollbar-horizontal {
+      left: 0;
+      right: 0;
+      bottom: 0;
+      height: 18px;
+    }
+
+    .pr-scrollbar-thumb {
+      position: absolute;
+      border-radius: 999px;
+      background: rgba(228, 228, 231, 0.38);
+      box-shadow: 0 0 0 0.5px rgba(0, 0, 0, 0.45);
+      transition: width 0.14s ease-out, height 0.14s ease-out, right 0.14s ease-out, bottom 0.14s ease-out, background-color 0.14s ease-out, box-shadow 0.14s ease-out;
+    }
+
+    .pr-scrollbar-vertical .pr-scrollbar-thumb {
+      top: 0;
+      right: 3.5px;
+      width: 5px;
+      height: 0;
+    }
+
+    .pr-scrollbar-horizontal .pr-scrollbar-thumb {
+      left: 0;
+      bottom: 3.5px;
+      height: 5px;
+      width: 0;
+    }
+
+    .pr-scrollbar-vertical.is-hovered .pr-scrollbar-thumb,
+    .pr-scrollbar-vertical.is-dragging .pr-scrollbar-thumb {
+      right: 3px;
+      width: 8px;
+      background: rgba(244, 244, 245, 0.68);
+      box-shadow: 0 1px 4px rgba(0, 0, 0, 0.35), 0 0 0 0.5px rgba(0, 0, 0, 0.45);
+    }
+
+    .pr-scrollbar-horizontal.is-hovered .pr-scrollbar-thumb,
+    .pr-scrollbar-horizontal.is-dragging .pr-scrollbar-thumb {
+      bottom: 3px;
+      height: 8px;
+      background: rgba(244, 244, 245, 0.68);
+      box-shadow: 0 1px 4px rgba(0, 0, 0, 0.35), 0 0 0 0.5px rgba(0, 0, 0, 0.45);
+    }
+
+    html[data-paper-polarity="light"] .pr-scrollbar-thumb {
+      background: rgba(43, 41, 38, 0.34);
+      box-shadow: 0 0 0 0.5px rgba(255, 255, 255, 0.35);
+    }
+
+    html[data-paper-polarity="light"] .pr-scrollbar-vertical.is-hovered .pr-scrollbar-thumb,
+    html[data-paper-polarity="light"] .pr-scrollbar-vertical.is-dragging .pr-scrollbar-thumb,
+    html[data-paper-polarity="light"] .pr-scrollbar-horizontal.is-hovered .pr-scrollbar-thumb,
+    html[data-paper-polarity="light"] .pr-scrollbar-horizontal.is-dragging .pr-scrollbar-thumb {
+      background: rgba(43, 41, 38, 0.62);
+      box-shadow: 0 1px 4px rgba(0, 0, 0, 0.18), 0 0 0 0.5px rgba(255, 255, 255, 0.45);
+    }
+
+    @media (prefers-reduced-motion: reduce) {
+      .pr-scrollbar,
+      .pr-scrollbar-thumb {
+        transition: none;
+      }
+    }
+  </style>
+</head>
+<body>
+  <div id="viewerContainer">
+    <div id="viewer" class="pdfViewer"></div>
+  </div>
+  <div id="prImmersiveScrollbars" class="pr-immersive-scrollbars" aria-hidden="true">
+    <div id="prScrollbarVertical" class="pr-scrollbar pr-scrollbar-vertical">
+      <div id="prScrollbarVerticalThumb" class="pr-scrollbar-thumb"></div>
+    </div>
+    <div id="prScrollbarHorizontal" class="pr-scrollbar pr-scrollbar-horizontal">
+      <div id="prScrollbarHorizontalThumb" class="pr-scrollbar-thumb"></div>
+    </div>
+  </div>
+  <div id="status">Loading PDF...</div>
+  <script>
+    (function () {
+      const initialTheme = window.__paperReaderInitialTheme;
+      if (initialTheme) {
+        const rootStyle = document.documentElement.style;
+        if (initialTheme.backgroundHex) {
+          rootStyle.setProperty("--paper-bg", initialTheme.backgroundHex);
+        }
+        if (initialTheme.foregroundHex) {
+          rootStyle.setProperty("--paper-fg", initialTheme.foregroundHex);
+        }
+        if (initialTheme.canvasBackgroundHex) {
+          rootStyle.setProperty("--paper-canvas-bg", initialTheme.canvasBackgroundHex);
+        }
+        if (initialTheme.scannedDarkFilter) {
+          rootStyle.setProperty("--scanned-dark-filter", initialTheme.scannedDarkFilter);
+          document.documentElement.dataset.customScannedFilter = "1";
+        } else {
+          document.documentElement.dataset.customScannedFilter = "0";
+        }
+        document.documentElement.dataset.paperPolarity = initialTheme.isDark === false ? "light" : "dark";
+      }
+      const initialImmersive = new URLSearchParams(window.location.search).get("immersive") === "1";
+      document.documentElement.classList.toggle("paperReaderImmersive", initialImmersive);
+      function postError(message) {
+        window.webkit?.messageHandlers?.paperReader?.postMessage({
+          name: "error",
+          message: message,
+        });
+      }
+
+      function showFatalError(error) {
+        const message = error?.message ?? String(error ?? "Failed to load PDF.");
+        const status = document.getElementById("status");
+        if (status) {
+          status.hidden = false;
+          status.textContent = message;
+        }
+        postError(message);
+      }
+
+      window.paperReaderShowFatalError = showFatalError;
+      window.addEventListener("error", event => {
+        showFatalError(event.error ?? event.message ?? "Failed to load PDF viewer.");
+      });
+      window.addEventListener("unhandledrejection", event => {
+        showFatalError(event.reason ?? "Failed to load PDF viewer.");
+      });
+
+      const script = document.createElement("script");
+      script.type = "module";
+      script.src = "./viewer.js";
+      script.onerror = () => showFatalError("Failed to load PDF.js viewer module.");
+      document.body.appendChild(script);
+    })();
+  </script>
+</body>
+</html>

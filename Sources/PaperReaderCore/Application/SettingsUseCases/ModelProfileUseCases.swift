@@ -1,0 +1,261 @@
+//
+//  ModelProfileUseCases.swift
+//  PaperReaderCore
+//
+//  作用：提供本地 LLM 模型档案的读取、保存、设默认、删除、连通性测试与远端可用模型拉取用例。
+//  运行：由 AppContainer 装配，供设置页与聊天模型选择器调用。
+//  输入：用户配置的 Provider、协议、地址、模型名、采样参数、多模态/思考开关与可选 API Key。
+//  输出：ModelProfile、连接测试结果或可用模型 ID 列表。
+//  注意事项：当使用 .localOpenAI 或本机回环地址时允许空 API Key；切换默认模型会自动取消旧默认标记，删除默认模型时会自动顺位指定新默认。
+//
+
+import Foundation
+
+public struct LoadModelProfilesUseCase: Sendable {
+    private let repository: ModelProfileRepository
+    private let keychainService: KeychainService
+
+    public init(repository: ModelProfileRepository, keychainService: KeychainService) {
+        self.repository = repository
+        self.keychainService = keychainService
+    }
+
+    public func execute() async throws -> [ModelProfile] {
+        try await repository.list()
+    }
+
+    public func chatEnabledProfiles() async throws -> [ModelProfile] {
+        try await repository.chatEnabledProfiles()
+    }
+
+    public func apiKeyExists(for profile: ModelProfile) -> Bool {
+        guard let apiKeyRef = profile.apiKeyRef else {
+            return false
+        }
+        return (try? keychainService.secretExists(service: KeychainConstants.service, account: apiKeyRef)) == true
+    }
+
+    public func readAPIKey(for profile: ModelProfile) -> String? {
+        guard let apiKeyRef = profile.apiKeyRef else {
+            return nil
+        }
+        return try? keychainService.readSecret(service: KeychainConstants.service, account: apiKeyRef)
+    }
+}
+
+public struct SaveModelProfileUseCase: Sendable {
+    private let repository: ModelProfileRepository
+    private let keychainService: KeychainService
+
+    public init(repository: ModelProfileRepository, keychainService: KeychainService) {
+        self.repository = repository
+        self.keychainService = keychainService
+    }
+
+    public func execute(
+        existingID: String?,
+        providerKind: LLMProviderKind,
+        baseURL: String?,
+        modelName: String,
+        apiKey: String?,
+        contextWindowTokens: Int? = nil,
+        allowsThinking: Bool = true,
+        isEnabledInChat: Bool = true,
+        apiProtocol: LLMAPIProtocol = .providerDefault,
+        temperature: Double? = nil,
+        maxTokens: Int? = nil,
+        isDefault: Bool? = nil,
+        supportsVision: Bool = false,
+        overrideSamplingParameters: Bool = false
+    ) async throws -> ModelProfile {
+        let trimmedModel = modelName.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmedModel.isEmpty else {
+            throw AppError.validation("模型名称不能为空。")
+        }
+
+        let id = existingID ?? UUID().uuidString
+        let existing: ModelProfile?
+        if let existingID {
+            existing = try await repository.find(id: existingID)
+        } else {
+            existing = nil
+        }
+        let profiles = try await repository.list()
+
+        if let contextWindowTokens, contextWindowTokens < ModelProfile.minimumContextWindowTokens {
+            throw AppError.validation("上下文窗口不能小于 \(ModelProfile.minimumContextWindowTokens) tokens。")
+        }
+        let maximumContextWindowTokens = min(
+            ModelProfile.maximumContextWindowTokens,
+            providerKind.maximumContextWindowTokens(modelName: trimmedModel)
+        )
+        if let contextWindowTokens, contextWindowTokens > maximumContextWindowTokens {
+            throw AppError.validation("上下文窗口不能大于 \(maximumContextWindowTokens) tokens。")
+        }
+        let rawContextWindowTokens = overrideSamplingParameters
+            ? contextWindowTokens
+            : (contextWindowTokens ?? existing?.contextWindowTokens)
+        let normalizedContextWindowTokens = rawContextWindowTokens
+            .map { min($0, maximumContextWindowTokens) }
+
+        let normalizedBaseURL = baseURL?.trimmingCharacters(in: .whitespacesAndNewlines).emptyAsNil
+        let effectiveBaseURL = normalizedBaseURL ?? providerKind.defaultBaseURL
+        let requiresAPIKey = (providerKind != .localOpenAI) && !LLMProviderKind.isLocalHostURL(effectiveBaseURL)
+
+        let apiKeyRef: String?
+        if let apiKey = apiKey?.trimmingCharacters(in: .whitespacesAndNewlines), !apiKey.isEmpty {
+            let account = "model-profile-\(id)"
+            try keychainService.saveSecret(apiKey, service: KeychainConstants.service, account: account)
+            apiKeyRef = account
+        } else if let existing {
+            apiKeyRef = existing.apiKeyRef
+            if requiresAPIKey && apiKeyRef == nil {
+                throw AppError.validation("API key 不能为空。")
+            }
+        } else if !requiresAPIKey {
+            apiKeyRef = nil
+        } else {
+            throw AppError.validation("API key 不能为空。")
+        }
+
+        let now = Date()
+        let resolvedIsDefault = isDefault ?? existing?.isDefault ?? !profiles.contains(where: \.isDefault)
+        if resolvedIsDefault {
+            for var other in profiles where other.id != id && other.isDefault {
+                other.isDefault = false
+                other.updatedAt = now
+                try await repository.upsert(other)
+            }
+        }
+
+        let resolvedTemperature: Double? = ModelProfile.defaultTemperature
+        let resolvedMaxTokens: Int? = nil
+        _ = allowsThinking
+        _ = isEnabledInChat
+        _ = temperature
+        _ = maxTokens
+
+        let profile = ModelProfile(
+            id: id,
+            displayName: "\(providerKind.displayName) · \(trimmedModel)",
+            providerKind: providerKind,
+            baseURL: normalizedBaseURL,
+            modelName: trimmedModel,
+            apiKeyRef: apiKeyRef,
+            temperature: resolvedTemperature,
+            maxTokens: resolvedMaxTokens,
+            contextWindowTokens: normalizedContextWindowTokens,
+            isDefault: resolvedIsDefault,
+            allowsThinking: true,
+            isEnabledInChat: true,
+            supportsVision: supportsVision,
+            apiProtocol: apiProtocol,
+            createdAt: existing?.createdAt ?? now,
+            updatedAt: now
+        )
+        try await repository.upsert(profile)
+        return profile
+    }
+}
+
+public struct SetDefaultModelProfileUseCase: Sendable {
+    private let repository: ModelProfileRepository
+
+    public init(repository: ModelProfileRepository) {
+        self.repository = repository
+    }
+
+    public func execute(id: String) async throws {
+        let profiles = try await repository.list()
+        guard profiles.contains(where: { $0.id == id }) else {
+            throw AppError.notFound("未找到要设为默认的模型档案。")
+        }
+        let now = Date()
+        for var profile in profiles {
+            let shouldBeDefault = (profile.id == id)
+            if profile.isDefault != shouldBeDefault {
+                profile.isDefault = shouldBeDefault
+                profile.updatedAt = now
+                try await repository.upsert(profile)
+            }
+        }
+    }
+}
+
+public struct DeleteModelProfileUseCase: Sendable {
+    private let repository: ModelProfileRepository
+    private let keychainService: KeychainService
+
+    public init(repository: ModelProfileRepository, keychainService: KeychainService) {
+        self.repository = repository
+        self.keychainService = keychainService
+    }
+
+    public func execute(id: String) async throws {
+        let deletedProfile = try await repository.find(id: id)
+        if let apiKeyRef = deletedProfile?.apiKeyRef {
+            try? keychainService.deleteSecret(service: KeychainConstants.service, account: apiKeyRef)
+        }
+        try await repository.delete(id: id)
+
+        if deletedProfile?.isDefault == true {
+            let remaining = try await repository.list()
+            if !remaining.contains(where: \.isDefault),
+               var replacement = remaining.first(where: \.isEnabledInChat) ?? remaining.first {
+                replacement.isDefault = true
+                replacement.updatedAt = Date()
+                try await repository.upsert(replacement)
+            }
+        }
+    }
+}
+
+public struct TestModelConnectionUseCase: Sendable {
+    private let discoveryService: LLMModelDiscoveryService
+
+    public init(discoveryService: LLMModelDiscoveryService) {
+        self.discoveryService = discoveryService
+    }
+
+    public func execute(
+        providerKind: LLMProviderKind,
+        apiProtocol: LLMAPIProtocol,
+        baseURL: String,
+        modelName: String,
+        apiKey: String
+    ) async throws -> LLMConnectionTestResult {
+        try await discoveryService.testConnection(
+            providerKind: providerKind,
+            apiProtocol: apiProtocol,
+            baseURL: baseURL,
+            modelName: modelName,
+            apiKey: apiKey
+        )
+    }
+}
+
+public struct ListRemoteModelsUseCase: Sendable {
+    private let discoveryService: LLMModelDiscoveryService
+
+    public init(discoveryService: LLMModelDiscoveryService) {
+        self.discoveryService = discoveryService
+    }
+
+    public func execute(
+        providerKind: LLMProviderKind,
+        baseURL: String,
+        apiKey: String
+    ) async throws -> [String] {
+        try await discoveryService.listModels(
+            providerKind: providerKind,
+            baseURL: baseURL,
+            apiKey: apiKey
+        )
+    }
+}
+
+private extension String {
+    var emptyAsNil: String? {
+        isEmpty ? nil : self
+    }
+}

@@ -1,0 +1,27 @@
+<!doctype html>
+<html lang="zh-CN">
+  <head>
+    <meta charset="utf-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1">
+    <title>不读论文 Connector</title>
+    <link rel="stylesheet" href="popup.css">
+  </head>
+  <body>
+    <main>
+      <header>
+        <h1>不读论文</h1>
+        <p id="status">正在连接本机服务...</p>
+      </header>
+
+      <section id="paper-preview" hidden>
+        <div class="label">当前页面</div>
+        <div id="paper-title" class="title"></div>
+        <div id="paper-url" class="url"></div>
+      </section>
+
+      <button id="save-button" type="button" disabled>保存论文</button>
+      <p id="message" role="status"></p>
+    </main>
+    <script src="popup.js"></script>
+  </body>
+</html>

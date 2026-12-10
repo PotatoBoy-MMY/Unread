@@ -1,0 +1,218 @@
+//
+//  PaperMetadataEditorSheet.swift
+//  PaperReaderCore
+//
+//  作用：提供单篇论文的题录编辑器弹窗，支持修改作者/年份/期刊/DOI/标签/摘要/阅读状态、在线联网补全与一键复制学术引用。
+//  运行：由 LibraryView（或阅读器）在点击编辑/详情按钮时弹出展示。
+//  输入：待编辑的 PaperLibraryItem 及保存、联网补全异步回调。
+//  输出：保存后的题录更新与复制至剪贴板的 BibTeX/APA/GB-T 7714 引用文本。
+//  注意事项：作者与标签均支持中英文逗号或分号分隔输入；联网补全仅填充用户本地记录，不上传 PDF 正文。
+//
+
+import AppKit
+import SwiftUI
+
+struct PaperMetadataEditorSheet: View {
+    let item: PaperLibraryItem
+    let onSave: (String, [String], Int?, String?, String?, String?, [String], PaperReadingStatus) async -> Bool
+    let onEnrich: (String?) async -> Paper?
+
+    @Environment(\.dismiss) private var dismiss
+    @EnvironmentObject private var themeManager: ThemeManager
+    @Environment(\.colorScheme) private var colorScheme
+
+    @State private var title: String
+    @State private var authorsText: String
+    @State private var yearText: String
+    @State private var venue: String
+    @State private var doi: String
+    @State private var tagsText: String
+    @State private var abstractText: String
+    @State private var readingStatus: PaperReadingStatus
+    @State private var enrichQuery: String = ""
+    @State private var isSaving = false
+    @State private var isEnriching = false
+    @State private var feedbackMessage: String?
+    @State private var validationError: String?
+
+    init(
+        item: PaperLibraryItem,
+        onSave: @escaping (String, [String], Int?, String?, String?, String?, [String], PaperReadingStatus) async -> Bool,
+        onEnrich: @escaping (String?) async -> Paper?
+    ) {
+        self.item = item
+        self.onSave = onSave
+        self.onEnrich = onEnrich
+        _title = State(initialValue: item.paper.title)
+        _authorsText = State(initialValue: item.paper.authors.joined(separator: ", "))
+        _yearText = State(initialValue: item.paper.year.map(String.init) ?? "")
+        _venue = State(initialValue: item.paper.venue ?? "")
+        _doi = State(initialValue: item.paper.doi ?? "")
+        _tagsText = State(initialValue: item.paper.tags.joined(separator: ", "))
+        _abstractText = State(initialValue: item.paper.abstract ?? "")
+        _readingStatus = State(initialValue: item.paper.readingStatus)
+    }
+
+    var body: some View {
+        let tokens = themeManager.tokens(for: colorScheme)
+
+        VStack(alignment: .leading, spacing: 14) {
+            HStack {
+                Text("论文题录与引用")
+                    .font(.headline)
+                    .foregroundStyle(tokens.textPrimary)
+                Spacer()
+                PaperMenuButton(
+                    tokens: tokens,
+                    title: "复制引用",
+                    systemImage: "doc.on.doc",
+                    prominence: .secondary,
+                    size: .compact
+                ) {
+                    ForEach(CitationFormat.allCases, id: \.self) { format in
+                        Button(format.displayName) {
+                            let formatted = CitationFormatter.format(draftPaper(), format: format)
+                            let pb = NSPasteboard.general
+                            pb.clearContents()
+                            pb.setString(formatted, forType: .string)
+                            feedbackMessage = "已复制 \(format.displayName) 引用"
+                        }
+                    }
+                }
+            }
+
+            HStack(spacing: 8) {
+                TextField("DOI / arXiv ID / 标题…", text: $enrichQuery)
+                    .textFieldStyle(.roundedBorder)
+                Button {
+                    Task {
+                        isEnriching = true
+                        defer { isEnriching = false }
+                        if let updated = await onEnrich(enrichQuery.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ? nil : enrichQuery) {
+                            applyPaper(updated)
+                            feedbackMessage = "已在线补全题录信息"
+                        }
+                    }
+                } label: {
+                    if isEnriching {
+                        ProgressView().controlSize(.small)
+                    } else {
+                        Label("联网补全", systemImage: "sparkles")
+                    }
+                }
+                .buttonStyle(PaperGlassButtonStyle(.secondary, compact: true))
+                .disabled(isEnriching)
+            }
+
+            Form {
+                TextField("标题", text: $title)
+                TextField("作者（逗号分隔）", text: $authorsText)
+                HStack {
+                    TextField("年份", text: $yearText)
+                        .frame(width: 90)
+                    TextField("期刊 / 会议", text: $venue)
+                }
+                TextField("DOI", text: $doi)
+                TextField("标签（逗号分隔）", text: $tagsText)
+                Picker("阅读状态", selection: $readingStatus) {
+                    ForEach(PaperReadingStatus.allCases, id: \.self) { status in
+                        Text(status.displayName).tag(status)
+                    }
+                }
+                VStack(alignment: .leading, spacing: 4) {
+                    Text("摘要")
+                        .font(.caption)
+                        .foregroundStyle(tokens.textSecondary)
+                    TextEditor(text: $abstractText)
+                        .font(.body)
+                        .frame(height: 92)
+                        .overlay {
+                            RoundedRectangle(cornerRadius: 6)
+                                .strokeBorder(tokens.borderSubtle, lineWidth: 1)
+                        }
+                }
+            }
+
+            if let validationError {
+                Text(validationError)
+                    .font(.caption)
+                    .foregroundStyle(tokens.danger)
+            }
+
+            if let feedbackMessage {
+                Text(feedbackMessage)
+                    .font(.caption)
+                    .foregroundStyle(tokens.success)
+            }
+
+            HStack {
+                Spacer()
+                Button("取消") { dismiss() }
+                    .buttonStyle(PaperGlassButtonStyle(.secondary))
+                Button {
+                    let trimmedYear = yearText.trimmingCharacters(in: .whitespacesAndNewlines)
+                    let year: Int?
+                    if trimmedYear.isEmpty {
+                        year = nil
+                    } else if let parsed = Int(trimmedYear), (1000...2100).contains(parsed) {
+                        year = parsed
+                    } else {
+                        validationError = "年份必须是 1000-2100 之间的四位整数。"
+                        return
+                    }
+                    validationError = nil
+
+                    Task {
+                        isSaving = true
+                        defer { isSaving = false }
+                        let authors = splitList(authorsText)
+                        let tags = splitList(tagsText)
+                        if await onSave(title, authors, year, venue, doi, abstractText, tags, readingStatus) {
+                            dismiss()
+                        }
+                    }
+                } label: {
+                    if isSaving {
+                        ProgressView().controlSize(.small)
+                    } else {
+                        Text("保存题录")
+                    }
+                }
+                .buttonStyle(PaperGlassButtonStyle(.primary))
+                .disabled(isSaving || title.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
+            }
+        }
+        .padding(20)
+        .frame(width: 560)
+    }
+
+    private func splitList(_ raw: String) -> [String] {
+        raw.components(separatedBy: CharacterSet(charactersIn: ",;，；"))
+            .map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }
+            .filter { !$0.isEmpty }
+    }
+
+    private func applyPaper(_ paper: Paper) {
+        title = paper.title
+        authorsText = paper.authors.joined(separator: ", ")
+        yearText = paper.year.map(String.init) ?? ""
+        venue = paper.venue ?? ""
+        doi = paper.doi ?? ""
+        tagsText = paper.tags.joined(separator: ", ")
+        abstractText = paper.abstract ?? ""
+        readingStatus = paper.readingStatus
+    }
+
+    private func draftPaper() -> Paper {
+        var copy = item.paper
+        copy.title = title.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ? item.paper.title : title
+        copy.authors = splitList(authorsText)
+        copy.year = Int(yearText.trimmingCharacters(in: .whitespacesAndNewlines))
+        copy.venue = venue.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ? nil : venue
+        copy.doi = doi.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ? nil : doi
+        copy.tags = splitList(tagsText)
+        copy.abstract = abstractText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ? nil : abstractText
+        copy.readingStatus = readingStatus
+        return copy
+    }
+}

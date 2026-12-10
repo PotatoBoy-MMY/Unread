@@ -1,0 +1,9 @@
+# PaperReader 全文翻译引擎依赖（PDFMathTranslate-next / BabelDOC）
+#
+# 由客户端在「设置 → 翻译 → 高质量排版引擎」中自动安装到
+#   ~/Library/Application Support/PaperReader/Engines/pdf2zh-venv
+#
+# 版本固定原因：上游 2.8.x 对 bitstring 5.x 不兼容（BitStream 被移除），
+# 不锁版本会在新环境直接 ImportError。
+pdf2zh-next==2.8.2
+bitstring<5

@@ -1,0 +1,18 @@
+{
+  "manifest_version": 3,
+  "name": "不读论文 Connector",
+  "description": "Save PDF papers from Chrome to 不读论文.",
+  "version": "0.1.0",
+  "action": {
+    "default_title": "保存到不读论文",
+    "default_popup": "popup.html"
+  },
+  "permissions": [
+    "activeTab",
+    "scripting"
+  ],
+  "host_permissions": [
+    "http://127.0.0.1:23192/*",
+    "http://localhost:23192/*"
+  ]
+}
