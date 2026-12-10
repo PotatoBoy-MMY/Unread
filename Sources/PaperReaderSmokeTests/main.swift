@@ -135,6 +135,7 @@ struct PaperReaderSmokeTests {
         try await testReaderFullTextTranslationCompletionAutoDismiss()
         try await testTranslationLayoutAndAuditFixes()
         try await testAppUpdateFeedVersionComparisonAssetSelectionAndViewModel()
+        try testAppBrandIconResourceLoading()
         print("PaperReader smoke tests passed.")
     }
 
@@ -6945,5 +6946,21 @@ extension PaperReaderSmokeTests {
         try expect(installStub.appliedPlans.count == 1, "Confirming restart should invoke applyPreparedUpdate")
 
         print("· 自动更新检查、校验与界面状态冒烟检查通过")
+    }
+
+    @MainActor
+    private static func testAppBrandIconResourceLoading() throws {
+        guard let source = AppBrandIcon.loadNSImage() else {
+            throw SmokeTestFailure("AppBrandIcon.loadNSImage() should load Resources/branding/AppIcon.png")
+        }
+        try expect(source.size.width > 0 && source.size.height > 0, "Brand icon dimensions must be positive")
+
+        guard let dock = AppBrandIcon.loadDockNSImage(pixelSize: 256) else {
+            throw SmokeTestFailure("AppBrandIcon.loadDockNSImage(pixelSize: 256) should succeed")
+        }
+        try expect(dock.size.width == 256 && dock.size.height == 256, "Dock icon size should match requested pixelSize")
+        let rep = dock.representations.first as? NSBitmapImageRep
+        try expect(rep?.pixelsWide == 256 && rep?.pixelsHigh == 256, "Dock icon bitmap dimensions should be 256x256")
+        print("· 品牌 Logo 资源加载与 Dock 图标生成冒烟检查通过")
     }
 }

@@ -43,6 +43,7 @@ generate_icon() {
     local iconset_dir="${WORK_DIR}/AppIcon.iconset"
     local swift_file="${WORK_DIR}/generate_app_icon.swift"
     local output_icns="${RESOURCES_DIR}/AppIcon.icns"
+    local source_png="${APP_ICON_PNG_PATH:-${REPO_ROOT}/Sources/PaperReaderCore/Resources/branding/AppIcon.png}"
 
     if [[ -n "${APP_ICON_PATH:-}" ]]; then
         cp "${APP_ICON_PATH}" "${output_icns}"
@@ -54,6 +55,11 @@ generate_icon() {
         return
     fi
 
+    if [[ ! -f "${source_png}" ]]; then
+        echo "error: source app icon PNG not found at ${source_png}" >&2
+        exit 1
+    fi
+
     require_command iconutil
 
     rm -rf "${iconset_dir}"
@@ -63,7 +69,13 @@ generate_icon() {
 import AppKit
 import Foundation
 
-let outputDirectory = URL(fileURLWithPath: CommandLine.arguments[1], isDirectory: true)
+let sourceURL = URL(fileURLWithPath: CommandLine.arguments[1], isDirectory: false)
+let outputDirectory = URL(fileURLWithPath: CommandLine.arguments[2], isDirectory: true)
+
+guard let sourceImage = NSImage(contentsOf: sourceURL) else {
+    fputs("error: failed to load source icon image at \(sourceURL.path)\n", stderr)
+    exit(1)
+}
 
 struct IconSpec {
     let points: Int
@@ -86,66 +98,55 @@ let specs = [
 
 func writeIcon(_ spec: IconSpec) throws {
     let pixels = spec.points * spec.scale
-    let size = NSSize(width: pixels, height: pixels)
-    let image = NSImage(size: size)
-
-    image.lockFocus()
-    NSGraphicsContext.current?.imageInterpolation = .high
-
-    let rect = NSRect(origin: .zero, size: size)
-    NSColor(calibratedRed: 0.10, green: 0.42, blue: 0.35, alpha: 1).setFill()
-    NSBezierPath(
-        roundedRect: rect.insetBy(dx: CGFloat(pixels) * 0.035, dy: CGFloat(pixels) * 0.035),
-        xRadius: CGFloat(pixels) * 0.21,
-        yRadius: CGFloat(pixels) * 0.21
-    ).fill()
-
-    let paperRect = rect.insetBy(dx: CGFloat(pixels) * 0.20, dy: CGFloat(pixels) * 0.15)
-    NSColor(calibratedWhite: 0.97, alpha: 1).setFill()
-    NSBezierPath(
-        roundedRect: paperRect,
-        xRadius: CGFloat(pixels) * 0.08,
-        yRadius: CGFloat(pixels) * 0.08
-    ).fill()
-
-    NSColor(calibratedRed: 0.93, green: 0.40, blue: 0.22, alpha: 1).setFill()
-    NSBezierPath(
-        roundedRect: NSRect(
-            x: paperRect.minX,
-            y: paperRect.minY,
-            width: CGFloat(pixels) * 0.075,
-            height: paperRect.height
-        ),
-        xRadius: CGFloat(pixels) * 0.035,
-        yRadius: CGFloat(pixels) * 0.035
-    ).fill()
-
-    let paragraph = NSMutableParagraphStyle()
-    paragraph.alignment = .center
-    let font = NSFont.systemFont(ofSize: CGFloat(pixels) * 0.46, weight: .semibold)
-    let attributes: [NSAttributedString.Key: Any] = [
-        .font: font,
-        .foregroundColor: NSColor(calibratedRed: 0.10, green: 0.15, blue: 0.16, alpha: 1),
-        .paragraphStyle: paragraph
-    ]
-    let textRect = NSRect(
-        x: paperRect.minX + CGFloat(pixels) * 0.05,
-        y: paperRect.minY + CGFloat(pixels) * 0.17,
-        width: paperRect.width,
-        height: paperRect.height * 0.60
-    )
-    ("不" as NSString).draw(in: textRect, withAttributes: attributes)
-
-    image.unlockFocus()
-
-    guard
-        let tiff = image.tiffRepresentation,
-        let bitmap = NSBitmapImageRep(data: tiff),
-        let data = bitmap.representation(using: .png, properties: [:])
-    else {
+    guard let bitmap = NSBitmapImageRep(
+        bitmapDataPlanes: nil,
+        pixelsWide: pixels,
+        pixelsHigh: pixels,
+        bitsPerSample: 8,
+        samplesPerPixel: 4,
+        hasAlpha: true,
+        isPlanar: false,
+        colorSpaceName: .deviceRGB,
+        bytesPerRow: 0,
+        bitsPerPixel: 0
+    ),
+    let context = NSGraphicsContext(bitmapImageRep: bitmap) else {
         throw NSError(domain: "PaperReaderIcon", code: 1)
     }
 
+    NSGraphicsContext.saveGraphicsState()
+    NSGraphicsContext.current = context
+    context.imageInterpolation = .high
+
+    let canvasSize = CGFloat(pixels)
+    let insetRatio: CGFloat = (1024.0 - 824.0) / (2.0 * 1024.0)
+    let inset = canvasSize * insetRatio
+    let drawRect = NSRect(
+        x: inset,
+        y: inset,
+        width: canvasSize - inset * 2.0,
+        height: canvasSize - inset * 2.0
+    )
+
+    let shadow = NSShadow()
+    shadow.shadowOffset = NSSize(width: 0, height: -canvasSize * 0.012)
+    shadow.shadowBlurRadius = canvasSize * 0.025
+    shadow.shadowColor = NSColor.black.withAlphaComponent(0.24)
+    shadow.set()
+
+    sourceImage.draw(
+        in: drawRect,
+        from: .zero,
+        operation: .sourceOver,
+        fraction: 1.0
+    )
+
+    context.flushGraphics()
+    NSGraphicsContext.restoreGraphicsState()
+
+    guard let data = bitmap.representation(using: .png, properties: [:]) else {
+        throw NSError(domain: "PaperReaderIcon", code: 2)
+    }
     try data.write(to: outputDirectory.appendingPathComponent(spec.filename))
 }
 
@@ -154,7 +155,7 @@ for spec in specs {
 }
 SWIFT
 
-    swift "${swift_file}" "${iconset_dir}"
+    swift "${swift_file}" "${source_png}" "${iconset_dir}"
     iconutil -c icns "${iconset_dir}" -o "${output_icns}"
 }
 

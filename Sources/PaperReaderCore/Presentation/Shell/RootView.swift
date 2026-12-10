@@ -545,17 +545,26 @@ public struct RootView: View {
         .padding(.bottom, 2)
     }
 
+    @ViewBuilder
     private func brandMark(tokens: ThemeTokens) -> some View {
-        let shape = RoundedRectangle(cornerRadius: PaperRadius.lg, style: .continuous)
+        if let brandImage = AppBrandIcon.loadNSImage() {
+            Image(nsImage: brandImage)
+                .resizable()
+                .interpolation(.high)
+                .aspectRatio(contentMode: .fit)
+                .frame(width: 34, height: 34)
+        } else {
+            let shape = RoundedRectangle(cornerRadius: PaperRadius.lg, style: .continuous)
 
-        return Image(systemName: "doc.text.magnifyingglass")
-            .font(.system(size: 16, weight: .semibold))
-            .foregroundStyle(tokens.accentForeground)
-            .frame(width: 34, height: 34)
-            .background(tokens.accent, in: shape)
-            .overlay {
-                LiquidGlassRimStroke(shape: shape, base: Color.black.opacity(0.10), highlightOpacity: 0.26)
-            }
+            Image(systemName: "doc.text.magnifyingglass")
+                .font(.system(size: 16, weight: .semibold))
+                .foregroundStyle(tokens.accentForeground)
+                .frame(width: 34, height: 34)
+                .background(tokens.accent, in: shape)
+                .overlay {
+                    LiquidGlassRimStroke(shape: shape, base: Color.black.opacity(0.10), highlightOpacity: 0.26)
+                }
+        }
     }
 
     private func sidebarResizeHandle(tokens: ThemeTokens) -> some View {

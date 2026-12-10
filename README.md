@@ -152,3 +152,23 @@ swift build                                                                # 通
 swift test                                                                 # 编译通过（Build complete! (10.84s)，本机仅 Command Line Tools，无 XCTest 运行时）
 swift run --skip-build PaperReaderSmokeTests                             # 全量通过：PaperReader smoke tests passed.（默认跳过在线测试 PAPERREADER_MICROSOFT_LIVE 与 PAPERREADER_ENGINE_E2E）
 ```
+
+### 2026-12-10（更换品牌 Logo）：应用图标与侧边栏品牌标志全面替换为新版橙底「不读论文」Logo
+
+修改的文件：
+
+- `Sources/PaperReaderCore/Resources/branding/AppIcon.png` & `Package.swift`：导入 1024×1024 透明圆角橙底白字「不读论文」图标资源，并在 `PaperReaderCore` 的 `resources` 中注册 `.copy("Resources/branding")`。
+- `Sources/PaperReaderCore/Presentation/Common/AppBrandIcon.swift`：新增主线程缓存的资源加载与 macOS HIG 安全边距（`824 / 1024` 居中留白 + 轻投影）Dock 图标渲染工具。
+- `Sources/PaperReaderCore/Presentation/Shell/RootView.swift` & `Sources/PaperReader/PaperReaderApp.swift`：更新侧边栏展开/折叠态 `brandMark` 优先显示新版 PNG Logo；在非 `.app` 运行态启动时通过 `NSApp.applicationIconImage` 设置 Dock 与关于面板图标。
+- `scripts/package_macos_app.sh`：更新 `generate_icon()` 从 `Sources/PaperReaderCore/Resources/branding/AppIcon.png` 按 macOS HIG 比例生成全部 10 档 `AppIcon.iconset` 并合成 `AppIcon.icns`（继续支持 `APP_ICON_PATH` 与 `APP_ICON_PNG_PATH` 覆盖）。
+- `Tests/PaperReaderCoreTests/AppUpdateTests.swift` & `Sources/PaperReaderSmokeTests/main.swift`：补充 `AppBrandIcon` 原图加载与 Dock 256×256 位图生成测试用例。
+
+验证命令和结果：
+
+```bash
+bash -n scripts/package_macos_app.sh                                     # 通过
+swift build                                                                # 通过（Build complete! (57.27s)）
+swift test                                                                 # 编译通过（Build complete! (1.07s)，本机仅 Command Line Tools，无 XCTest 运行时）
+swiftc -typecheck -swift-version 6 ... Tests/PaperReaderCoreTests/*.swift  # 临时 /tmp XCTest 桩合并类型检查：37/37 文件 0 错误（已清理临时桩）
+swift run --skip-build PaperReaderSmokeTests                             # 全量通过：PaperReader smoke tests passed.（含品牌 Logo 资源加载与 Dock 图标生成检查；默认跳过在线测试）
+```

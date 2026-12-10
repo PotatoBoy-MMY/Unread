@@ -27,7 +27,8 @@ let package = Package(
             resources: [
                 .copy("Resources/pdfjs"),
                 .copy("Resources/block-editor"),
-                .copy("Resources/pdf-translation")
+                .copy("Resources/pdf-translation"),
+                .copy("Resources/branding")
             ]
         ),
         .executableTarget(

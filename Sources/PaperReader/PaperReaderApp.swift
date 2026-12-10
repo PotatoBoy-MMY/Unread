@@ -136,6 +136,10 @@ final class PaperReaderAppDelegate: NSObject, NSApplicationDelegate {
 
     func applicationWillFinishLaunching(_ notification: Notification) {
         NSApp.setActivationPolicy(.regular)
+        if Bundle.main.bundleURL.pathExtension.lowercased() != "app",
+           let dockIcon = AppBrandIcon.loadDockNSImage() {
+            NSApp.applicationIconImage = dockIcon
+        }
         installMainMenu()
     }
 

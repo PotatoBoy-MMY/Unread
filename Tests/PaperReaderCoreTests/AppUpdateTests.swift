@@ -9,6 +9,7 @@
 //  注意事项：缺失 XCTest 的环境下经 `#if canImport(XCTest)` 条件编译跳过，对应链路同步由 PaperReaderSmokeTests 覆盖。
 //
 
+import AppKit
 import CryptoKit
 import Foundation
 @testable import PaperReaderCore
@@ -314,6 +315,20 @@ final class AppUpdateTests: XCTestCase {
         XCTAssertTrue(vm.shouldShowUpdateButton)
         XCTAssertEqual(vm.capsuleButtonTitle, "重启更新")
         XCTAssertEqual(vm.restartPromptRelease, release)
+    }
+
+    @MainActor
+    func testAppBrandIconLoadsSourceAndDockImages() throws {
+        let source = try XCTUnwrap(AppBrandIcon.loadNSImage())
+        XCTAssertGreaterThan(source.size.width, 0)
+        XCTAssertGreaterThan(source.size.height, 0)
+
+        let dock = try XCTUnwrap(AppBrandIcon.loadDockNSImage(pixelSize: 256))
+        XCTAssertEqual(dock.size.width, 256)
+        XCTAssertEqual(dock.size.height, 256)
+        let rep = try XCTUnwrap(dock.representations.first as? NSBitmapImageRep)
+        XCTAssertEqual(rep.pixelsWide, 256)
+        XCTAssertEqual(rep.pixelsHigh, 256)
     }
 }
 
