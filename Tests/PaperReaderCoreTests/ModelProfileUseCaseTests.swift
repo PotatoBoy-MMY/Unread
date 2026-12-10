@@ -292,7 +292,7 @@ private final class UseCaseModelKeychainService: KeychainService, @unchecked Sen
 
     func readSecret(service: String, account: String) throws -> String? {
         readSecretCallCount += 1
-        secrets["\(service):\(account)"]
+        return secrets["\(service):\(account)"]
     }
 
     func deleteSecret(service: String, account: String) throws {

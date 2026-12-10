@@ -172,3 +172,18 @@ swift test                                                                 # 编
 swiftc -typecheck -swift-version 6 ... Tests/PaperReaderCoreTests/*.swift  # 临时 /tmp XCTest 桩合并类型检查：37/37 文件 0 错误（已清理临时桩）
 swift run --skip-build PaperReaderSmokeTests                             # 全量通过：PaperReader smoke tests passed.（含品牌 Logo 资源加载与 Dock 图标生成检查；默认跳过在线测试）
 ```
+
+### 2026-12-10（XCTest SIL 编译修复）：补齐 `ModelProfileUseCaseTests` 缺失的 `return`
+
+修改的文件：
+
+- `Tests/PaperReaderCoreTests/ModelProfileUseCaseTests.swift`：第 295 行多语句方法 `readSecret(service:account:)` 补充显式 `return`，消除 Swift 6.0 CI 下 `missing return in instance method expected to return 'String?'` 编译报错（并通过 `swiftc -c` 目标码级编译确认全部 37 个 XCTest 文件 0 报错）。
+
+验证命令和结果：
+
+```bash
+swiftc -c -swift-version 6 ... ModelProfileUseCaseTests.swift               # 临时 /tmp XCTest 桩目标码级编译通过（37/37 文件全部 0 错误）
+swift build                                                                # 通过（Build complete! (7.71s)）
+swift test                                                                 # 编译通过（Build complete! (13.86s)，本机仅 Command Line Tools，无 XCTest 运行时）
+swift run --skip-build PaperReaderSmokeTests                             # 全量通过：PaperReader smoke tests passed.（默认跳过在线测试）
+```
