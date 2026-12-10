@@ -119,3 +119,17 @@ CLANG_MODULE_CACHE_PATH=/tmp/clang-module-cache swift build --disable-sandbox --
 git diff --check -- Sources/PaperReaderCore/Presentation/Reader/PDFReaderRepresentable.swift Sources/PaperReaderCore/Presentation/Reader/DarkPDFJSReaderRepresentable.swift Sources/PaperReaderCore/Presentation/Reader/ReaderView.swift Sources/PaperReaderCore/Presentation/Reader/ReaderImmersiveModePolicy.swift Sources/PaperReaderCore/Resources/pdfjs/viewer.js Tests/PaperReaderCoreTests/ReaderImmersiveModeTests.swift Sources/PaperReaderSmokeTests/main.swift
 # 通过（exit code 0，无输出）
 ```
+
+### 2026-12-10（Swift 6.0 CI 兼容性修复）：移除 `BlockEditorRepresentable` 的 `nonisolated deinit`
+
+修改的文件：
+
+- `Sources/PaperReaderCore/Presentation/Common/BlockEditor/BlockEditorRepresentable.swift`：将 `Coordinator.webView` 标记为 `nonisolated(unsafe) weak var webView: WKWebView?`，并将 `nonisolated deinit` 改为标准 `deinit`，兼容 GitHub Actions `macos-15` 默认 Swift 6.0 工具链（避免 `IsolatedDeinit` 实验特性报错），同时保留 Swift 6.2 下严格并发检查通过。
+
+验证命令和结果：
+
+```bash
+swift build                             # 通过（Build complete! (42.13s)）
+swift test                              # 编译通过（Build complete! (5.32s)，本机仅 Command Line Tools，无 XCTest 运行时）
+swift run --skip-build PaperReaderSmokeTests  # 全量通过：PaperReader smoke tests passed.（跳过默认未启用的在线测试 PAPERREADER_MICROSOFT_LIVE 与 PAPERREADER_ENGINE_E2E）
+```

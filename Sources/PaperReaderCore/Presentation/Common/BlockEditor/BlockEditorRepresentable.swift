@@ -176,7 +176,7 @@ struct BlockEditorRepresentable: NSViewRepresentable {
     @MainActor
     class Coordinator: NSObject, WKScriptMessageHandler, WKNavigationDelegate {
         var parent: BlockEditorRepresentable
-        weak var webView: WKWebView?
+        nonisolated(unsafe) weak var webView: WKWebView?
         /// 记录最近一次已注入的配色，避免重复注入
         var appliedPalette: BlockEditorPalette?
 
@@ -187,7 +187,7 @@ struct BlockEditorRepresentable: NSViewRepresentable {
             self.parent = parent
         }
 
-        nonisolated deinit {
+        deinit {
             let names = Self.messageNames
             Task { @MainActor [weak webView] in
                 guard let webView else { return }
