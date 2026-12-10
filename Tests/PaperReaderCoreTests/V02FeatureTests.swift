@@ -10,7 +10,7 @@
 //
 
 import Foundation
-import PaperReaderCore
+@testable import PaperReaderCore
 
 #if canImport(XCTest)
 import XCTest
@@ -154,19 +154,23 @@ final class V02FeatureTests: XCTestCase {
         XCTAssertEqual(defaultSettings, .default)
 
         try await repository.save(TranslationSettings(serviceKind: .google, targetLanguage: "zh-Hans"))
-        XCTAssertEqual(try await repository.load(), TranslationSettings(serviceKind: .google, targetLanguage: "zh-Hans"))
+        let loadedGoogle = try await repository.load()
+        XCTAssertEqual(loadedGoogle, TranslationSettings(serviceKind: .google, targetLanguage: "zh-Hans"))
 
         try await repository.save(TranslationSettings(serviceKind: .microsoft, targetLanguage: "zh-Hans"))
-        XCTAssertEqual(try await repository.load(), TranslationSettings(serviceKind: .microsoft, targetLanguage: "zh-Hans"))
+        let loadedMicrosoft = try await repository.load()
+        XCTAssertEqual(loadedMicrosoft, TranslationSettings(serviceKind: .microsoft, targetLanguage: "zh-Hans"))
 
         try await repository.save(TranslationSettings(serviceKind: .llm, targetLanguage: "en", llmProviderKind: .anthropic))
-        XCTAssertEqual(try await repository.load(), TranslationSettings(serviceKind: .llm, targetLanguage: "en", llmProviderKind: .anthropic))
+        let loadedLLM = try await repository.load()
+        XCTAssertEqual(loadedLLM, TranslationSettings(serviceKind: .llm, targetLanguage: "en", llmProviderKind: .anthropic))
 
         let rows = try SQLiteDatabase(url: databaseURL).query("SELECT * FROM app_settings WHERE key = 'translation';")
         XCTAssertEqual(rows.count, 1)
 
         let reopened = SQLiteTranslationSettingsRepository(database: try SQLiteDatabase(url: databaseURL))
-        XCTAssertEqual(try await reopened.load(), TranslationSettings(serviceKind: .llm, targetLanguage: "en", llmProviderKind: .anthropic))
+        let reloadedLLM = try await reopened.load()
+        XCTAssertEqual(reloadedLLM, TranslationSettings(serviceKind: .llm, targetLanguage: "en", llmProviderKind: .anthropic))
     }
 
     func testProjectAddAndSetMainDoesNotCopyPaperFile() async throws {
@@ -208,11 +212,13 @@ final class V02FeatureTests: XCTestCase {
         let projectPapers = try await projectRepository.papers(projectID: project.id)
         let attachmentsAfter = try await attachmentRepository.attachments(for: paper.id)
 
+        let mainAttachment = try await attachmentRepository.mainAttachment(for: paper)
+        let supplementaryIDs = try await attachmentRepository.supplementaryAttachments(for: paper.id).map(\.id)
         XCTAssertEqual(updatedProject?.mainPaperID, paper.id)
         XCTAssertEqual(projectPapers.map(\.id), [paper.id])
-        XCTAssertEqual(try await attachmentRepository.mainAttachment(for: paper)?.id, attachment.id)
+        XCTAssertEqual(mainAttachment?.id, attachment.id)
         XCTAssertEqual(attachmentsAfter.map(\.id).sorted(), [attachment.id, supplementary.id].sorted())
-        XCTAssertEqual(try await attachmentRepository.supplementaryAttachments(for: paper.id).map(\.id), [supplementary.id])
+        XCTAssertEqual(supplementaryIDs, [supplementary.id])
         XCTAssertTrue(FileManager.default.fileExists(atPath: importedURL.path))
     }
 
@@ -406,7 +412,8 @@ final class V02FeatureTests: XCTestCase {
         }
 
         XCTAssertTrue(FileManager.default.fileExists(atPath: outsideURL.path))
-        XCTAssertNotNil(try await projectRepository.find(id: project.id))
+        let survivingProject = try await projectRepository.find(id: project.id)
+        XCTAssertNotNil(survivingProject)
     }
 
     func testSetMainPaperAndReorderPersistProjectPaperOrder() async throws {
@@ -557,7 +564,8 @@ final class V02FeatureTests: XCTestCase {
         XCTAssertEqual(chineseResults.first?.chunk.pageStart, 2)
         XCTAssertEqual(chineseResults.first?.chunk.pageEnd, 2)
         XCTAssertEqual(fallbackResults.first?.chunk.chunkIndex, 0)
-        XCTAssertEqual(fallbackResults.first?.score, 0.01, accuracy: 0.001)
+        let fallbackScore = try XCTUnwrap(fallbackResults.first?.score)
+        XCTAssertEqual(fallbackScore, 0.01, accuracy: 0.001)
         XCTAssertEqual(pageTextExtraction.callCount, 1)
         let rebuiltReadyIndex = try await rebuildIndex.execute(paperID: paper.id)
         XCTAssertEqual(rebuiltReadyIndex?.state, .ready)
@@ -884,7 +892,7 @@ final class V02FeatureTests: XCTestCase {
             indexRepository: indexRepository,
             embeddingProvider: providerV1
         ).execute(paper: paper)
-        XCTAssertEqual(indexV1?.modelVersion, "rag.v1")
+        XCTAssertEqual(indexV1.first?.modelVersion, "rag.v1")
         XCTAssertGreaterThan(providerV1.callCount, 0)
 
         let providerV2 = RecordingEmbeddingProvider(version: "rag.v2")
@@ -893,18 +901,16 @@ final class V02FeatureTests: XCTestCase {
             indexRepository: indexRepository,
             embeddingProvider: providerV2
         ).execute(paper: paper)
-        XCTAssertEqual(indexV2?.modelVersion, "rag.v2")
+        XCTAssertEqual(indexV2.first?.modelVersion, "rag.v2")
         XCTAssertGreaterThan(providerV2.callCount, 0)
-        XCTAssertEqual(
-            try await indexRepository.embeddingIndex(
-                paperID: paper.id,
-                attachmentID: attachment.id,
-                providerID: providerV2.providerID,
-                modelID: providerV2.modelID,
-                modelVersion: providerV2.version
-            )?.state,
-            .ready
+        let readyEmbeddingIndex = try await indexRepository.embeddingIndex(
+            paperID: paper.id,
+            attachmentID: attachment.id,
+            providerID: providerV2.providerID,
+            modelID: providerV2.modelID,
+            modelVersion: providerV2.version
         )
+        XCTAssertEqual(readyEmbeddingIndex?.state, .ready)
 
         let failingProvider = RecordingEmbeddingProvider(version: "rag.fail", fails: true)
         let failingRAG = EnsurePaperRAGIndexUseCase(
@@ -927,16 +933,14 @@ final class V02FeatureTests: XCTestCase {
             limit: 1
         )
         XCTAssertTrue(fallbackHits.first?.chunk.text.contains("method evidence") == true)
-        XCTAssertEqual(
-            try await indexRepository.embeddingIndex(
-                paperID: paper.id,
-                attachmentID: attachment.id,
-                providerID: failingProvider.providerID,
-                modelID: failingProvider.modelID,
-                modelVersion: failingProvider.version
-            )?.state,
-            .failed
+        let failedEmbeddingIndex = try await indexRepository.embeddingIndex(
+            paperID: paper.id,
+            attachmentID: attachment.id,
+            providerID: failingProvider.providerID,
+            modelID: failingProvider.modelID,
+            modelVersion: failingProvider.version
         )
+        XCTAssertEqual(failedEmbeddingIndex?.state, .failed)
     }
 
     func testPaperTextChunkerKeepsCrossPageRanges() {
@@ -1777,9 +1781,9 @@ private final class RecordingPDFTextExtractionService: PDFTextExtractionService,
     }
 
     func text(from url: URL, pageRange: ClosedRange<Int>?, maxCharacters: Int) async throws -> String {
-        lock.lock()
-        recordedCalls.append((pageRange: pageRange, maxCharacters: maxCharacters))
-        lock.unlock()
+        lock.withLock {
+            recordedCalls.append((pageRange: pageRange, maxCharacters: maxCharacters))
+        }
 
         let text = pageRange == nil ? fullDocumentText : pageRangeText
         return String(text.prefix(maxCharacters))
@@ -1817,11 +1821,10 @@ private final class RecordingPDFPageTextExtractionService: PDFPageTextExtraction
     }
 
     func pages(from url: URL) async throws -> [PaperTextPage] {
-        lock.lock()
-        recordedCallCount += 1
-        let pages = pagesToReturn
-        lock.unlock()
-        return pages
+        lock.withLock {
+            recordedCallCount += 1
+            return pagesToReturn
+        }
     }
 }
 
@@ -1853,9 +1856,9 @@ private final class RecordingEmbeddingProvider: TextEmbeddingProvider, @unchecke
     }
 
     func embeddings(for texts: [String]) async throws -> [TextEmbedding] {
-        lock.lock()
-        recordedCallCount += 1
-        lock.unlock()
+        lock.withLock {
+            recordedCallCount += 1
+        }
         if fails {
             throw AppError.llm("synthetic embedding failure")
         }
@@ -1905,9 +1908,9 @@ private final class RecordingTextExtractionService: TextExtractionService, @unch
     }
 
     func pages(from url: URL, attachment: Attachment) async throws -> [PaperTextPage] {
-        lock.lock()
-        recordedCallCounts[attachment.id, default: 0] += 1
-        lock.unlock()
+        lock.withLock {
+            recordedCallCounts[attachment.id, default: 0] += 1
+        }
         return pagesByAttachmentID[attachment.id] ?? []
     }
 }

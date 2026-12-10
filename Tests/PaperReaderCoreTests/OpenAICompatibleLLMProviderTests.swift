@@ -372,14 +372,14 @@ final class OpenAICompatibleLLMProviderTests: XCTestCase {
             model: "gpt-5.4",
             messages: [LLMMessage(role: .user, content: "Reason")],
             temperature: 0.2,
-            thinkingEnabled: true,
+            thinkingMode: .enabled,
             thinkingEffort: .xhigh
         ))
         _ = try await provider.complete(request: LLMRequest(
             model: "gpt-4.1-mini",
             messages: [LLMMessage(role: .user, content: "Chat")],
             temperature: 0.2,
-            thinkingEnabled: true,
+            thinkingMode: .enabled,
             thinkingEffort: .high
         ))
     }

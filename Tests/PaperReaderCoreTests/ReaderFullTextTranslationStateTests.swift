@@ -317,15 +317,15 @@ private struct StubLayoutExtractionService: PDFLayoutExtractionService {
         [
             PDFTranslationPageLayout(
                 pageIndex: 0,
-                mediaBox: CGRect(x: 0, y: 0, width: 612, height: 792),
+                pageWidth: 612,
+                pageHeight: 792,
                 blocks: [
-                    PDFTranslationBlock(
+                    PDFLayoutBlock(
                         id: "b1",
                         pageIndex: 0,
-                        bounds: CGRect(x: 72, y: 700, width: 400, height: 20),
-                        sourceText: "Hello",
-                        fontSize: 12,
-                        alignment: .left
+                        rect: PDFLayoutRect(x: 72, y: 700, width: 400, height: 20),
+                        approximateLineHeight: 14,
+                        text: "Hello"
                     )
                 ]
             )

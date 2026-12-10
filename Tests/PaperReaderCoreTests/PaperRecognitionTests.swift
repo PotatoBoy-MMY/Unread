@@ -318,17 +318,24 @@ final class PaperRecognitionTests: XCTestCase {
             attachmentRepository: library.attachments,
             folderRepository: library.folders
         )
-        XCTAssertEqual(try await listInFolder.execute(folderID: nil).map(\.id), [imported.id])
-        XCTAssertEqual(try await listInFolder.execute(folderID: grandchild.id).map(\.id), [imported.id])
-        XCTAssertEqual(try await listInFolder.execute(folderID: child.id).map(\.id), [imported.id])
-        XCTAssertEqual(try await listInFolder.execute(folderID: root.id).map(\.id), [imported.id])
-        XCTAssertTrue(try await listInFolder.execute(folderID: otherRoot.id).isEmpty)
+        let allFolderIDs = try await listInFolder.execute(folderID: nil).map(\.id)
+        let grandchildIDs = try await listInFolder.execute(folderID: grandchild.id).map(\.id)
+        let childIDs = try await listInFolder.execute(folderID: child.id).map(\.id)
+        let rootIDs = try await listInFolder.execute(folderID: root.id).map(\.id)
+        let otherRootItems = try await listInFolder.execute(folderID: otherRoot.id)
+        XCTAssertEqual(allFolderIDs, [imported.id])
+        XCTAssertEqual(grandchildIDs, [imported.id])
+        XCTAssertEqual(childIDs, [imported.id])
+        XCTAssertEqual(rootIDs, [imported.id])
+        XCTAssertTrue(otherRootItems.isEmpty)
 
         // 相同 PDF 拖入另一个独立文件夹：复用唯一物理文件，不复制副本
         let reused = try await importer.execute(sourceURL: pdfURL, skipOnlineLookup: true, targetFolderID: otherRoot.id)
         XCTAssertEqual(reused.id, imported.id)
-        XCTAssertEqual(try await library.papers.list().count, 1)
-        XCTAssertEqual(try await listInFolder.execute(folderID: otherRoot.id).map(\.id), [imported.id])
+        let paperCountAfterReuse = try await library.papers.list().count
+        let otherRootIDsAfterReuse = try await listInFolder.execute(folderID: otherRoot.id).map(\.id)
+        XCTAssertEqual(paperCountAfterReuse, 1)
+        XCTAssertEqual(otherRootIDsAfterReuse, [imported.id])
 
         let storedPDFs = FileManager.default.enumerator(at: library.directory.appendingPathComponent("Library/papers"), includingPropertiesForKeys: nil)?
             .allObjects.compactMap { $0 as? URL }.filter { $0.pathExtension.lowercased() == "pdf" } ?? []
@@ -353,23 +360,32 @@ final class PaperRecognitionTests: XCTestCase {
         // 从父级拖入子级，父级仍保留可见
         treeVM.selectedFolderID = root.id
         await treeVM.movePaper(paperID: imported.id, toFolderID: child.id)
-        XCTAssertEqual(try await listInFolder.execute(folderID: root.id).map(\.id), [imported.id])
-        XCTAssertEqual(try await listInFolder.execute(folderID: child.id).map(\.id), [imported.id])
+        let rootIDsAfterChildMove = try await listInFolder.execute(folderID: root.id).map(\.id)
+        let childIDsAfterChildMove = try await listInFolder.execute(folderID: child.id).map(\.id)
+        XCTAssertEqual(rootIDsAfterChildMove, [imported.id])
+        XCTAssertEqual(childIDsAfterChildMove, [imported.id])
 
         // 跨分支移出到 otherRoot
         treeVM.selectedFolderID = root.id
         await treeVM.movePaper(paperID: imported.id, toFolderID: otherRoot.id)
-        XCTAssertTrue(try await listInFolder.execute(folderID: root.id).isEmpty)
-        XCTAssertTrue(try await listInFolder.execute(folderID: child.id).isEmpty)
-        XCTAssertTrue(try await listInFolder.execute(folderID: grandchild.id).isEmpty)
-        XCTAssertEqual(try await listInFolder.execute(folderID: otherRoot.id).map(\.id), [imported.id])
+        let rootAfterMoveOut = try await listInFolder.execute(folderID: root.id)
+        let childAfterMoveOut = try await listInFolder.execute(folderID: child.id)
+        let grandchildAfterMoveOut = try await listInFolder.execute(folderID: grandchild.id)
+        let otherRootIDsAfterMoveOut = try await listInFolder.execute(folderID: otherRoot.id).map(\.id)
+        XCTAssertTrue(rootAfterMoveOut.isEmpty)
+        XCTAssertTrue(childAfterMoveOut.isEmpty)
+        XCTAssertTrue(grandchildAfterMoveOut.isEmpty)
+        XCTAssertEqual(otherRootIDsAfterMoveOut, [imported.id])
 
         // Option 拖拽保留来源（多文件夹共享同一份文件）
         treeVM.selectedFolderID = otherRoot.id
         await treeVM.movePaper(paperID: imported.id, toFolderID: root.id, keepInSource: true)
-        XCTAssertEqual(try await listInFolder.execute(folderID: otherRoot.id).map(\.id), [imported.id])
-        XCTAssertEqual(try await listInFolder.execute(folderID: root.id).map(\.id), [imported.id])
-        XCTAssertEqual(try await library.papers.list().count, 1)
+        let finalOtherRootIDs = try await listInFolder.execute(folderID: otherRoot.id).map(\.id)
+        let finalRootIDs = try await listInFolder.execute(folderID: root.id).map(\.id)
+        let finalPaperCount = try await library.papers.list().count
+        XCTAssertEqual(finalOtherRootIDs, [imported.id])
+        XCTAssertEqual(finalRootIDs, [imported.id])
+        XCTAssertEqual(finalPaperCount, 1)
     }
 
     private func temporaryDirectory() throws -> URL {

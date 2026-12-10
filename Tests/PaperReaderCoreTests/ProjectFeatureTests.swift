@@ -1,5 +1,5 @@
 import Foundation
-import PaperReaderCore
+@testable import PaperReaderCore
 
 #if canImport(XCTest)
 import XCTest

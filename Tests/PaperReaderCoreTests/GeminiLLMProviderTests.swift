@@ -294,14 +294,14 @@ final class GeminiLLMProviderTests: XCTestCase {
                 model: "gemini-2.5-pro",
                 messages: [LLMMessage(role: .user, content: "Reason")],
                 temperature: 0.2,
-                thinkingEnabled: true,
+                thinkingMode: .enabled,
                 thinkingEffort: effort
             ))
             _ = try await provider.complete(request: LLMRequest(
                 model: "gemini-3-flash-preview",
                 messages: [LLMMessage(role: .user, content: "Reason")],
                 temperature: 0.2,
-                thinkingEnabled: true,
+                thinkingMode: .enabled,
                 thinkingEffort: effort
             ))
         }

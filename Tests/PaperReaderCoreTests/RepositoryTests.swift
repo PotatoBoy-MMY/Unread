@@ -257,8 +257,10 @@ final class RepositoryTests: XCTestCase {
         XCTAssertFalse(FileManager.default.fileExists(atPath: notesStoredURL.path))
         XCTAssertTrue(FileManager.default.fileExists(atPath: figureStoredURL.path))
         XCTAssertTrue(FileManager.default.fileExists(atPath: mainStoredURL.path))
-        XCTAssertEqual(try await attachmentRepository.supplementaryAttachments(for: paper.id).map(\.id), [figure.id])
-        XCTAssertEqual(try await attachmentRepository.attachments(for: paper.id, role: .paper).map(\.id), [paper.mainAttachmentID])
+        let remainingSupplementaryIDs = try await attachmentRepository.supplementaryAttachments(for: paper.id).map(\.id)
+        let remainingPaperIDs = try await attachmentRepository.attachments(for: paper.id, role: .paper).map(\.id)
+        XCTAssertEqual(remainingSupplementaryIDs, [figure.id])
+        XCTAssertEqual(remainingPaperIDs, [paper.mainAttachmentID])
     }
 
     func testDeleteSupplementaryAttachmentRejectsPaperZoneFile() async throws {
@@ -291,7 +293,8 @@ final class RepositoryTests: XCTestCase {
         }
 
         XCTAssertTrue(FileManager.default.fileExists(atPath: mainStoredURL.path))
-        XCTAssertEqual(try await attachmentRepository.attachments(for: paper.id, role: .paper).map(\.id), [mainAttachment.id])
+        let paperAttachments = try await attachmentRepository.attachments(for: paper.id, role: .paper).map(\.id)
+        XCTAssertEqual(paperAttachments, [mainAttachment.id])
     }
 
     func testLoadPaperForReadingCanLoadSpecificSupplementaryAttachment() async throws {
@@ -641,9 +644,12 @@ final class RepositoryTests: XCTestCase {
             fileStorageService: storage
         ).execute(paperID: "paper-delete-chat")
 
-        XCTAssertNil(try await chatRepository.findSession(id: session.id))
-        XCTAssertEqual(try await chatRepository.listSessions(for: "paper-delete-chat", projectID: nil), [])
-        XCTAssertEqual(try await chatRepository.messages(for: session.id), [])
+        let deletedSession = try await chatRepository.findSession(id: session.id)
+        let remainingSessions = try await chatRepository.listSessions(for: "paper-delete-chat", projectID: nil)
+        let remainingMessages = try await chatRepository.messages(for: session.id)
+        XCTAssertNil(deletedSession)
+        XCTAssertEqual(remainingSessions, [])
+        XCTAssertEqual(remainingMessages, [])
     }
 
     func testChatHistoryRemainsBoundToPaperAfterFolderMove() async throws {
@@ -741,7 +747,7 @@ final class RepositoryTests: XCTestCase {
             id: "project-1",
             name: "Project",
             description: nil,
-            mainPaperID: nil,
+            mainPaperID: "paper-1",
             createdAt: now,
             updatedAt: now
         ))
@@ -806,7 +812,8 @@ final class RepositoryTests: XCTestCase {
 
         try await repository.upsert(profile)
 
-        let loaded = try XCTUnwrap(try await repository.find(id: profile.id))
+        let foundProfile = try await repository.find(id: profile.id)
+        let loaded = try XCTUnwrap(foundProfile)
         let chatEnabled = try await repository.chatEnabledProfiles()
 
         XCTAssertEqual(loaded.providerKind, .deepSeek)

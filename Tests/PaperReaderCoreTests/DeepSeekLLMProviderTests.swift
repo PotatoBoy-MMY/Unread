@@ -471,7 +471,7 @@ final class DeepSeekLLMProviderTests: XCTestCase {
             _ = try await provider.complete(request: LLMRequest(
                 model: "deepseek-reasoner",
                 messages: [LLMMessage(role: .user, content: "Reason")],
-                thinkingEnabled: true,
+                thinkingMode: .enabled,
                 thinkingEffort: effort
             ))
         }

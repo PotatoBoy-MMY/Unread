@@ -118,7 +118,8 @@ final class AppUpdateTests: XCTestCase {
             feedService: StubAppUpdateFeedService(result: .success(newerRelease)),
             currentVersionProvider: { "0.2.0" }
         )
-        XCTAssertEqual(try await sameVersionUseCase.execute(), .upToDate(currentVersion: "0.2.0"))
+        let sameVersionResult = try await sameVersionUseCase.execute()
+        XCTAssertEqual(sameVersionResult, .upToDate(currentVersion: "0.2.0"))
 
         let prerelease = AppReleaseInfo(
             tagName: "v0.3.0-beta.1",
@@ -132,13 +133,15 @@ final class AppUpdateTests: XCTestCase {
             feedService: StubAppUpdateFeedService(result: .success(prerelease)),
             currentVersionProvider: { "0.1.0" }
         )
-        XCTAssertEqual(try await prereleaseUseCase.execute(), .upToDate(currentVersion: "0.1.0"))
+        let prereleaseResult = try await prereleaseUseCase.execute()
+        XCTAssertEqual(prereleaseResult, .upToDate(currentVersion: "0.1.0"))
 
         let noReleaseUseCase = CheckForAppUpdateUseCase(
             feedService: StubAppUpdateFeedService(result: .success(nil)),
             currentVersionProvider: { "0.1.0" }
         )
-        XCTAssertEqual(try await noReleaseUseCase.execute(), .upToDate(currentVersion: "0.1.0"))
+        let noReleaseResult = try await noReleaseUseCase.execute()
+        XCTAssertEqual(noReleaseResult, .upToDate(currentVersion: "0.1.0"))
     }
 
     func testChecksumParsingTargetResolutionAndBundleValidation() throws {

@@ -22,38 +22,41 @@ final class ChatMemoryUseCaseTests: XCTestCase {
             createdAt: now,
             updatedAt: now
         )
-        let messages = (0..<20).flatMap { turn in
-            [
-                ChatMessage(
-                    id: "user-\(turn)",
-                    sessionID: session.id,
-                    role: .user,
-                    content: turn == 0
-                        ? "Early task objective: compare the CMP oracle argument with the project retrieval plan."
-                        : "Follow-up question \(turn)",
-                    createdAt: now.addingTimeInterval(Double(turn * 2))
-                ),
-                ChatMessage(
-                    id: "assistant-\(turn)",
-                    sessionID: session.id,
-                    role: .assistant,
-                    content: "Answer \(turn)",
-                    createdAt: now.addingTimeInterval(Double(turn * 2 + 1))
-                )
-            ]
+        var messages: [ChatMessage] = []
+        for turn in 0..<20 {
+            messages.append(ChatMessage(
+                id: "user-\(turn)",
+                sessionID: session.id,
+                role: .user,
+                content: turn == 0
+                    ? "Early task objective: compare the CMP oracle argument with the project retrieval plan."
+                    : "Follow-up question \(turn)",
+                createdAt: now.addingTimeInterval(Double(turn * 2))
+            ))
+            messages.append(ChatMessage(
+                id: "assistant-\(turn)",
+                sessionID: session.id,
+                role: .assistant,
+                content: "Answer \(turn)",
+                createdAt: now.addingTimeInterval(Double(turn * 2 + 1))
+            ))
         }
 
         try await useCase.execute(session: session, messages: messages)
 
-        let sessionSummary = try XCTUnwrap(try await repository.sessionSummary(sessionID: session.id))
-        let projectSummary = try XCTUnwrap(try await repository.projectSummary(projectID: "project-1"))
+        let rawSessionSummary = try await repository.sessionSummary(sessionID: session.id)
+        let rawProjectSummary = try await repository.projectSummary(projectID: "project-1")
+        let sessionSummary = try XCTUnwrap(rawSessionSummary)
+        let projectSummary = try XCTUnwrap(rawProjectSummary)
         XCTAssertTrue(sessionSummary.summary.contains("Early task objective"))
         XCTAssertEqual(sessionSummary.summarizedMessageCount, 36)
         XCTAssertEqual(sessionSummary.lastSummarizedMessageID, "assistant-17")
         XCTAssertTrue(projectSummary.summary.contains("Early task objective"))
         XCTAssertEqual(projectSummary.sourceSessionIDs, [session.id])
-        XCTAssertNil(try await repository.sessionSummary(sessionID: "new-session"))
-        XCTAssertNotNil(try await repository.projectSummary(projectID: "project-1"))
+        let missingSessionSummary = try await repository.sessionSummary(sessionID: "new-session")
+        let existingProjectSummary = try await repository.projectSummary(projectID: "project-1")
+        XCTAssertNil(missingSessionSummary)
+        XCTAssertNotNil(existingProjectSummary)
     }
 }
 

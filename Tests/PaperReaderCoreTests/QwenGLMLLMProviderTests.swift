@@ -386,7 +386,7 @@ final class QwenGLMLLMProviderTests: XCTestCase {
             messages: [LLMMessage(role: .user, content: "Think")],
             temperature: 0.2,
             maxTokens: nil,
-            thinkingEnabled: true,
+            thinkingMode: .enabled,
             thinkingEffort: .low
         ))
         XCTAssertEqual(response.content, "ok")

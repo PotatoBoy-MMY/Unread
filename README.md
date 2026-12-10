@@ -133,3 +133,22 @@ swift build                             # 通过（Build complete! (42.13s)）
 swift test                              # 编译通过（Build complete! (5.32s)，本机仅 Command Line Tools，无 XCTest 运行时）
 swift run --skip-build PaperReaderSmokeTests  # 全量通过：PaperReader smoke tests passed.（跳过默认未启用的在线测试 PAPERREADER_MICROSOFT_LIVE 与 PAPERREADER_ENGINE_E2E）
 ```
+
+### 2026-12-10（XCTest 全量修复）：修复 14 个单元测试文件的 Swift 6 严格并发与接口漂移报错
+
+修改的文件：
+
+- `Tests/PaperReaderCoreTests/AnthropicLLMProviderTests.swift`、`DeepSeekLLMProviderTests.swift`、`GeminiLLMProviderTests.swift`、`OpenAICompatibleLLMProviderTests.swift`、`QwenGLMLLMProviderTests.swift`：将 `LLMRequest` 构造中的过时参数 `thinkingEnabled: true` 更新为 `thinkingMode: .enabled`。
+- `Tests/PaperReaderCoreTests/ModelProfileUseCaseTests.swift`：调整 `SaveModelProfileUseCase.execute` 实参顺序，使 `allowsThinking` / `isEnabledInChat` 位于 `temperature` / `maxTokens` 之前。
+- `Tests/PaperReaderCoreTests/AppUpdateTests.swift`、`ChatMemoryUseCaseTests.swift`、`PaperRecognitionTests.swift`、`RepositoryTests.swift`、`V02FeatureTests.swift`：将处于 `XCTAssert*` / `XCTUnwrap` 自动闭包中的 `try await` 表达式提前绑定为局部变量；改写 `ChatMemoryUseCaseTests` 中导致类型检查超时的长 `flatMap` 为显式循环；修正 `RepositoryTests` 中 `ResearchProject.mainPaperID` 为非空论文 ID；修正 `V02FeatureTests` 中 `EnsurePaperRAGIndexUseCase.execute` 返回数组后的 `.first?.modelVersion` 取值、可选 `score` 解包，以及 `async` 方法中的 `NSLock` 改用 `lock.withLock { ... }`。
+- `Tests/PaperReaderCoreTests/ProjectFeatureTests.swift`、`V02FeatureTests.swift`：改为 `@testable import PaperReaderCore`，使测试可访问 `SQLiteValue.intValue` / `stringValue`。
+- `Tests/PaperReaderCoreTests/ReaderFullTextTranslationStateTests.swift`、`ReaderImmersiveModeTests.swift`：同步 `StubLayoutExtractionService` 至现行 `PDFTranslationPageLayout` / `PDFLayoutBlock` / `PDFLayoutRect` 字段，以及 `ContextReference.quote` 属性。
+
+验证命令和结果：
+
+```bash
+swiftc -typecheck -swift-version 6 ... Tests/PaperReaderCoreTests/*.swift  # 临时 /tmp XCTest 桩合并类型检查：37/37 文件 0 错误（已清理临时桩）
+swift build                                                                # 通过（Build complete! (1.25s)）
+swift test                                                                 # 编译通过（Build complete! (10.84s)，本机仅 Command Line Tools，无 XCTest 运行时）
+swift run --skip-build PaperReaderSmokeTests                             # 全量通过：PaperReader smoke tests passed.（默认跳过在线测试 PAPERREADER_MICROSOFT_LIVE 与 PAPERREADER_ENGINE_E2E）
+```

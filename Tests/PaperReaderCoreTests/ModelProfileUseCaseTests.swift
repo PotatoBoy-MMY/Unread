@@ -50,10 +50,10 @@ final class ModelProfileUseCaseTests: XCTestCase {
             baseURL: nil,
             modelName: "claude-test",
             apiKey: "secret",
-            temperature: 1.4,
-            maxTokens: 2048,
             allowsThinking: false,
-            isEnabledInChat: false
+            isEnabledInChat: false,
+            temperature: 1.4,
+            maxTokens: 2048
         )
 
         XCTAssertEqual(added.temperature, 0.2)

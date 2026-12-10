@@ -188,7 +188,7 @@ final class ReaderImmersiveModeTests: XCTestCase {
 
         XCTAssertTrue(viewModel.isImmersiveMode)
         XCTAssertEqual(viewModel.pendingContextRefs.count, 1)
-        XCTAssertEqual(viewModel.pendingContextRefs.first?.selectedText, "Attention is all you need.")
+        XCTAssertEqual(viewModel.pendingContextRefs.first?.quote, "Attention is all you need.")
         XCTAssertNil(viewModel.selectedContext)
         XCTAssertEqual(viewModel.noteActionNoticeMessage, "已加入对话上下文，按 Esc 退出沉浸模式查看")
 

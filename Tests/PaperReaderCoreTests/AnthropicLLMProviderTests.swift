@@ -484,7 +484,7 @@ final class AnthropicLLMProviderTests: XCTestCase {
             messages: [LLMMessage(role: .user, content: "Reason")],
             temperature: 0.2,
             maxTokens: nil,
-            thinkingEnabled: true,
+            thinkingMode: .enabled,
             thinkingEffort: .xhigh
         ))
         _ = try await provider.complete(request: LLMRequest(
@@ -492,7 +492,7 @@ final class AnthropicLLMProviderTests: XCTestCase {
             messages: [LLMMessage(role: .user, content: "Chat")],
             temperature: 0.2,
             maxTokens: nil,
-            thinkingEnabled: true,
+            thinkingMode: .enabled,
             thinkingEffort: .high
         ))
     }
