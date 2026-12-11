@@ -223,6 +223,220 @@ final class ProjectFeatureTests: XCTestCase {
         XCTAssertFalse(tables.isEmpty, "paper_notes 表应存在")
     }
 
+    // MARK: - 项目功能修复回归测试
+
+    func testRemovePaperClearsSourcePreferencesAndIgnoresLegacyOrphans() async throws {
+        let baseURL = temporaryDirectory()
+        let database = try SQLiteDatabase(url: baseURL.appendingPathComponent("paperreader.sqlite"))
+        let projectRepo = SQLiteProjectRepository(database: database)
+        let paperRepo = SQLitePaperRepository(database: database)
+        let attachmentRepo = SQLiteAttachmentRepository(database: database)
+        let prefRepo = SQLiteProjectSourcePreferenceRepository(database: database)
+
+        let mainPaper = makePaper(id: UUID().uuidString)
+        let relPaper = makePaper(id: UUID().uuidString)
+        try await paperRepo.insert(mainPaper)
+        try await paperRepo.insert(relPaper)
+        let relAtt = Attachment(
+            id: UUID().uuidString,
+            paperID: relPaper.id,
+            fileName: "rel.pdf",
+            fileType: .pdf,
+            role: .paper,
+            relativePath: "Library/papers/\(relPaper.id)/main.pdf",
+            fileSize: 12,
+            checksum: "abc",
+            createdAt: Date()
+        )
+        try await attachmentRepo.insert(relAtt)
+
+        let project = try await CreateProjectUseCase(projectRepository: projectRepo)
+            .execute(name: "排除清理测试", description: nil, mainPaperID: mainPaper.id)
+        try await AddPapersToProjectUseCase(projectRepository: projectRepo)
+            .execute(projectID: project.id, paperIDs: [relPaper.id])
+        try await prefRepo.setSourceExcluded(
+            projectID: project.id,
+            paperID: relPaper.id,
+            attachmentID: relAtt.id,
+            sourceKind: .paperPDF,
+            isExcluded: true
+        )
+
+        try await RemovePaperFromProjectUseCase(projectRepository: projectRepo)
+            .execute(projectID: project.id, paperID: relPaper.id)
+        let afterRemove = try await prefRepo.preferences(projectID: project.id)
+        XCTAssertTrue(afterRemove.isEmpty)
+    }
+
+    func testCreateProjectAtomicAndReorderProtectsMainPaper() async throws {
+        let baseURL = temporaryDirectory()
+        let database = try SQLiteDatabase(url: baseURL.appendingPathComponent("paperreader.sqlite"))
+        let projectRepo = SQLiteProjectRepository(database: database)
+        let paperRepo = SQLitePaperRepository(database: database)
+        let create = CreateProjectUseCase(projectRepository: projectRepo)
+
+        do {
+            _ = try await create.execute(name: "孤儿", description: nil, mainPaperID: "non-existent")
+            XCTFail("应拒绝不存在的主论文")
+        } catch {}
+        let projects = try await projectRepo.list()
+        XCTAssertTrue(projects.isEmpty)
+
+        let p1 = makePaper(id: UUID().uuidString)
+        let p2 = makePaper(id: UUID().uuidString)
+        try await paperRepo.insert(p1)
+        try await paperRepo.insert(p2)
+        let project = try await create.execute(name: "排序测试", description: nil, mainPaperID: p1.id)
+        try await AddPapersToProjectUseCase(projectRepository: projectRepo)
+            .execute(projectID: project.id, paperIDs: [p2.id])
+
+        do {
+            try await SetProjectMainPaperUseCase(projectRepository: projectRepo)
+                .execute(projectID: project.id, paperID: "  ")
+            XCTFail("应拒绝空白主论文 ID")
+        } catch {}
+
+        do {
+            try await ReorderProjectPapersUseCase(projectRepository: projectRepo)
+                .execute(projectID: project.id, orderedPaperIDs: [p2.id, p1.id])
+            XCTFail("主论文不得移出首位")
+        } catch {}
+    }
+
+    @MainActor
+    func testProjectsAndDetailViewModelsSummaryFilterAndNoteSaving() async throws {
+        let baseURL = temporaryDirectory()
+        let database = try SQLiteDatabase(url: baseURL.appendingPathComponent("paperreader.sqlite"))
+        let projectRepo = SQLiteProjectRepository(database: database)
+        let paperRepo = SQLitePaperRepository(database: database)
+        let attachmentRepo = SQLiteAttachmentRepository(database: database)
+        let folderRepo = SQLiteFolderRepository(database: database)
+        let noteRepo = SQLiteProjectNoteRepository(database: database)
+        let prefRepo = SQLiteProjectSourcePreferenceRepository(database: database)
+        let indexRepo = SQLitePaperTextIndexRepository(database: database)
+        let storage = LocalFileStorageService(baseURL: baseURL)
+        let noteStorage = LocalProjectNoteStorage(baseURL: baseURL)
+
+        let mainPaper = makePaper(id: UUID().uuidString)
+        let relPaper = Paper(
+            id: UUID().uuidString,
+            title: "Attention Mechanism Survey",
+            authors: ["Alice"],
+            year: 2025,
+            venue: "NeurIPS",
+            doi: "10.1000/test",
+            abstract: nil,
+            tags: ["transformer"],
+            mainAttachmentID: nil,
+            createdAt: Date(),
+            updatedAt: Date()
+        )
+        try await paperRepo.insert(mainPaper)
+        try await paperRepo.insert(relPaper)
+        let project = try await CreateProjectUseCase(projectRepository: projectRepo)
+            .execute(name: "注意力调研", description: "核心梳理", mainPaperID: mainPaper.id)
+
+        let loadDetail = LoadProjectDetailUseCase(projectRepository: projectRepo)
+        let listVM = ProjectsViewModel(
+            listProjectsUseCase: ListProjectsUseCase(projectRepository: projectRepo),
+            createProjectUseCase: CreateProjectUseCase(projectRepository: projectRepo),
+            updateProjectUseCase: UpdateProjectUseCase(projectRepository: projectRepo),
+            deleteProjectUseCase: DeleteProjectUseCase(
+                projectRepository: projectRepo,
+                projectNoteRepository: noteRepo,
+                projectNoteStorage: noteStorage
+            ),
+            listPapersUseCase: ListPapersUseCase(paperRepository: paperRepo),
+            loadProjectDetailUseCase: loadDetail
+        )
+        await listVM.load()
+        XCTAssertEqual(listVM.paperCountsByProjectID[project.id], 1)
+        XCTAssertEqual(listVM.mainPaperTitlesByProjectID[project.id], mainPaper.title)
+        listVM.searchText = "注意力"
+        XCTAssertEqual(listVM.filteredProjects.map(\.id), [project.id])
+        listVM.searchText = "不存在关键词"
+        XCTAssertTrue(listVM.filteredProjects.isEmpty)
+
+        struct DummyExtractor: PDFTextExtractionService {
+            func text(from url: URL, pageRange: ClosedRange<Int>?, maxCharacters: Int) async throws -> String { "" }
+        }
+        let ensureText = EnsurePaperTextIndexUseCase(
+            attachmentRepository: attachmentRepo,
+            fileStorageService: storage,
+            textExtractionService: DummyExtractor(),
+            indexRepository: indexRepo
+        )
+        let warmPaper = WarmPaperTextIndexUseCase(paperRepository: paperRepo, ensureIndexUseCase: ensureText)
+        let listSourceStatus = ListProjectSourceIndexStatusUseCase(
+            projectRepository: projectRepo,
+            attachmentRepository: attachmentRepo,
+            fileStorageService: storage,
+            indexRepository: indexRepo,
+            sourcePreferenceRepository: prefRepo
+        )
+        let detailVM = ProjectDetailViewModel(
+            projectID: project.id,
+            loadProjectDetailUseCase: loadDetail,
+            updateProjectUseCase: UpdateProjectUseCase(projectRepository: projectRepo),
+            deleteProjectUseCase: DeleteProjectUseCase(
+                projectRepository: projectRepo,
+                projectNoteRepository: noteRepo,
+                projectNoteStorage: noteStorage
+            ),
+            listPapersUseCase: ListPapersUseCase(paperRepository: paperRepo),
+            listFoldersUseCase: ListFoldersUseCase(folderRepository: folderRepo),
+            listPapersInFolderUseCase: ListPapersInFolderUseCase(
+                paperRepository: paperRepo,
+                attachmentRepository: attachmentRepo,
+                folderRepository: folderRepo
+            ),
+            addPaperToProjectUseCase: AddPaperToProjectUseCase(projectRepository: projectRepo),
+            addPapersToProjectUseCase: AddPapersToProjectUseCase(projectRepository: projectRepo),
+            setProjectMainPaperUseCase: SetProjectMainPaperUseCase(projectRepository: projectRepo),
+            reorderProjectPapersUseCase: ReorderProjectPapersUseCase(projectRepository: projectRepo),
+            removePaperFromProjectUseCase: RemovePaperFromProjectUseCase(projectRepository: projectRepo),
+            loadProjectNoteUseCase: LoadProjectNoteUseCase(
+                projectNoteRepository: noteRepo,
+                projectNoteStorage: noteStorage
+            ),
+            saveProjectNoteUseCase: SaveProjectNoteUseCase(
+                projectRepository: projectRepo,
+                projectNoteRepository: noteRepo,
+                projectNoteStorage: noteStorage
+            ),
+            listProjectSourceIndexStatusUseCase: listSourceStatus,
+            setProjectSourceExclusionUseCase: SetProjectSourceExclusionUseCase(
+                projectRepository: projectRepo,
+                sourcePreferenceRepository: prefRepo
+            ),
+            warmProjectTextIndexesUseCase: WarmProjectTextIndexesUseCase(
+                projectRepository: projectRepo,
+                listStatusUseCase: listSourceStatus,
+                warmIndexUseCase: warmPaper
+            ),
+            rebuildPaperTextIndexUseCase: RebuildPaperTextIndexUseCase(
+                paperRepository: paperRepo,
+                ensureIndexUseCase: ensureText
+            )
+        )
+        await detailVM.load()
+        XCTAssertFalse(detailVM.canMovePaperUp(mainPaper.id))
+        XCTAssertFalse(detailVM.canMovePaperDown(mainPaper.id))
+
+        await detailVM.prepareAddPaperPicker()
+        detailVM.paperSearchText = "NeurIPS"
+        XCTAssertEqual(detailVM.availablePapersToAdd.map(\.id), [relPaper.id])
+        detailVM.toggleSelectAllAvailablePapers()
+        XCTAssertTrue(detailVM.areAllAvailablePapersSelected)
+        detailVM.resetAddPaperPickerState()
+        XCTAssertTrue(detailVM.paperSearchText.isEmpty)
+        XCTAssertTrue(detailVM.selectedPaperIDsToAdd.isEmpty)
+
+        let saved = await detailVM.saveNote(overrideContent: "更新后的笔记")
+        XCTAssertTrue(saved)
+        XCTAssertEqual(detailVM.noteStatusMessage, "笔记已保存")
+    }
+
     // MARK: - 辅助方法
 
     private func temporaryDirectory() -> URL {

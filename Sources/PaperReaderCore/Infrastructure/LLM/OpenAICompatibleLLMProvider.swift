@@ -233,6 +233,8 @@ public final class OpenAILLMProvider: LLMProvider, @unchecked Sendable {
                 } else {
                     throw AppError.llm(response.finishReason ?? "Model provider stream failed.")
                 }
+            } else {
+                throw AppError.llm("Model provider stream failed (\(type ?? "unknown")).")
             }
         default:
             break
@@ -335,6 +337,7 @@ private struct OpenAIResponseText: Encodable {
 
 private struct OpenAIReasoning: Encodable {
     let effort: String
+    let summary: String?
 
     init?(
         thinkingMode: LLMThinkingMode?,
@@ -349,6 +352,7 @@ private struct OpenAIReasoning: Encodable {
             if let model, Self.isNonReasoningModel(model: model) {
                 return nil
             }
+            summary = "auto"
             switch thinkingEffort ?? .medium {
             case .low:
                 effort = "low"
@@ -367,6 +371,7 @@ private struct OpenAIReasoning: Encodable {
             guard let model, Self.supportsNoneEffort(model: model) else {
                 return nil
             }
+            summary = nil
             effort = "none"
         }
     }

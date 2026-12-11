@@ -17,19 +17,22 @@ public struct LLMToolExecutionContext: Sendable {
     public let currentAttachmentID: String?
     public let projectID: String?
     public let contextRefs: [ContextReference]
+    public let userAttachments: [ChatMessageAttachment]
 
     public init(
         session: ChatSession,
         currentPage: Int,
         currentAttachmentID: String? = nil,
         projectID: String?,
-        contextRefs: [ContextReference]
+        contextRefs: [ContextReference],
+        userAttachments: [ChatMessageAttachment] = []
     ) {
         self.session = session
         self.currentPage = currentPage
         self.currentAttachmentID = currentAttachmentID
         self.projectID = projectID
         self.contextRefs = contextRefs
+        self.userAttachments = userAttachments
     }
 }
 

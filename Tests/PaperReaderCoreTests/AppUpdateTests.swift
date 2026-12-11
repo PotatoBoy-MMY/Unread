@@ -323,6 +323,18 @@ final class AppUpdateTests: XCTestCase {
         XCTAssertGreaterThan(source.size.width, 0)
         XCTAssertGreaterThan(source.size.height, 0)
 
+        let sourceRep = try XCTUnwrap(
+            (source.representations.first as? NSBitmapImageRep)
+                ?? source.tiffRepresentation.flatMap { NSBitmapImageRep(data: $0) }
+        )
+        XCTAssertEqual(sourceRep.pixelsWide, 1024)
+        XCTAssertEqual(sourceRep.pixelsHigh, 1024)
+        XCTAssertTrue(sourceRep.hasAlpha)
+        for (x, y) in [(0, 0), (1023, 0), (0, 1023), (1023, 1023)] {
+            XCTAssertEqual(sourceRep.colorAt(x: x, y: y)?.alphaComponent, 0)
+        }
+        XCTAssertGreaterThan(sourceRep.colorAt(x: 512, y: 512)?.alphaComponent ?? 0, 0.99)
+
         let dock = try XCTUnwrap(AppBrandIcon.loadDockNSImage(pixelSize: 256))
         XCTAssertEqual(dock.size.width, 256)
         XCTAssertEqual(dock.size.height, 256)

@@ -27,6 +27,10 @@ struct PaperInspectorView: View {
     let onAddAttachments: (String) -> Void
     let onOpenAttachment: (Paper, Attachment) -> Void
     let onDeleteAttachment: (Attachment) -> Void
+    var projects: [ResearchProject] = []
+    var availableProjects: [ResearchProject] = []
+    var onOpenProject: ((ResearchProject) -> Void)? = nil
+    var onAddToProject: ((ResearchProject, String) -> Void)? = nil
 
     @State private var showsAllAuthors = false
     @State private var showsFullAbstract = false
@@ -59,6 +63,9 @@ struct PaperInspectorView: View {
                             }
                         }
                         metadataSection(for: item.paper)
+                        if onOpenProject != nil || onAddToProject != nil {
+                            projectsSection(for: item)
+                        }
                         tagsSection(for: item)
                         filesSection(for: item)
                     }
@@ -281,6 +288,58 @@ struct PaperInspectorView: View {
             }
         } else {
             selectableValue("—")
+        }
+    }
+
+    private func projectsSection(for item: PaperLibraryItem) -> some View {
+        let memberIDs = Set(projects.map(\.id))
+        let addableProjects = availableProjects.filter { !memberIDs.contains($0.id) }
+        return VStack(alignment: .leading, spacing: PaperSpacing.sm) {
+            PaperDivider(tokens: tokens)
+            HStack {
+                sectionTitle("所属项目")
+                    .foregroundStyle(tokens.textPrimary)
+                Spacer(minLength: 0)
+                if let onAddToProject, !addableProjects.isEmpty {
+                    Menu("+ 加入") {
+                        ForEach(addableProjects) { project in
+                            Button(project.name) { onAddToProject(project, item.paper.id) }
+                        }
+                    }
+                    .menuStyle(.borderlessButton)
+                    .fixedSize()
+                    .font(.caption.weight(.medium))
+                    .foregroundStyle(tokens.accent)
+                }
+            }
+            if projects.isEmpty {
+                Text("未加入项目")
+                    .font(.caption)
+                    .foregroundStyle(tokens.textSecondary)
+            } else {
+                TagFlowLayout(spacing: PaperSpacing.xs) {
+                    ForEach(projects) { project in
+                        Button {
+                            onOpenProject?(project)
+                        } label: {
+                            HStack(spacing: 4) {
+                                Image(systemName: project.mainPaperID == item.paper.id ? "star.fill" : "folder")
+                                    .font(.system(size: 10, weight: .medium))
+                                Text(project.name)
+                                    .lineLimit(1)
+                            }
+                            .font(.caption)
+                            .foregroundStyle(tokens.accent)
+                            .padding(.horizontal, PaperSpacing.sm)
+                            .padding(.vertical, PaperSpacing.xs)
+                            .background(tokens.accentSoft.opacity(0.42), in: Capsule())
+                        }
+                        .buttonStyle(.plain)
+                        .disabled(onOpenProject == nil)
+                        .help(project.name)
+                    }
+                }
+            }
         }
     }
 

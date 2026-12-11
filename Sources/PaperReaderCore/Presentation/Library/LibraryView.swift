@@ -17,6 +17,7 @@ struct LibraryView: View {
     @ObservedObject var viewModel: LibraryViewModel
     let onOpenPaper: (Paper) -> Void
     let onOpenAttachment: (Paper, Attachment) -> Void
+    var onOpenProject: ((ResearchProject) -> Void)? = nil
     var onPaperDeleted: ((String) -> Void)? = nil
     @EnvironmentObject private var themeManager: ThemeManager
     @Environment(\.colorScheme) private var colorScheme
@@ -107,6 +108,15 @@ struct LibraryView: View {
         }
         .sheet(isPresented: $isShowingIdentifierImportSheet) {
             identifierImportSheet(tokens: tokens)
+        }
+        .onChange(of: viewModel.selectedPaperID) { _ in
+            Task { await viewModel.refreshSelectedPaperProjects() }
+        }
+        .onReceive(NotificationCenter.default.publisher(for: .paperReaderProjectsDidChange)) { _ in
+            Task {
+                await viewModel.refreshProjects()
+                await viewModel.refreshSelectedPaperProjects()
+            }
         }
         .alert("操作失败", isPresented: errorBinding) {
             Button("确定", role: .cancel) {}
@@ -418,6 +428,10 @@ struct LibraryView: View {
             },
             onCancelRenaming: { renamingPaperID = nil },
             onAddAttachments: { chooseSupplementaryFiles(for: item.id) },
+            availableProjects: viewModel.availableProjects,
+            onAddToProject: { project in
+                Task { await viewModel.addPaper(item.id, toProject: project) }
+            },
             onRemoveFromCurrentFolder: viewModel.selectedFolderID == nil ? nil : { removePaperFromCurrentFolder(item.id) },
             onDeletePaper: { deletePaper(item.id) }
         )
@@ -489,7 +503,13 @@ struct LibraryView: View {
             onSetReadingStatus: { setReadingStatus($0, for: $1) },
             onAddAttachments: { chooseSupplementaryFiles(for: $0) },
             onOpenAttachment: onOpenAttachment,
-            onDeleteAttachment: { deleteAttachment($0) }
+            onDeleteAttachment: { deleteAttachment($0) },
+            projects: viewModel.selectedPaperProjects,
+            availableProjects: viewModel.availableProjects,
+            onOpenProject: onOpenProject,
+            onAddToProject: { project, paperID in
+                Task { await viewModel.addPaper(paperID, toProject: project) }
+            }
         )
         .id(item?.id)
     }
@@ -776,6 +796,8 @@ private struct PaperRowView: View {
     let onRenamePaper: (String) -> Void
     let onCancelRenaming: () -> Void
     let onAddAttachments: () -> Void
+    let availableProjects: [ResearchProject]
+    let onAddToProject: (ResearchProject) -> Void
     let onRemoveFromCurrentFolder: (() -> Void)?
     let onDeletePaper: () -> Void
 
@@ -835,6 +857,13 @@ private struct PaperRowView: View {
             Button("重命名", action: onBeginRenaming)
                 .disabled(isEditingTitle)
             Button("添加附属文件", action: onAddAttachments)
+            if !availableProjects.isEmpty {
+                Menu("添加到项目") {
+                    ForEach(availableProjects) { project in
+                        Button(project.name) { onAddToProject(project) }
+                    }
+                }
+            }
             if let onRemoveFromCurrentFolder {
                 Divider()
                 Button("从当前文件夹移除", action: onRemoveFromCurrentFolder)

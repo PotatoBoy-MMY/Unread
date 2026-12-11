@@ -149,6 +149,7 @@ public struct SendChatMessageUseCase: Sendable {
             recentMessages: currentMessages,
             contextRefs: userMessage.contextRefs,
             currentPage: currentPage,
+            currentAttachmentID: currentAttachmentID,
             projectID: projectID ?? configuredSession.projectID,
             modelProfile: nil,
             automaticContextEnabled: includeAutomaticContext
@@ -166,7 +167,8 @@ public struct SendChatMessageUseCase: Sendable {
                 currentPage: currentPage,
                 currentAttachmentID: currentAttachmentID,
                 projectID: projectID ?? configuredSession.projectID,
-                contextRefs: userMessage.contextRefs
+                contextRefs: userMessage.contextRefs,
+                userAttachments: userMessage.attachments
             ),
             clientRequestIDBase: userMessage.id,
             allowToolCalls: allowToolCalls
@@ -230,6 +232,7 @@ public struct SendChatMessageUseCase: Sendable {
             recentMessages: currentMessages,
             contextRefs: userMessage.contextRefs,
             currentPage: currentPage,
+            currentAttachmentID: currentAttachmentID,
             projectID: projectID ?? configuredSession.projectID,
             modelProfile: nil,
             automaticContextEnabled: includeAutomaticContext
@@ -286,7 +289,8 @@ public struct SendChatMessageUseCase: Sendable {
             currentPage: currentPage,
             currentAttachmentID: currentAttachmentID,
             projectID: projectID ?? configuredSession.projectID,
-            contextRefs: userMessage.contextRefs
+            contextRefs: userMessage.contextRefs,
+            userAttachments: userMessage.attachments
         )
         let tools = allowToolCalls ? (await toolExecutor?.getTools() ?? [] ) : []
 
@@ -329,6 +333,8 @@ public struct SendChatMessageUseCase: Sendable {
                         await onEvent(.assistantReasoningDelta(messageID: assistantID, delta: responseReasoning))
                     }
                     if allowToolCalls && !response.toolCalls.isEmpty {
+                        var needsReasoningRoundSeparator = false
+                        var needsTextRoundSeparator = false
                         let completion = try await streamWithToolLoop(
                             modelProfileID: modelProfileID,
                             thinkingEnabled: thinkingEnabled,
@@ -340,6 +346,14 @@ public struct SendChatMessageUseCase: Sendable {
                             tools: tools,
                             clientRequestIDBase: userMessage.id,
                             startAssistantIfNeeded: startAssistantIfNeeded,
+                            onNewModelRound: {
+                                if !accumulatedReasoning.isEmpty {
+                                    needsReasoningRoundSeparator = true
+                                }
+                                if !accumulatedContent.isEmpty {
+                                    needsTextRoundSeparator = true
+                                }
+                            },
                             onProgress: { progress in
                                 await onEvent(.progress(progress))
                             },
@@ -348,14 +362,24 @@ public struct SendChatMessageUseCase: Sendable {
                                     return
                                 }
                                 await startAssistantIfNeeded()
-                                if !accumulatedReasoning.isEmpty && !accumulatedReasoning.hasSuffix("\n") {
-                                    accumulatedReasoning += "\n"
-                                    await onEvent(.assistantReasoningDelta(messageID: assistantID, delta: "\n"))
+                                if needsReasoningRoundSeparator {
+                                    needsReasoningRoundSeparator = false
+                                    if !accumulatedReasoning.isEmpty && !accumulatedReasoning.hasSuffix("\n") && !delta.hasPrefix("\n") {
+                                        accumulatedReasoning += "\n\n"
+                                        await onEvent(.assistantReasoningDelta(messageID: assistantID, delta: "\n\n"))
+                                    }
                                 }
                                 accumulatedReasoning += delta
                                 await onEvent(.assistantReasoningDelta(messageID: assistantID, delta: delta))
                             },
                             onDelta: { delta in
+                                if needsTextRoundSeparator {
+                                    needsTextRoundSeparator = false
+                                    if !accumulatedContent.isEmpty && !accumulatedContent.hasSuffix("\n") && !delta.hasPrefix("\n") {
+                                        try LLMProviderSafety.appendAssistantOutput("\n\n", to: &accumulatedContent)
+                                        await onEvent(.assistantDelta(messageID: assistantID, delta: "\n\n"))
+                                    }
+                                }
                                 try LLMProviderSafety.appendAssistantOutput(delta, to: &accumulatedContent)
                                 await onEvent(.assistantDelta(messageID: assistantID, delta: delta))
                             }
@@ -373,11 +397,11 @@ public struct SendChatMessageUseCase: Sendable {
                         let finalContent = try await ensureVisibleAssistantContent()
                         let assistantMessage = makeAssistantMessage(content: finalContent, response: persistedResponse)
                         try await chatRepository.appendMessage(assistantMessage)
-                        await updateChatMemoryIfNeeded(
+                        await onEvent(.assistantCompleted(assistantMessage))
+                        scheduleChatMemoryUpdate(
                             session: configuredSession,
                             messages: currentMessages + [userMessage, assistantMessage]
                         )
-                        await onEvent(.assistantCompleted(assistantMessage))
                         return
                     }
                     if accumulatedContent.isEmpty, !response.content.isEmpty {
@@ -390,11 +414,11 @@ public struct SendChatMessageUseCase: Sendable {
                         : accumulatedContent
                     let assistantMessage = makeAssistantMessage(content: finalContent, response: response)
                     try await chatRepository.appendMessage(assistantMessage)
-                    await updateChatMemoryIfNeeded(
+                    await onEvent(.assistantCompleted(assistantMessage))
+                    scheduleChatMemoryUpdate(
                         session: configuredSession,
                         messages: currentMessages + [userMessage, assistantMessage]
                     )
-                    await onEvent(.assistantCompleted(assistantMessage))
                     return
                 }
             }
@@ -409,25 +433,42 @@ public struct SendChatMessageUseCase: Sendable {
                 )
                 let assistantMessage = makeAssistantMessage(content: accumulatedContent, response: partialResponse)
                 try await chatRepository.appendMessage(assistantMessage)
-                await updateChatMemoryIfNeeded(
+                await onEvent(.assistantCompleted(assistantMessage))
+                scheduleChatMemoryUpdate(
                     session: configuredSession,
                     messages: currentMessages + [userMessage, assistantMessage]
                 )
-                await onEvent(.assistantCompleted(assistantMessage))
             }
             return
+        } catch {
+            if didStartAssistant && !accumulatedContent.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                let partialResponse = LLMResponse(
+                    content: accumulatedContent,
+                    finishReason: "stream_error",
+                    usage: latestResponse?.usage,
+                    providerMessageID: latestResponse?.providerMessageID,
+                    rawModel: latestResponse?.rawModel
+                )
+                let assistantMessage = makeAssistantMessage(content: accumulatedContent, response: partialResponse)
+                try? await chatRepository.appendMessage(assistantMessage)
+                await onEvent(.assistantCompleted(assistantMessage))
+            }
+            throw error
         }
 
         if didStartAssistant && !accumulatedContent.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
             let response = LLMResponse(content: accumulatedContent, finishReason: "stream_finished")
             let assistantMessage = makeAssistantMessage(content: accumulatedContent, response: response)
             try await chatRepository.appendMessage(assistantMessage)
-            await updateChatMemoryIfNeeded(
+            await onEvent(.assistantCompleted(assistantMessage))
+            scheduleChatMemoryUpdate(
                 session: configuredSession,
                 messages: currentMessages + [userMessage, assistantMessage]
             )
-            await onEvent(.assistantCompleted(assistantMessage))
+            return
         }
+
+        throw AppError.llm("模型连接中断，未返回有效内容，请重试。")
     }
 
     private func streamWithToolLoop(
@@ -441,6 +482,7 @@ public struct SendChatMessageUseCase: Sendable {
         tools: [LLMTool],
         clientRequestIDBase: String,
         startAssistantIfNeeded: () async -> Void,
+        onNewModelRound: () -> Void,
         onProgress: (SendChatMessageProgress) async -> Void,
         onReasoningDelta: (String) async -> Void,
         onDelta: (String) async throws -> Void
@@ -470,6 +512,7 @@ public struct SendChatMessageUseCase: Sendable {
                     try await emit(response.content)
                 }
             } else {
+                onNewModelRound()
                 await onProgress(.submittingToModel)
                 let stream = try await llmGateway.stream(request: LLMGatewayRequest(
                     modelProfileID: modelProfileID,
@@ -481,12 +524,16 @@ public struct SendChatMessageUseCase: Sendable {
                 ))
                 await onProgress(.thinking)
                 var roundContent = ""
+                var roundReceivedReasoning = false
                 var completedResponse: LLMResponse?
                 for try await event in stream {
                     try Task.checkCancellation()
                     switch event {
                     case .reasoningDelta(let delta):
-                        await onReasoningDelta(delta)
+                        if !delta.isEmpty {
+                            roundReceivedReasoning = true
+                            await onReasoningDelta(delta)
+                        }
                     case .textDelta(let delta):
                         try LLMProviderSafety.appendAssistantOutput(delta, to: &roundContent)
                         try await emit(delta)
@@ -496,13 +543,16 @@ public struct SendChatMessageUseCase: Sendable {
                 }
                 guard let completedResponse else {
                     guard !roundContent.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else {
-                        continue
+                        throw AppError.llm("模型连接中断，未返回有效内容，请重试。")
                     }
                     let response = LLMResponse(content: roundContent, finishReason: "stream_finished")
                     return ToolLoopCompletion(
                         response: responseWithContent(response, visibleContent),
                         traceEntries: toolTraceEntries
                     )
+                }
+                if !roundReceivedReasoning, let completedReasoning = completedResponse.reasoningContent?.emptyAsNil {
+                    await onReasoningDelta(completedReasoning)
                 }
 
                 let content = completedResponse.content.isEmpty ? roundContent : completedResponse.content
@@ -534,6 +584,7 @@ public struct SendChatMessageUseCase: Sendable {
             await onProgress(.organizingAnswer)
         }
 
+        onNewModelRound()
         await onProgress(.submittingToModel)
         let stream = try await llmGateway.stream(request: LLMGatewayRequest(
             modelProfileID: modelProfileID,
@@ -548,12 +599,16 @@ public struct SendChatMessageUseCase: Sendable {
         ))
         await onProgress(.thinking)
         var finalContent = ""
+        var finalReceivedReasoning = false
         var finalResponse: LLMResponse?
         for try await event in stream {
             try Task.checkCancellation()
             switch event {
             case .reasoningDelta(let delta):
-                await onReasoningDelta(delta)
+                if !delta.isEmpty {
+                    finalReceivedReasoning = true
+                    await onReasoningDelta(delta)
+                }
             case .textDelta(let delta):
                 try LLMProviderSafety.appendAssistantOutput(delta, to: &finalContent)
                 try await emit(delta)
@@ -563,6 +618,9 @@ public struct SendChatMessageUseCase: Sendable {
         }
 
         if let finalResponse {
+            if !finalReceivedReasoning, let completedReasoning = finalResponse.reasoningContent?.emptyAsNil {
+                await onReasoningDelta(completedReasoning)
+            }
             let responseContent = finalResponse.content.isEmpty ? finalContent : finalResponse.content
             if finalContent.isEmpty, !responseContent.isEmpty {
                 try await emit(responseContent)
@@ -576,6 +634,9 @@ public struct SendChatMessageUseCase: Sendable {
                     traceEntries: toolTraceEntries
                 )
             }
+        } else if finalContent.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty,
+                  visibleContent.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+            throw AppError.llm("模型连接中断，未返回有效内容，请重试。")
         }
 
         if visibleContent.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
@@ -740,6 +801,7 @@ public struct SendChatMessageUseCase: Sendable {
             remainingToolTokens = max(0, remainingToolTokens - budgeted.usedTokens)
             toolTraceEntries.append(contentsOf: traceEntries(
                 for: budgeted.result,
+                rawResult: result,
                 originalTokens: budgeted.originalTokens,
                 usedTokens: budgeted.usedTokens
             ))
@@ -779,7 +841,8 @@ public struct SendChatMessageUseCase: Sendable {
         let originalTokens = ContextBudget.estimatedTokens(for: result.content)
         guard originalTokens <= remainingToolTokens else {
             if remainingToolTokens >= ToolLoop.minimumTruncatedTokens {
-                let truncated = truncatedText(result.content, tokenLimit: remainingToolTokens)
+                let truncated = structurallyTruncatedSearchPayload(from: result.content, tokenLimit: remainingToolTokens)
+                    ?? truncatedText(result.content, tokenLimit: remainingToolTokens)
                 return (
                     LLMToolResult(
                         toolCallID: result.toolCallID,
@@ -806,31 +869,107 @@ public struct SendChatMessageUseCase: Sendable {
         return (result, originalTokens, originalTokens)
     }
 
+    private func structurallyTruncatedSearchPayload(from rawJSON: String, tokenLimit: Int) -> String? {
+        guard let payload = try? JSONDecoder().decode(ToolSearchTracePayload.self, from: Data(rawJSON.utf8)),
+              payload.tool == "search_paper_text",
+              !payload.results.isEmpty else {
+            return nil
+        }
+        let encoder = JSONEncoder()
+        encoder.outputFormatting = [.sortedKeys]
+
+        func encodedJSON(results: [ToolSearchTraceResult]) -> String? {
+            var copy = payload
+            copy.truncated = true
+            copy.results = results
+            guard let data = try? encoder.encode(copy) else {
+                return nil
+            }
+            return String(data: data, encoding: .utf8)
+        }
+
+        var kept: [ToolSearchTraceResult] = []
+        var bestEncoded: String?
+        for item in payload.results {
+            let candidate = kept + [item]
+            if let encoded = encodedJSON(results: candidate),
+               ContextBudget.estimatedTokens(for: encoded) <= tokenLimit {
+                kept = candidate
+                bestEncoded = encoded
+            } else if kept.isEmpty {
+                var trimmedItem = item
+                let emptyShellTokens = encodedJSON(results: []).map(ContextBudget.estimatedTokens(for:)) ?? 0
+                var itemShell = item
+                itemShell.text = ""
+                let overheadTokens = encodedJSON(results: [itemShell]).map(ContextBudget.estimatedTokens(for:)) ?? emptyShellTokens
+                let textBudget = tokenLimit - overheadTokens - 8
+                if textBudget >= 8 {
+                    trimmedItem.text = ContextBudget.truncatedText(item.text, tokenLimit: textBudget, suffix: "...[因预算截断]")
+                    if let encoded = encodedJSON(results: [trimmedItem]),
+                       ContextBudget.estimatedTokens(for: encoded) <= tokenLimit {
+                        bestEncoded = encoded
+                    }
+                }
+                break
+            } else {
+                break
+            }
+        }
+        return bestEncoded
+    }
+
     private func traceEntries(
         for result: LLMToolResult,
+        rawResult: LLMToolResult,
         originalTokens: Int,
         usedTokens: Int
     ) -> [ContextCompositionEntry] {
-        if let searchPayload = try? JSONDecoder().decode(ToolSearchTracePayload.self, from: Data(result.content.utf8)),
-           searchPayload.tool == "search_paper_text" {
+        let decodedBudgeted = try? JSONDecoder().decode(ToolSearchTracePayload.self, from: Data(result.content.utf8))
+        let decodedRaw = try? JSONDecoder().decode(ToolSearchTracePayload.self, from: Data(rawResult.content.utf8))
+        if let rawPayload = decodedRaw, rawPayload.tool == "search_paper_text" {
+            let keptByRank: [Int: ToolSearchTraceResult] = {
+                guard let budgetedPayload = decodedBudgeted, budgetedPayload.tool == "search_paper_text" else {
+                    return [:]
+                }
+                return Dictionary(uniqueKeysWithValues: budgetedPayload.results.map { ($0.rank, $0) })
+            }()
             var remaining = usedTokens
-            return searchPayload.results.map { item in
-                let itemTokens = ContextBudget.estimatedTokens(for: item.text)
-                let itemUsedTokens = min(itemTokens, remaining)
-                remaining = max(0, remaining - itemUsedTokens)
+            return rawPayload.results.map { item in
+                let itemOriginalTokens = ContextBudget.estimatedTokens(for: item.text)
+                let itemUsedTokens: Int
+                let decision: ContextSourceDecision
+                if !keptByRank.isEmpty {
+                    if let kept = keptByRank[item.rank] {
+                        itemUsedTokens = min(itemOriginalTokens, ContextBudget.estimatedTokens(for: kept.text))
+                        decision = kept.text.count < item.text.count ? .truncated : .included
+                    } else {
+                        itemUsedTokens = 0
+                        decision = .dropped
+                    }
+                } else {
+                    itemUsedTokens = min(itemOriginalTokens, remaining)
+                    remaining = max(0, remaining - itemUsedTokens)
+                    if itemUsedTokens <= 0 {
+                        decision = .dropped
+                    } else if itemUsedTokens < itemOriginalTokens {
+                        decision = .truncated
+                    } else {
+                        decision = .included
+                    }
+                }
                 return ContextCompositionEntry(
                     sourceID: "tool:\(result.toolCallID):\(item.rank)",
                     sourceType: .toolResult,
                     title: "工具检索：\(item.title)，片段 \(item.chunkIndex + 1)",
                     paperID: item.paperID,
-                    attachmentID: nil,
+                    attachmentID: item.attachmentID,
                     paperTitle: item.title,
                     pageStart: item.pageStart,
                     pageEnd: item.pageEnd,
                     score: item.score,
-                    decision: itemUsedTokens > 0 ? .included : .dropped,
+                    decision: decision,
                     reason: "returned by \(result.toolName) within global tool budget",
-                    originalTokens: itemTokens,
+                    originalTokens: itemOriginalTokens,
                     usedTokens: itemUsedTokens
                 )
             }
@@ -878,6 +1017,21 @@ public struct SendChatMessageUseCase: Sendable {
         ContextBudget.truncatedText(text, tokenLimit: tokenLimit, suffix: "\n...[因工具结果预算截断]")
     }
 
+    private func scheduleChatMemoryUpdate(session: ChatSession, messages: [ChatMessage]) {
+        guard let chatMemoryUpdater else {
+            return
+        }
+        Task.detached(priority: .utility) {
+            do {
+                try await chatMemoryUpdater.execute(session: session, messages: messages)
+            } catch {
+                #if DEBUG
+                print("[SendChatMessageUseCase] 聊天内存更新失败: \(error)")
+                #endif
+            }
+        }
+    }
+
     private func updateChatMemoryIfNeeded(session: ChatSession, messages: [ChatMessage]) async {
         guard let chatMemoryUpdater else {
             return
@@ -901,18 +1055,29 @@ private extension String {
     }
 }
 
-private struct ToolSearchTracePayload: Decodable {
+private struct ToolSearchTracePayload: Codable {
+    let schemaVersion: String?
     let tool: String
-    let results: [ToolSearchTraceResult]
+    let query: String?
+    let scope: String?
+    let requestedPage: Int?
+    var truncated: Bool?
+    var results: [ToolSearchTraceResult]
 }
 
-private struct ToolSearchTraceResult: Decodable {
+private struct ToolSearchTraceResult: Codable {
     let rank: Int
     let paperID: String
+    let attachmentID: String?
     let title: String
+    let sourceKind: String?
+    let sourceFileName: String?
+    let sectionKey: String?
+    let sectionTitle: String?
     let chunkIndex: Int
+    let pageLabel: String?
     let pageStart: Int
     let pageEnd: Int
     let score: Double
-    let text: String
+    var text: String
 }

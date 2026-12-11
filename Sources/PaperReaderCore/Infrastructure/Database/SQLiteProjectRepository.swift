@@ -38,7 +38,7 @@ public final class SQLiteProjectRepository: ProjectRepository, @unchecked Sendab
             bindings: [
                 .text(project.name),
                 project.description.map { .text($0) } ?? .null,
-                .text(project.mainPaperID),
+                project.mainPaperID.isEmpty ? .null : .text(project.mainPaperID),
                 .text(DateCoding.encode(project.updatedAt)),
                 .text(project.id)
             ]
@@ -48,8 +48,80 @@ public final class SQLiteProjectRepository: ProjectRepository, @unchecked Sendab
     public func delete(id: String) async throws {
         try database.executeTransaction([
             (sql: "DELETE FROM chat_sessions WHERE session_scope = 'project' AND project_id = ?;", bindings: [.text(id)]),
+            (sql: "UPDATE chat_sessions SET project_id = NULL WHERE session_scope != 'project' AND project_id = ?;", bindings: [.text(id)]),
             (sql: "DELETE FROM projects WHERE id = ?;", bindings: [.text(id)])
         ])
+    }
+
+    func createWithMainPaper(_ project: ResearchProject) async throws {
+        let now = DateCoding.encode(project.createdAt)
+        try database.executeTransaction([
+            (sql: """
+                INSERT INTO projects (id, name, description, main_paper_id, created_at, updated_at)
+                VALUES (?, ?, ?, ?, ?, ?);
+                """,
+             bindings: project.bindings),
+            (sql: """
+                INSERT INTO project_papers (project_id, paper_id, role, order_index, created_at, updated_at)
+                VALUES (?, ?, ?, 0, ?, ?)
+                ON CONFLICT(project_id, paper_id) DO UPDATE SET
+                    role = excluded.role,
+                    order_index = excluded.order_index,
+                    updated_at = excluded.updated_at;
+                """,
+             bindings: [
+                .text(project.id),
+                .text(project.mainPaperID),
+                .text(ProjectPaperRole.main.rawValue),
+                .text(now),
+                .text(now)
+             ])
+        ])
+    }
+
+    func replacePaperRolesAndOrder(
+        projectID: String,
+        orderedEntries: [(paperID: String, role: ProjectPaperRole)],
+        updatedMainPaperID: String? = nil
+    ) async throws {
+        let now = DateCoding.encode(Date())
+        try database.executeTransaction { transaction in
+            for (offset, entry) in orderedEntries.enumerated() {
+                try transaction.execute(
+                    """
+                    INSERT INTO project_papers (project_id, paper_id, role, order_index, created_at, updated_at)
+                    VALUES (?, ?, ?, ?, ?, ?)
+                    ON CONFLICT(project_id, paper_id) DO UPDATE SET
+                        role = excluded.role,
+                        order_index = excluded.order_index,
+                        updated_at = excluded.updated_at;
+                    """,
+                    bindings: [
+                        .text(projectID),
+                        .text(entry.paperID),
+                        .text(entry.role.rawValue),
+                        .int(Int64(offset)),
+                        .text(now),
+                        .text(now)
+                    ]
+                )
+            }
+            if let updatedMainPaperID {
+                try transaction.execute(
+                    "UPDATE projects SET main_paper_id = ?, updated_at = ? WHERE id = ?;",
+                    bindings: [
+                        updatedMainPaperID.isEmpty ? .null : .text(updatedMainPaperID),
+                        .text(now),
+                        .text(projectID)
+                    ]
+                )
+            } else {
+                try transaction.execute(
+                    "UPDATE projects SET updated_at = ? WHERE id = ?;",
+                    bindings: [.text(now), .text(projectID)]
+                )
+            }
+        }
     }
 
     public func list() async throws -> [ResearchProject] {
@@ -103,6 +175,13 @@ public final class SQLiteProjectRepository: ProjectRepository, @unchecked Sendab
                 bindings: [.text(projectID), .text(paperID), .text(projectID), .text(paperID)]
             )
             if changes > 0 {
+                try transaction.execute(
+                    """
+                    DELETE FROM project_source_preferences
+                    WHERE project_id = ? AND paper_id = ?;
+                    """,
+                    bindings: [.text(projectID), .text(paperID)]
+                )
                 try transaction.execute(
                     "UPDATE projects SET updated_at = ? WHERE id = ?;",
                     bindings: [.text(now), .text(projectID)]

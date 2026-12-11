@@ -1,14 +1,20 @@
-// 作用：展示项目列表和新建项目表单。
-// 运行：在主窗口切换至项目页时加载。
-// 输入：ProjectsViewModel 和打开项目的回调。
-// 输出：项目列表、编辑操作和项目详情导航。
-// 注意事项：项目关联已入库的论文，页面配色取自当前主题。
+//
+//  ProjectsView.swift
+//  PaperReaderCore
+//
+//  作用：展示研究项目列表、搜索栏与新建项目表单，支持编辑与删除项目。
+//  运行：在主窗口切换至项目页时加载。
+//  输入：ProjectsViewModel、打开项目回调与删除项目通知回调。
+//  输出：含主论文与论文篇数摘要的项目卡片列表及项目详情导航。
+//  注意事项：项目引用论文库中已有论文，不复制 PDF 文件；配色取自当前主题。
+//
 
 import SwiftUI
 
 struct ProjectsView: View {
     @ObservedObject var viewModel: ProjectsViewModel
     let onOpenProject: (ResearchProject) -> Void
+    var onProjectDeleted: ((String) -> Void)? = nil
     @State private var projectToDelete: ResearchProject?
     @FocusState private var isCreatingProjectNameFocused: Bool
     @ObservedObject private var commandRelay = AppCommandRelay.shared
@@ -39,6 +45,11 @@ struct ProjectsView: View {
             guard isPending, commandRelay.consumeNewProject() else { return }
             focusNewProjectName()
         }
+        .onReceive(NotificationCenter.default.publisher(for: .paperReaderProjectsDidChange)) { _ in
+            Task {
+                await viewModel.load()
+            }
+        }
         .alert("操作失败", isPresented: errorBinding) {
             Button("确定", role: .cancel) {}
         } message: {
@@ -54,9 +65,12 @@ struct ProjectsView: View {
             message: "只会删除项目、项目关系和项目 Markdown 笔记，不会删除论文库中的 PDF。",
             isPresented: deleteBinding
         ) {
-            if let projectToDelete {
+            if let project = projectToDelete {
                 Task {
-                    await viewModel.deleteProject(projectToDelete.id)
+                    let deleted = await viewModel.deleteProject(project.id)
+                    if deleted {
+                        onProjectDeleted?(project.id)
+                    }
                 }
             }
             projectToDelete = nil
@@ -64,10 +78,25 @@ struct ProjectsView: View {
     }
 
     private func header(tokens: ThemeTokens) -> some View {
-        VStack(alignment: .leading, spacing: 6) {
-            Text("项目")
-                .font(.title2.weight(.semibold))
-                .foregroundStyle(tokens.textPrimary)
+        HStack(spacing: PaperSpacing.md) {
+            HStack(alignment: .firstTextBaseline, spacing: PaperSpacing.sm) {
+                Text("项目")
+                    .font(.title2.weight(.semibold))
+                    .foregroundStyle(tokens.textPrimary)
+                if !viewModel.projects.isEmpty {
+                    Text("\(viewModel.projects.count)")
+                        .font(.caption.monospacedDigit())
+                        .foregroundStyle(tokens.textTertiary)
+                }
+            }
+
+            Spacer()
+
+            if !viewModel.projects.isEmpty {
+                TextField("搜索项目或主论文", text: $viewModel.searchText)
+                    .textFieldStyle(.roundedBorder)
+                    .frame(width: 220)
+            }
         }
     }
 
@@ -78,19 +107,31 @@ struct ProjectsView: View {
                     .textFieldStyle(.roundedBorder)
                     .frame(width: 180)
                     .focused($isCreatingProjectNameFocused)
+                    .onSubmit {
+                        guard !isCreateDisabled else { return }
+                        Task { await viewModel.createProject() }
+                    }
 
                 paperPicker(tokens: tokens)
 
                 TextField("描述（可选）", text: $viewModel.newProjectDescription, axis: .vertical)
                     .textFieldStyle(.roundedBorder)
-                    .lineLimit(2...4)
+                    .lineLimit(1...3)
 
                 Button {
                     Task {
                         await viewModel.createProject()
                     }
                 } label: {
-                    Label("创建", systemImage: "plus")
+                    if viewModel.isCreating {
+                        HStack(spacing: 5) {
+                            ProgressView()
+                                .controlSize(.small)
+                            Text("创建中")
+                        }
+                    } else {
+                        Label("创建", systemImage: "plus")
+                    }
                 }
                 .buttonStyle(PaperGlassButtonStyle(.primary, compact: true))
                 .disabled(isCreateDisabled)
@@ -98,9 +139,10 @@ struct ProjectsView: View {
         }
     }
 
-    /// 创建按钮禁用条件：名称或主论文未填。
+    /// 创建按钮禁用条件：正在创建、名称或主论文未填。
     private var isCreateDisabled: Bool {
-        viewModel.newProjectName.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+        viewModel.isCreating
+            || viewModel.newProjectName.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
             || viewModel.selectedMainPaperID == nil
     }
 
@@ -119,23 +161,22 @@ struct ProjectsView: View {
 
         return PaperMenuButton(
             tokens: tokens,
-            title: selectedTitle ?? "选择主论文…",
+            title: selectedTitle ?? (viewModel.availablePapers.isEmpty ? "暂无论文可选" : "选择主论文…"),
             systemImage: "doc.text",
             prominence: .secondary,
             size: .compact,
             maxLabelWidth: 220
         ) {
-            Button {
-                viewModel.selectedMainPaperID = nil
-            } label: {
-                if viewModel.selectedMainPaperID == nil {
-                    Label("选择主论文…", systemImage: "checkmark")
-                } else {
-                    Text("不选择主论文")
+            if viewModel.availablePapers.isEmpty {
+                Button("论文库中暂无论文") {}
+                    .disabled(true)
+            } else {
+                if viewModel.selectedMainPaperID != nil {
+                    Button("清除选择") {
+                        viewModel.selectedMainPaperID = nil
+                    }
+                    Divider()
                 }
-            }
-            if !viewModel.availablePapers.isEmpty {
-                Divider()
                 ForEach(viewModel.availablePapers) { paper in
                     Button {
                         viewModel.selectedMainPaperID = paper.id
@@ -149,22 +190,32 @@ struct ProjectsView: View {
                 }
             }
         }
+        .disabled(viewModel.isCreating || viewModel.availablePapers.isEmpty)
         .accessibilityLabel("主论文")
     }
 
     private func projectList(tokens: ThemeTokens) -> some View {
         Group {
-            if viewModel.isLoading {
+            if viewModel.isLoading && viewModel.projects.isEmpty {
                 ProgressView()
                     .frame(maxWidth: .infinity, maxHeight: .infinity)
             } else if viewModel.projects.isEmpty {
                 emptyProjects(tokens: tokens)
+            } else if viewModel.filteredProjects.isEmpty {
+                PaperEmptyState(
+                    tokens: tokens,
+                    systemImage: "magnifyingglass",
+                    title: "没有匹配的项目",
+                    message: nil
+                )
             } else {
                 PaperScrollView {
                     LazyVStack(spacing: PaperSpacing.sm) {
-                        ForEach(viewModel.projects) { project in
+                        ForEach(viewModel.filteredProjects) { project in
                             ProjectCardRow(
                                 project: project,
+                                mainPaperTitle: viewModel.mainPaperTitlesByProjectID[project.id],
+                                paperCount: viewModel.paperCountsByProjectID[project.id],
                                 tokens: tokens,
                                 onOpen: {
                                     onOpenProject(project)
@@ -191,12 +242,14 @@ struct ProjectsView: View {
             title: "还没有项目",
             message: nil
         ) {
-            Button {
-                focusNewProjectName()
-            } label: {
-                Label("新建项目", systemImage: "plus")
+            if !viewModel.availablePapers.isEmpty {
+                Button {
+                    focusNewProjectName()
+                } label: {
+                    Label("新建项目", systemImage: "plus")
+                }
+                .buttonStyle(PaperGlassButtonStyle(.primary, compact: true))
             }
-            .buttonStyle(PaperGlassButtonStyle(.primary, compact: true))
         }
     }
 
@@ -220,7 +273,10 @@ struct ProjectsView: View {
                         await viewModel.saveEditing()
                     }
                 }
-                .disabled(viewModel.editingProjectName.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
+                .disabled(
+                    viewModel.isSavingEdit
+                        || viewModel.editingProjectName.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+                )
                 .buttonStyle(PaperGlassButtonStyle(.primary, compact: true))
             }
         }
@@ -260,15 +316,29 @@ struct ProjectsView: View {
     }
 }
 
-/// 项目列表卡片行：hover 时提升描边强度，右侧保留编辑 / 删除操作。
+/// 项目列表卡片行：hover 时提升描边强度，展示主论文、论文篇数与更新时间，右侧保留编辑 / 删除操作。
 private struct ProjectCardRow: View {
     let project: ResearchProject
+    let mainPaperTitle: String?
+    let paperCount: Int?
     let tokens: ThemeTokens
     let onOpen: () -> Void
     let onEdit: () -> Void
     let onDelete: () -> Void
 
     @State private var isHovering = false
+
+    private var metadataLine: String {
+        var parts: [String] = []
+        if let paperCount {
+            parts.append("\(paperCount) 篇")
+        }
+        if let mainPaperTitle, !mainPaperTitle.isEmpty {
+            parts.append("主论文：\(mainPaperTitle)")
+        }
+        parts.append(project.updatedAt.formatted(date: .abbreviated, time: .shortened))
+        return parts.joined(separator: " · ")
+    }
 
     var body: some View {
         PaperCard(
@@ -282,15 +352,17 @@ private struct ProjectCardRow: View {
                         Text(project.name)
                             .font(.headline)
                             .foregroundStyle(tokens.textPrimary)
+                            .lineLimit(1)
                         if let description = project.description, !description.isEmpty {
                             Text(description)
                                 .font(.caption)
                                 .foregroundStyle(tokens.textSecondary)
                                 .lineLimit(2)
                         }
-                        Text(project.updatedAt.formatted(date: .abbreviated, time: .shortened))
+                        Text(metadataLine)
                             .font(.caption2)
                             .foregroundStyle(tokens.textTertiary)
+                            .lineLimit(1)
                     }
                     .frame(maxWidth: .infinity, alignment: .leading)
                     .contentShape(Rectangle())

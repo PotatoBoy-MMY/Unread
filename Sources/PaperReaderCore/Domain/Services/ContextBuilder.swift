@@ -17,6 +17,7 @@ public struct ContextBuildRequest: Sendable {
     public let recentMessages: [ChatMessage]
     public let contextRefs: [ContextReference]
     public let currentPage: Int
+    public let currentAttachmentID: String?
     public let projectID: String?
     public let modelProfile: ModelProfile?
     public let automaticContextEnabled: Bool
@@ -27,6 +28,7 @@ public struct ContextBuildRequest: Sendable {
         recentMessages: [ChatMessage],
         contextRefs: [ContextReference],
         currentPage: Int,
+        currentAttachmentID: String? = nil,
         projectID: String?,
         modelProfile: ModelProfile?,
         automaticContextEnabled: Bool = true
@@ -36,6 +38,7 @@ public struct ContextBuildRequest: Sendable {
         self.recentMessages = recentMessages
         self.contextRefs = contextRefs
         self.currentPage = currentPage
+        self.currentAttachmentID = currentAttachmentID
         self.projectID = projectID
         self.modelProfile = modelProfile
         self.automaticContextEnabled = automaticContextEnabled

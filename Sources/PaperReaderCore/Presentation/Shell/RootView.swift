@@ -53,14 +53,18 @@ public struct RootView: View {
             importPaperFromIdentifierUseCase: container.importPaperFromIdentifierUseCase,
             exportLibraryUseCase: container.exportLibraryUseCase,
             searchLibraryUseCase: container.searchLibraryUseCase,
-            removePaperFromFolderUseCase: container.removePaperFromFolderUseCase
+            removePaperFromFolderUseCase: container.removePaperFromFolderUseCase,
+            listProjectsUseCase: container.listProjectsUseCase,
+            addPapersToProjectUseCase: container.addPapersToProjectUseCase,
+            resolveReaderProjectContextUseCase: container.resolveReaderProjectContextUseCase
         ))
         _projectsViewModel = StateObject(wrappedValue: ProjectsViewModel(
             listProjectsUseCase: container.listProjectsUseCase,
             createProjectUseCase: container.createProjectUseCase,
             updateProjectUseCase: container.updateProjectUseCase,
             deleteProjectUseCase: container.deleteProjectUseCase,
-            listPapersUseCase: container.listPapersUseCase
+            listPapersUseCase: container.listPapersUseCase,
+            loadProjectDetailUseCase: container.loadProjectDetailUseCase
         ))
         _folderTreeViewModel = StateObject(wrappedValue: FolderTreeViewModel(
             listFoldersUseCase: container.listFoldersUseCase,
@@ -215,7 +219,7 @@ public struct RootView: View {
             route = .projects
             AppCommandRelay.shared.request(.newProject)
         case .toggleChatPanel:
-            guard route.isReader else {
+            guard route.isReader || route.isProjectDetail else {
                 return
             }
             AppCommandRelay.shared.request(.toggleChatPanel)
@@ -396,7 +400,7 @@ public struct RootView: View {
             }
             .frame(maxHeight: showsFolderTree ? .infinity : nil, alignment: .top)
 
-            sidebarButton("项目", systemImage: "folder", route: .projects, tokens: tokens)
+            sidebarButton("项目", systemImage: "folder", route: .projects, isSelected: route.isProjects, tokens: tokens)
             sidebarButton("设置", systemImage: "gearshape", route: .settings, tokens: tokens)
 
             if !openReaderTabs.isEmpty {
@@ -480,7 +484,7 @@ public struct RootView: View {
             collapsedSidebarButton(
                 systemImage: "folder",
                 label: "项目",
-                isSelected: route == .projects,
+                isSelected: route.isProjects,
                 tokens: tokens
             ) {
                 route = .projects
@@ -708,6 +712,9 @@ public struct RootView: View {
                 onOpenAttachment: { paper, attachment in
                     openInReaderTab(paperID: paper.id, title: paper.title, projectID: nil, attachmentID: attachment.id)
                 },
+                onOpenProject: { project in
+                    route = .projectDetail(projectID: project.id)
+                },
                 onPaperDeleted: { paperID in
                     openReaderTabs.removeAll { $0.paperID == paperID }
                     if let lastID = lastActiveReaderTabID, !openReaderTabs.contains(where: { $0.id == lastID }) {
@@ -718,13 +725,15 @@ public struct RootView: View {
         case .projects:
             ProjectsView(
                 viewModel: projectsViewModel,
-                onOpenProject: { project in route = .projectDetail(projectID: project.id) }
+                onOpenProject: { project in route = .projectDetail(projectID: project.id) },
+                onProjectDeleted: { handleProjectDeleted($0) }
             )
         case .projectDetail(let projectID):
             ProjectDetailView(
                 projectID: projectID,
                 container: container,
                 onBack: { route = .projects },
+                onProjectDeleted: { handleProjectDeleted($0) },
                 onOpenPaper: { paperID, projectID in
                     openInReaderTab(paperID: paperID, title: "", projectID: projectID, attachmentID: nil)
                 },
@@ -738,6 +747,7 @@ public struct RootView: View {
                     )
                 }
             )
+            .id(projectID)
         case .settings:
             SettingsView(container: container)
         case .reader:
@@ -745,8 +755,24 @@ public struct RootView: View {
         }
     }
 
-    private func sidebarButton(_ title: String, systemImage: String, route target: AppRoute, tokens: ThemeTokens) -> some View {
-        Button {
+    private func handleProjectDeleted(_ deletedProjectID: String) {
+        for index in openReaderTabs.indices where openReaderTabs[index].projectID == deletedProjectID {
+            openReaderTabs[index].projectID = nil
+        }
+        if case .projectDetail(let currentID) = route, currentID == deletedProjectID {
+            route = .projects
+        }
+    }
+
+    private func sidebarButton(
+        _ title: String,
+        systemImage: String,
+        route target: AppRoute,
+        isSelected: Bool? = nil,
+        tokens: ThemeTokens
+    ) -> some View {
+        let selected = isSelected ?? (route == target)
+        return Button {
             route = target
         } label: {
             HStack(spacing: 10) {
@@ -757,10 +783,10 @@ public struct RootView: View {
                     .font(.body.weight(.semibold))
                 Spacer(minLength: 0)
             }
-            .foregroundStyle(route == target ? tokens.textPrimary : tokens.textSecondary)
+            .foregroundStyle(selected ? tokens.textPrimary : tokens.textSecondary)
             .padding(.horizontal, PaperSpacing.md)
             .frame(maxWidth: .infinity, minHeight: 46, alignment: .leading)
-            .modifier(SidebarGlassRow(tokens: tokens, isSelected: route == target))
+            .modifier(SidebarGlassRow(tokens: tokens, isSelected: selected))
         }
         .buttonStyle(.plain)
         .accessibilityLabel(title)
@@ -1030,6 +1056,22 @@ private enum AppRoute: Equatable {
 
     var isReader: Bool {
         if case .reader = self {
+            return true
+        }
+        return false
+    }
+
+    var isProjects: Bool {
+        switch self {
+        case .projects, .projectDetail:
+            return true
+        default:
+            return false
+        }
+    }
+
+    var isProjectDetail: Bool {
+        if case .projectDetail = self {
             return true
         }
         return false

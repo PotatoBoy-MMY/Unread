@@ -30,17 +30,20 @@ public struct DefaultLLMToolExecutor: LLMToolExecutor {
     private let buildProjectContextUseCase: BuildProjectContextUseCase
     private let mcpService: MCPService?
     private let visualContextProvider: VisualContextProvider?
+    private let fileStorageService: FileStorageService?
 
     public init(
         retrievePaperTextChunksUseCase: RetrievePaperTextChunksUseCase,
         buildProjectContextUseCase: BuildProjectContextUseCase,
         mcpService: MCPService? = nil,
-        visualContextProvider: VisualContextProvider? = nil
+        visualContextProvider: VisualContextProvider? = nil,
+        fileStorageService: FileStorageService? = nil
     ) {
         self.retrievePaperTextChunksUseCase = retrievePaperTextChunksUseCase
         self.buildProjectContextUseCase = buildProjectContextUseCase
         self.mcpService = mcpService
         self.visualContextProvider = visualContextProvider
+        self.fileStorageService = fileStorageService
     }
 
     public func getTools() async -> [LLMTool] {
@@ -93,7 +96,7 @@ public struct DefaultLLMToolExecutor: LLMToolExecutor {
         } else {
             hasVisionMCP = false
         }
-        if visualContextProvider != nil, hasVisionMCP {
+        if (visualContextProvider != nil || fileStorageService != nil), hasVisionMCP {
             staticTools.append(LLMTool(
                 name: ToolName.analyzeCurrentVisual,
                 description: "Analyze the current image attachment or rendered current PDF page through the user's configured local vision MCP. Use this for figures, charts, diagrams, screenshots, scanned equations, and other visual content.",
@@ -221,6 +224,7 @@ public struct DefaultLLMToolExecutor: LLMToolExecutor {
                 SearchPaperTextResultPayload(
                     rank: offset + 1,
                     paperID: result.paper.id,
+                    attachmentID: result.chunk.attachmentID,
                     title: result.paper.title,
                     sourceKind: result.sourceKind.rawValue,
                     sourceFileName: result.sourceFileName,
@@ -242,9 +246,6 @@ public struct DefaultLLMToolExecutor: LLMToolExecutor {
         if let unexpected = unexpectedKeys(arguments: arguments, allowedKeys: Set(["question"])) {
             return (toolError(tool: ToolName.analyzeCurrentVisual, error: "Unexpected argument: \(unexpected)."), true)
         }
-        guard let visualContextProvider else {
-            return (toolError(tool: ToolName.analyzeCurrentVisual, error: "No visual context provider is configured."), true)
-        }
         guard let mcpService else {
             return (toolError(tool: ToolName.analyzeCurrentVisual, error: "No MCP service is configured."), true)
         }
@@ -262,18 +263,31 @@ public struct DefaultLLMToolExecutor: LLMToolExecutor {
             return (toolError(tool: ToolName.analyzeCurrentVisual, error: "No active vision MCP tool is configured."), true)
         }
 
-        let currentPaperID = context.session.paperID.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !currentPaperID.isEmpty, context.session.sessionScope != .project else {
-            return (toolError(tool: ToolName.analyzeCurrentVisual, error: "当前为项目级对话，未打开具体论文页面，无法执行当前页视觉分析。"), true)
+        let asset: PreparedVisualContextAsset
+        let shouldReleaseAsset: Bool
+        if let attachedAsset = resolveLatestAttachedImage(from: context.userAttachments) {
+            asset = attachedAsset
+            shouldReleaseAsset = false
+        } else {
+            guard let visualContextProvider else {
+                return (toolError(tool: ToolName.analyzeCurrentVisual, error: "No visual context provider is configured."), true)
+            }
+            let currentPaperID = context.session.paperID.trimmingCharacters(in: .whitespacesAndNewlines)
+            guard !currentPaperID.isEmpty, context.session.sessionScope != .project else {
+                return (toolError(tool: ToolName.analyzeCurrentVisual, error: "当前为项目级对话，未附带图片且未打开具体论文页面，无法执行视觉分析。"), true)
+            }
+            asset = try await visualContextProvider.prepareCurrentVisual(
+                paperID: currentPaperID,
+                attachmentID: context.currentAttachmentID,
+                currentPage: context.currentPage
+            )
+            shouldReleaseAsset = true
         }
-        let asset = try await visualContextProvider.prepareCurrentVisual(
-            paperID: currentPaperID,
-            attachmentID: context.currentAttachmentID,
-            currentPage: context.currentPage
-        )
         defer {
-            Task {
-                await visualContextProvider.release(asset: asset)
+            if shouldReleaseAsset, let visualContextProvider {
+                Task {
+                    await visualContextProvider.release(asset: asset)
+                }
             }
         }
         let result = try await mcpService.executeTool(
@@ -364,6 +378,26 @@ public struct DefaultLLMToolExecutor: LLMToolExecutor {
         arguments.keys.sorted().first { !allowedKeys.contains($0) }
     }
 
+    private func resolveLatestAttachedImage(from attachments: [ChatMessageAttachment]) -> PreparedVisualContextAsset? {
+        guard let fileStorageService else {
+            return nil
+        }
+        for attachment in attachments.reversed() where attachment.kind == .image {
+            guard let fileURL = try? fileStorageService.resolve(relativePath: attachment.relativePath),
+                  FileManager.default.isReadableFile(atPath: fileURL.path) else {
+                continue
+            }
+            let source = attachment.sourceLabel?.trimmingCharacters(in: .whitespacesAndNewlines)
+            return PreparedVisualContextAsset(
+                id: attachment.id,
+                filePath: fileURL.path,
+                mimeType: attachment.mimeType,
+                source: (source?.isEmpty == false ? source! : "chat_image_attachment")
+            )
+        }
+        return nil
+    }
+
     private func toolError(tool: String, error: String) -> String {
         encode(ToolErrorPayload(
             schemaVersion: ToolPayload.schemaVersion,
@@ -395,6 +429,7 @@ private struct SearchPaperTextPayload: Encodable {
 private struct SearchPaperTextResultPayload: Encodable {
     let rank: Int
     let paperID: String
+    let attachmentID: String?
     let title: String
     let sourceKind: String
     let sourceFileName: String?

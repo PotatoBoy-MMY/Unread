@@ -19,6 +19,7 @@ public struct UpdateChatMemoryUseCase: ChatMemoryUpdating {
     private let memoryRepository: ChatMemoryRepository
     private let llmGateway: LLMGateway?
     private let modelProfileRepository: ModelProfileRepository?
+    private let chatPreferencesRepository: ChatPreferencesRepository?
     private let minimumMessagesBeforeSummary: Int
     private let recentRawMessagesToKeep: Int
     private let summaryRefreshStride: Int
@@ -28,6 +29,7 @@ public struct UpdateChatMemoryUseCase: ChatMemoryUpdating {
         memoryRepository: ChatMemoryRepository,
         llmGateway: LLMGateway? = nil,
         modelProfileRepository: ModelProfileRepository? = nil,
+        chatPreferencesRepository: ChatPreferencesRepository? = nil,
         minimumMessagesBeforeSummary: Int = 8,
         recentRawMessagesToKeep: Int = 6,
         summaryRefreshStride: Int = 4,
@@ -36,6 +38,7 @@ public struct UpdateChatMemoryUseCase: ChatMemoryUpdating {
         self.memoryRepository = memoryRepository
         self.llmGateway = llmGateway
         self.modelProfileRepository = modelProfileRepository
+        self.chatPreferencesRepository = chatPreferencesRepository
         self.minimumMessagesBeforeSummary = max(2, minimumMessagesBeforeSummary)
         self.recentRawMessagesToKeep = max(2, recentRawMessagesToKeep)
         self.summaryRefreshStride = max(1, summaryRefreshStride)
@@ -117,6 +120,8 @@ public struct UpdateChatMemoryUseCase: ChatMemoryUpdating {
         let targetProfileID: String?
         if let sessionProfileID = session.modelProfileID {
             targetProfileID = sessionProfileID
+        } else if let lastID = try? await chatPreferencesRepository?.load().lastModelProfileID {
+            targetProfileID = lastID
         } else if let profiles = try? await modelProfileRepository?.list(),
                   let fallback = profiles.first(where: { $0.isDefault }) ?? profiles.first {
             targetProfileID = fallback.id
@@ -152,8 +157,14 @@ public struct UpdateChatMemoryUseCase: ChatMemoryUpdating {
         )) else {
             return nil
         }
+        if response.finishReason == "missing_api_configuration" {
+            return nil
+        }
         let cleaned = response.content.trimmingCharacters(in: .whitespacesAndNewlines)
-        return cleaned.isEmpty ? nil : cleaned
+        if cleaned.isEmpty || cleaned == DefaultLLMGateway.missingAPIConfigurationMessage {
+            return nil
+        }
+        return cleaned
     }
 
     private func eligibleMessages(from messages: [ChatMessage]) -> [ChatMessage] {

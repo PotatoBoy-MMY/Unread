@@ -68,6 +68,11 @@ struct PaperReaderSmokeTests {
             print("PaperReader immersive-menu smoke test passed.")
             return
         }
+        if ProcessInfo.processInfo.environment["PAPERREADER_SMOKE_ONLY"] == "project-fixes" {
+            try await testProjectBugFixesAndLifecycleRegressions()
+            print("PaperReader project-fixes smoke test passed.")
+            return
+        }
         try await testAppContainerDefaultsToLocalOpenSourceRuntime()
         try testMonochromeThemeTokens()
         try testAppAppearanceModePersistence()
@@ -136,6 +141,7 @@ struct PaperReaderSmokeTests {
         try await testTranslationLayoutAndAuditFixes()
         try await testAppUpdateFeedVersionComparisonAssetSelectionAndViewModel()
         try testAppBrandIconResourceLoading()
+        try await testProjectBugFixesAndLifecycleRegressions()
         print("PaperReader smoke tests passed.")
     }
 
@@ -6955,6 +6961,20 @@ extension PaperReaderSmokeTests {
         }
         try expect(source.size.width > 0 && source.size.height > 0, "Brand icon dimensions must be positive")
 
+        let sourceRep = (source.representations.first as? NSBitmapImageRep)
+            ?? source.tiffRepresentation.flatMap { NSBitmapImageRep(data: $0) }
+        guard let sourceRep else {
+            throw SmokeTestFailure("Brand icon must provide a readable NSBitmapImageRep")
+        }
+        try expect(sourceRep.pixelsWide == 1024 && sourceRep.pixelsHigh == 1024, "Brand icon bitmap dimensions should be 1024x1024")
+        try expect(sourceRep.hasAlpha, "Brand icon must preserve alpha channel for transparent rounded corners")
+        for (x, y) in [(0, 0), (1023, 0), (0, 1023), (1023, 1023)] {
+            let cornerAlpha = sourceRep.colorAt(x: x, y: y)?.alphaComponent ?? -1
+            try expect(cornerAlpha == 0, "Brand icon corner (\(x), \(y)) must be transparent")
+        }
+        let centerAlpha = sourceRep.colorAt(x: 512, y: 512)?.alphaComponent ?? 0
+        try expect(centerAlpha > 0.99, "Brand icon center pixel must be opaque")
+
         guard let dock = AppBrandIcon.loadDockNSImage(pixelSize: 256) else {
             throw SmokeTestFailure("AppBrandIcon.loadDockNSImage(pixelSize: 256) should succeed")
         }
@@ -6962,5 +6982,255 @@ extension PaperReaderSmokeTests {
         let rep = dock.representations.first as? NSBitmapImageRep
         try expect(rep?.pixelsWide == 256 && rep?.pixelsHigh == 256, "Dock icon bitmap dimensions should be 256x256")
         print("· 品牌 Logo 资源加载与 Dock 图标生成冒烟检查通过")
+    }
+
+    private final class CountingProjectPageExtractor: PDFPageTextExtractionService, @unchecked Sendable {
+        let extractorVersion = "counting-project-extractor.v1"
+        private let lock = NSLock()
+        private var _callCount = 0
+        var callCount: Int {
+            lock.lock()
+            defer { lock.unlock() }
+            return _callCount
+        }
+
+        func pages(from url: URL) async throws -> [PaperTextPage] {
+            lock.withLock { _callCount += 1 }
+            return [PaperTextPage(pageIndex: 0, text: "Project indexing single pass verification content.")]
+        }
+    }
+
+    private final class CountingProjectEmbeddingProvider: TextEmbeddingProvider, @unchecked Sendable {
+        let providerID = "counting-embedding"
+        let modelID = "fixture"
+        let version = "counting-embedding.v1"
+        private let lock = NSLock()
+        private var _callCount = 0
+        var callCount: Int {
+            lock.withLock { _callCount }
+        }
+
+        func embeddings(for texts: [String]) async throws -> [TextEmbedding] {
+            lock.withLock { _callCount += 1 }
+            return texts.map { _ in TextEmbedding(values: [1, 0, 0]) }
+        }
+    }
+
+    @MainActor
+    private static func testProjectBugFixesAndLifecycleRegressions() async throws {
+        let baseURL = temporaryDirectory()
+        let database = try SQLiteDatabase(url: baseURL.appendingPathComponent("paperreader.sqlite"))
+        let paperRepository = SQLitePaperRepository(database: database)
+        let attachmentRepository = SQLiteAttachmentRepository(database: database)
+        let projectRepository = SQLiteProjectRepository(database: database)
+        let projectNoteRepository = SQLiteProjectNoteRepository(database: database)
+        let preferenceRepository = SQLiteProjectSourcePreferenceRepository(database: database)
+        let chatRepository = SQLiteChatRepository(database: database)
+        let indexRepository = SQLitePaperTextIndexRepository(database: database)
+        let folderRepository = SQLiteFolderRepository(database: database)
+        let storage = LocalFileStorageService(baseURL: baseURL)
+        let noteStorage = LocalProjectNoteStorage(baseURL: baseURL)
+        let importUseCase = ImportPaperUseCase(
+            paperRepository: paperRepository,
+            attachmentRepository: attachmentRepository,
+            fileStorageService: storage
+        )
+
+        let createProject = CreateProjectUseCase(projectRepository: projectRepository)
+        let addPapers = AddPapersToProjectUseCase(projectRepository: projectRepository)
+        let setMain = SetProjectMainPaperUseCase(projectRepository: projectRepository)
+        let reorder = ReorderProjectPapersUseCase(projectRepository: projectRepository)
+        let removePaper = RemovePaperFromProjectUseCase(projectRepository: projectRepository)
+        let loadNote = LoadProjectNoteUseCase(
+            projectNoteRepository: projectNoteRepository,
+            projectNoteStorage: noteStorage
+        )
+        let saveNote = SaveProjectNoteUseCase(
+            projectRepository: projectRepository,
+            projectNoteRepository: projectNoteRepository,
+            projectNoteStorage: noteStorage
+        )
+        let deleteProject = DeleteProjectUseCase(
+            projectRepository: projectRepository,
+            projectNoteRepository: projectNoteRepository,
+            projectNoteStorage: noteStorage
+        )
+        let resolveContext = ResolveReaderProjectContextUseCase(projectRepository: projectRepository)
+        let buildContext = BuildProjectContextUseCase(
+            projectRepository: projectRepository,
+            attachmentRepository: attachmentRepository,
+            fileStorageService: storage,
+            textExtractionService: SmokePDFTextExtractionService(text: "Paper excerpt text."),
+            projectNoteRepository: projectNoteRepository,
+            projectNoteStorage: noteStorage,
+            sourcePreferenceRepository: preferenceRepository
+        )
+
+        // 1. 原子创建：主论文不存在时不得残留孤儿项目
+        var orphanRejected = false
+        do { _ = try await createProject.execute(name: "Bad", description: nil, mainPaperID: "missing-paper") } catch {
+            orphanRejected = true
+        }
+        try expect(orphanRejected, "Creating project with missing main paper should throw")
+        let remainingAfterFailedCreate = try await projectRepository.list()
+        try expect(remainingAfterFailedCreate.isEmpty, "Failed project creation must not leave orphan row")
+
+        func makeImportedPaper(_ name: String) async throws -> (Paper, Attachment) {
+            let fileURL = baseURL.appendingPathComponent("\(name).pdf")
+            try Data("pdf-\(name)".utf8).write(to: fileURL)
+            let paper = try await importUseCase.execute(sourceURL: fileURL)
+            let att = try await attachmentRepository.attachments(for: paper.id)[0]
+            return (paper, att)
+        }
+
+        let (mainPaper, mainAtt) = try await makeImportedPaper("MainPaper")
+        let (relA, relAAtt) = try await makeImportedPaper("RelatedA")
+        let (relB, _) = try await makeImportedPaper("RelatedB")
+        let project = try await createProject.execute(name: "主项目", description: nil, mainPaperID: mainPaper.id)
+        try await addPapers.execute(projectID: project.id, paperIDs: [relA.id, relB.id])
+
+        // 2. 设为主论文拒绝空白 ID；重排禁止将主论文移出首位
+        var blankMainRejected = false
+        do { try await setMain.execute(projectID: project.id, paperID: "   ") } catch { blankMainRejected = true }
+        try expect(blankMainRejected, "SetProjectMainPaperUseCase should reject blank paperID")
+
+        var moveMainRejected = false
+        do { try await reorder.execute(projectID: project.id, orderedPaperIDs: [relA.id, mainPaper.id, relB.id]) } catch {
+            moveMainRejected = true
+        }
+        try expect(moveMainRejected, "ReorderProjectPapersUseCase should keep main paper at index 0")
+        try await reorder.execute(projectID: project.id, orderedPaperIDs: [mainPaper.id, relB.id, relA.id])
+        let reorderedIDs = try await projectRepository.paperRefs(projectID: project.id).map(\.paperID)
+        try expect(reorderedIDs == [mainPaper.id, relB.id, relA.id], "Related paper reorder should persist")
+
+        // 3. BuildProjectContextUseCase 在 maxRelatedPapers 受限时优先保留主论文
+        let mainOnlySnapshot = try await buildContext.execute(projectID: project.id, currentPaperID: relA.id, maxRelatedPapers: 0)
+        try expect(mainOnlySnapshot.papers.map(\.paper.id) == [mainPaper.id], "Main paper should remain pinned when maxRelatedPapers is 0")
+        let snapshot = try await buildContext.execute(projectID: project.id, currentPaperID: relA.id, maxRelatedPapers: 1)
+        try expect(snapshot.papers.map(\.paper.id) == [mainPaper.id, relB.id], "Main paper should come first followed by top maxRelatedPapers related papers")
+
+        // 4. 移除论文时清理 project_source_preferences，并过滤遗留孤儿排除记录
+        try await preferenceRepository.setSourceExcluded(
+            projectID: project.id,
+            paperID: relA.id,
+            attachmentID: relAAtt.id,
+            sourceKind: .paperPDF,
+            isExcluded: true
+        )
+        try await removePaper.execute(projectID: project.id, paperID: relA.id)
+        let prefsAfterRemove = try await preferenceRepository.preferences(projectID: project.id)
+        try expect(prefsAfterRemove.isEmpty, "Removing paper from project should remove its source exclusion preferences")
+        try await preferenceRepository.setSourceExcluded(
+            projectID: project.id,
+            paperID: relA.id,
+            attachmentID: relAAtt.id,
+            sourceKind: .paperPDF,
+            isExcluded: true
+        )
+        let filteredLegacyPrefs = try await preferenceRepository.preferences(projectID: project.id)
+        try expect(filteredLegacyPrefs.isEmpty, "Legacy exclusion rows for non-member papers should be ignored")
+
+        // 5. ResolveReaderProjectContextUseCase 返回 requestedProject 置顶并保留其余所属项目
+        let secondProject = try await createProject.execute(name: "次项目", description: nil, mainPaperID: relB.id)
+        try await addPapers.execute(projectID: secondProject.id, paperIDs: [mainPaper.id])
+        let resolved = try await resolveContext.execute(paperID: mainPaper.id, requestedProjectID: secondProject.id)
+        try expect(resolved.map(\.id) == [secondProject.id, project.id], "Requested project should come first followed by remaining containing projects")
+        var missingContextRejected = false
+        do { _ = try await resolveContext.execute(paperID: mainPaper.id, requestedProjectID: "no-such-project") } catch AppError.notFound {
+            missingContextRejected = true
+        }
+        try expect(missingContextRejected, "Unknown requestedProjectID should throw AppError.notFound")
+
+        // 6. 重建索引只抽取 PDF 文本一次，同时重建向量嵌入
+        let pageExtractor = CountingProjectPageExtractor()
+        let embeddingProvider = CountingProjectEmbeddingProvider()
+        let ensureText = EnsurePaperTextIndexUseCase(
+            attachmentRepository: attachmentRepository,
+            fileStorageService: storage,
+            textExtractionService: SmokePDFTextExtractionService(text: "fallback"),
+            pageTextExtractionService: pageExtractor,
+            indexRepository: indexRepository
+        )
+        let ensureRAG = EnsurePaperRAGIndexUseCase(
+            ensureTextIndexUseCase: ensureText,
+            indexRepository: indexRepository,
+            embeddingProvider: embeddingProvider
+        )
+        let rebuildIndex = RebuildPaperTextIndexUseCase(
+            paperRepository: paperRepository,
+            ensureIndexUseCase: ensureText,
+            ragIndexUseCase: ensureRAG
+        )
+        _ = try await rebuildIndex.execute(paperID: mainPaper.id)
+        try expect(pageExtractor.callCount == 1, "RebuildPaperTextIndexUseCase should extract PDF pages only once, got \(pageExtractor.callCount)")
+        try expect(embeddingProvider.callCount == 1, "RebuildPaperTextIndexUseCase should rebuild embeddings once, got \(embeddingProvider.callCount)")
+        _ = mainAtt
+
+        // 7. 删除项目前校验非法路径；合法删除清理 project 会话、解除 paper 会话关联并回收空目录
+        let unsafeProject = try await createProject.execute(name: "非法路径项目", description: nil, mainPaperID: mainPaper.id)
+        let outsideFile = baseURL.deletingLastPathComponent().appendingPathComponent("outside-\(UUID().uuidString).md")
+        try "keep".write(to: outsideFile, atomically: true, encoding: .utf8)
+        defer { try? FileManager.default.removeItem(at: outsideFile) }
+        let unsafeNoteDate = Date()
+        try await projectNoteRepository.upsert(ProjectNote(
+            id: UUID().uuidString,
+            projectID: unsafeProject.id,
+            relativePath: "../\(outsideFile.lastPathComponent)",
+            createdAt: unsafeNoteDate,
+            updatedAt: unsafeNoteDate
+        ))
+        var unsafeDeleteRejected = false
+        do { try await deleteProject.execute(projectID: unsafeProject.id) } catch { unsafeDeleteRejected = true }
+        try expect(unsafeDeleteRejected, "DeleteProjectUseCase should reject unsafe relative note path")
+        let existingUnsafeProject = try await projectRepository.find(id: unsafeProject.id)
+        try expect(existingUnsafeProject != nil, "Project row must remain intact when note path is unsafe")
+        try expect(FileManager.default.fileExists(atPath: outsideFile.path), "Outside file must remain intact")
+
+        var unsafeLoadRejected = false
+        do { _ = try await loadNote.execute(projectID: unsafeProject.id) } catch { unsafeLoadRejected = true }
+        try expect(unsafeLoadRejected, "LoadProjectNoteUseCase should rethrow unsafe path errors")
+
+        _ = try await saveNote.execute(projectID: project.id, content: "项目笔记内容")
+        let noteDir = baseURL.appendingPathComponent("Library/projects/\(project.id)", isDirectory: true)
+        let now = Date()
+        let projectSession = ChatSession(id: "proj-sess-1", paperID: mainPaper.id, projectID: project.id, sessionScope: .project, title: "项目对话", createdAt: now, updatedAt: now)
+        let paperSession = ChatSession(id: "paper-sess-1", paperID: mainPaper.id, projectID: project.id, sessionScope: .paper, title: "论文对话", createdAt: now, updatedAt: now)
+        try await chatRepository.createSession(projectSession)
+        try await chatRepository.createSession(paperSession)
+        try await deleteProject.execute(projectID: project.id)
+        let projectSessionRows = try database.query("SELECT id FROM chat_sessions WHERE id = ?;", bindings: [.text(projectSession.id)])
+        try expect(projectSessionRows.isEmpty, "Deleting project should remove project-scoped chat sessions")
+        let paperSessionRows = try database.query("SELECT project_id FROM chat_sessions WHERE id = ?;", bindings: [.text(paperSession.id)])
+        try expect(paperSessionRows.count == 1, "Deleting project should keep paper-scoped chat session")
+        if case .null = paperSessionRows[0]["project_id"] ?? .null {
+            // expected
+        } else {
+            throw SmokeTestFailure("Deleting project should nullify paper-scoped session project_id")
+        }
+        try expect(!FileManager.default.fileExists(atPath: noteDir.path), "Empty project note directory should be pruned")
+
+        // 8. LibraryViewModel 项目加入与重复提示
+        let libraryVM = LibraryViewModel(
+            listPapersUseCase: ListPapersUseCase(paperRepository: paperRepository),
+            listPaperItemsUseCase: ListPaperItemsUseCase(paperRepository: paperRepository, attachmentRepository: attachmentRepository),
+            listPapersInFolderUseCase: ListPapersInFolderUseCase(paperRepository: paperRepository, attachmentRepository: attachmentRepository, folderRepository: folderRepository),
+            importPaperUseCase: importUseCase,
+            importSupplementaryAttachmentUseCase: ImportSupplementaryAttachmentUseCase(paperRepository: paperRepository, attachmentRepository: attachmentRepository, fileStorageService: storage),
+            renamePaperUseCase: RenamePaperUseCase(paperRepository: paperRepository),
+            deletePaperUseCase: DeletePaperUseCase(paperRepository: paperRepository, projectRepository: projectRepository, fileStorageService: storage),
+            deleteSupplementaryAttachmentUseCase: DeleteSupplementaryAttachmentUseCase(attachmentRepository: attachmentRepository, fileStorageService: storage),
+            listProjectsUseCase: ListProjectsUseCase(projectRepository: projectRepository),
+            addPapersToProjectUseCase: addPapers,
+            resolveReaderProjectContextUseCase: resolveContext
+        )
+        libraryVM.selectedPaperID = relA.id
+        await libraryVM.refreshProjects()
+        await libraryVM.addPaper(relA.id, toProject: secondProject)
+        try expect(libraryVM.selectedPaperProjects.contains(where: { $0.id == secondProject.id }), "Paper should appear in selectedPaperProjects after adding")
+        try expect(libraryVM.statusNoticeMessage == "已添加到「次项目」", "Should show confirmation notice after adding paper")
+        await libraryVM.addPaper(relA.id, toProject: secondProject)
+        try expect(libraryVM.statusNoticeMessage == "已在「次项目」中", "Should report duplicate membership cleanly")
+
+        print("· 项目功能数据完整性、索引重建与视图模型回归冒烟检查通过")
     }
 }

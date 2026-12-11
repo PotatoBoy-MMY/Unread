@@ -210,6 +210,9 @@ public final class MiniMaxLLMProvider: LLMProvider, @unchecked Sendable {
         do {
             decoded = try JSONDecoder().decode(MiniMaxStreamChunk.self, from: data)
         } catch {
+            if LLMProviderSafety.isBenignStreamMetadataObject(data) {
+                return
+            }
             throw LLMProviderSafety.unsupportedStreamEvent(providerName: "MiniMax")
         }
 
@@ -226,7 +229,7 @@ public final class MiniMaxLLMProvider: LLMProvider, @unchecked Sendable {
                 continuation.yield(.reasoningDelta(reasoningDelta))
             }
             if let delta = choice.delta?.content, !delta.isEmpty {
-                let newText = try state.appendProviderContent(delta)
+                let newText = try state.appendProviderContent(delta, isTerminalChunk: choice.finishReason != nil)
                 if !newText.isEmpty {
                     continuation.yield(.textDelta(newText))
                 }
@@ -458,6 +461,8 @@ private struct MiniMaxStreamState {
     var reasoningDetails: [LLMJSONValue] = []
     var emittedReasoningText = ""
     var content = ""
+    var contentChunkCount = 0
+    var usesCumulativeSnapshots = false
     var didComplete = false
 
     var toolCalls: [LLMToolCall] {
@@ -474,16 +479,24 @@ private struct MiniMaxStreamState {
         }
     }
 
-    mutating func appendProviderContent(_ providerContent: String) throws -> String {
-        if !content.isEmpty && providerContent.count > content.count && providerContent.hasPrefix(content) {
-            let newText = String(providerContent.dropFirst(content.count))
-            guard providerContent.count <= LLMProviderSafety.maxAssistantOutputCharacters else {
-                throw AppError.llm("Provider response exceeded the assistant output safety limit.")
+    mutating func appendProviderContent(_ providerContent: String, isTerminalChunk: Bool = false) throws -> String {
+        if !content.isEmpty && providerContent.hasPrefix(content) {
+            if providerContent.count > content.count {
+                guard providerContent.count <= LLMProviderSafety.maxAssistantOutputCharacters else {
+                    throw AppError.llm("Provider response exceeded the assistant output safety limit.")
+                }
+                let newText = String(providerContent.dropFirst(content.count))
+                content = providerContent
+                contentChunkCount += 1
+                usesCumulativeSnapshots = true
+                return newText
             }
-            content = providerContent
-            return newText
+            if providerContent.count == content.count && (usesCumulativeSnapshots || (isTerminalChunk && contentChunkCount > 1)) {
+                return ""
+            }
         }
         try LLMProviderSafety.appendAssistantOutput(providerContent, to: &content)
+        contentChunkCount += 1
         return providerContent
     }
 

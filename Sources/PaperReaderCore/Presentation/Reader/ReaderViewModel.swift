@@ -71,6 +71,7 @@ public final class ReaderViewModel: ObservableObject {
     @Published var capturedRegionPNGData: Data?
     @Published var regionCaptureRequest: (rect: CGRect, fallbackNormalizedRect: NormalizedPDFRect)?
     @Published private(set) var pendingChatImages: [ChatMessageAttachment] = []
+    @Published private(set) var hasExcludedProjectSources = false
 
     // MARK: - 阅读导航、标注、查找与对照分屏（Wave 4）
     @Published public private(set) var allAttachments: [Attachment] = []
@@ -141,6 +142,7 @@ public final class ReaderViewModel: ObservableObject {
     private let paperID: String
     private var attachmentID: String?
     private let initialProjectID: String?
+    private var projectContextsRefreshToken = UUID()
     private let initialPageOverride: Int?
     private let loadPaperForReadingUseCase: LoadPaperForReadingUseCase
     private let saveReaderStateUseCase: SaveReaderStateUseCase
@@ -180,8 +182,10 @@ public final class ReaderViewModel: ObservableObject {
     private let chatImageAttachmentUseCase: ChatImageAttachmentUseCase?
     private let loadChatPreferencesUseCase: LoadChatPreferencesUseCase?
     private let saveChatPreferencesUseCase: SaveChatPreferencesUseCase?
+    private let listProjectSourceIndexStatusUseCase: ListProjectSourceIndexStatusUseCase?
     private var chatSession: ChatSession?
     private var sendTask: Task<Void, Never>?
+    private var cancellingSendTask: Task<Void, Never>?
     private var translationTask: Task<Void, Never>?
     private var fullTextTranslationTask: Task<Void, Never>?
     private var fullTextTranslationCompletionClearTask: Task<Void, Never>?
@@ -194,6 +198,8 @@ public final class ReaderViewModel: ObservableObject {
     private var activeSendRequestToken: UUID?
     private var lastCancelledSendToken: UUID?
     private var activeNewChatRequestToken: UUID?
+    private var activeSessionSwitchToken: UUID?
+    private var activeProjectContextToken: UUID?
     private var activeTranslationRequestToken: UUID?
     private var activeFullTextTranslationToken: UUID?
     private let fullTextTranslationCompletionDisplayNanoseconds: UInt64
@@ -241,6 +247,7 @@ public final class ReaderViewModel: ObservableObject {
         chatImageAttachmentUseCase: ChatImageAttachmentUseCase? = nil,
         loadChatPreferencesUseCase: LoadChatPreferencesUseCase? = nil,
         saveChatPreferencesUseCase: SaveChatPreferencesUseCase? = nil,
+        listProjectSourceIndexStatusUseCase: ListProjectSourceIndexStatusUseCase? = nil,
         fullTextTranslationCompletionDisplayNanoseconds: UInt64 = ReaderViewModel.defaultFullTextTranslationCompletionDisplayNanoseconds
     ) {
         self.paperID = paperID
@@ -285,6 +292,7 @@ public final class ReaderViewModel: ObservableObject {
         self.chatImageAttachmentUseCase = chatImageAttachmentUseCase
         self.loadChatPreferencesUseCase = loadChatPreferencesUseCase
         self.saveChatPreferencesUseCase = saveChatPreferencesUseCase
+        self.listProjectSourceIndexStatusUseCase = listProjectSourceIndexStatusUseCase
         self.fullTextTranslationCompletionDisplayNanoseconds = fullTextTranslationCompletionDisplayNanoseconds
         self.selectedProjectID = projectID
     }
@@ -539,6 +547,7 @@ public final class ReaderViewModel: ObservableObject {
         generateSkillNoteTask?.cancel()
         noticeClearTask?.cancel()
         savePreferencesTask?.cancel()
+        cancellingSendTask?.cancel()
     }
 
     public func load() async {
@@ -557,10 +566,28 @@ public final class ReaderViewModel: ObservableObject {
             currentPage = initialPageOverride ?? bundle.readerState?.currentPage ?? 0
             zoomScale = bundle.readerState?.zoomScale ?? 1.0
 
-            let projects = try await resolveReaderProjectContextUseCase.execute(
-                paperID: bundle.paper.id,
-                requestedProjectID: initialProjectID
-            )
+            let projects: [ResearchProject]
+            if let initialProjectID {
+                do {
+                    projects = try await resolveReaderProjectContextUseCase.execute(
+                        paperID: bundle.paper.id,
+                        requestedProjectID: initialProjectID
+                    )
+                } catch AppError.notFound {
+                    projects = try await resolveReaderProjectContextUseCase.execute(
+                        paperID: bundle.paper.id,
+                        requestedProjectID: nil
+                    )
+                    if selectedProjectID == initialProjectID {
+                        selectedProjectID = nil
+                    }
+                }
+            } else {
+                projects = try await resolveReaderProjectContextUseCase.execute(
+                    paperID: bundle.paper.id,
+                    requestedProjectID: nil
+                )
+            }
             availableProjectContexts = projects
             let mainProjects = projects.filter { $0.mainPaperID == bundle.paper.id }
             if selectedProjectID == nil, mainProjects.count == 1 {
@@ -569,6 +596,7 @@ public final class ReaderViewModel: ObservableObject {
             await reloadSkills()
             try await reloadChat()
             await reloadChatSessions()
+            await refreshProjectSourceExclusionStatus(projectID: selectedProjectID)
             await loadNotes()
             await reloadAnnotations()
             await reloadFallbackOutline()
@@ -583,15 +611,97 @@ public final class ReaderViewModel: ObservableObject {
         guard !isCreatingNewChat else {
             return
         }
+        let requestToken = UUID()
+        activeProjectContextToken = requestToken
+        activeSessionSwitchToken = nil
+        activeNewChatRequestToken = nil
         stopSending()
         selectedProjectID = projectID
         pendingContextRefs = []
+        pendingChatImages = []
+        hasExcludedProjectSources = false
+        await awaitPendingCancellationIfNeeded()
+        guard activeProjectContextToken == requestToken else {
+            return
+        }
         warmIndexesInBackground(paperID: paper?.id ?? paperID, projectID: projectID)
         do {
             try await reloadChat()
+            guard activeProjectContextToken == requestToken else {
+                return
+            }
             await reloadChatSessions()
+            guard activeProjectContextToken == requestToken else {
+                return
+            }
+            await refreshProjectSourceExclusionStatus(projectID: projectID)
         } catch {
-            errorMessage = error.localizedDescription
+            if activeProjectContextToken == requestToken {
+                errorMessage = error.localizedDescription
+            }
+        }
+    }
+
+    public func syncRequestedProjectContext(_ requestedProjectID: String?) async {
+        guard let requestedProjectID else {
+            await refreshProjectContexts()
+            return
+        }
+        let targetPaperID = paper?.id ?? paperID
+        let token = UUID()
+        projectContextsRefreshToken = token
+        let projects: [ResearchProject]
+        do {
+            projects = try await resolveReaderProjectContextUseCase.execute(
+                paperID: targetPaperID,
+                requestedProjectID: requestedProjectID
+            )
+        } catch AppError.notFound {
+            guard let fallback = try? await resolveReaderProjectContextUseCase.execute(
+                paperID: targetPaperID,
+                requestedProjectID: nil
+            ) else {
+                return
+            }
+            projects = fallback
+        } catch {
+            return
+        }
+        guard projectContextsRefreshToken == token else {
+            return
+        }
+        availableProjectContexts = projects
+        if projects.contains(where: { $0.id == requestedProjectID }) {
+            if selectedProjectID != requestedProjectID {
+                await selectProjectContext(requestedProjectID)
+            } else {
+                await refreshProjectSourceExclusionStatus(projectID: requestedProjectID)
+            }
+        } else if let current = selectedProjectID, !projects.contains(where: { $0.id == current }) {
+            await selectProjectContext(nil)
+        }
+    }
+
+    public func refreshProjectContexts() async {
+        let targetPaperID = paper?.id ?? paperID
+        let token = UUID()
+        projectContextsRefreshToken = token
+        guard let projects = try? await resolveReaderProjectContextUseCase.execute(
+            paperID: targetPaperID,
+            requestedProjectID: nil
+        ) else {
+            return
+        }
+        guard projectContextsRefreshToken == token else {
+            return
+        }
+        availableProjectContexts = projects
+        if let current = selectedProjectID {
+            if !projects.contains(where: { $0.id == current }) {
+                await selectProjectContext(nil)
+            } else {
+                await refreshProjectSourceExclusionStatus(projectID: current)
+            }
         }
     }
 
@@ -603,10 +713,16 @@ public final class ReaderViewModel: ObservableObject {
             return
         }
 
-        await savePreferencesTask?.value
         isCreatingNewChat = true
         let requestToken = UUID()
         activeNewChatRequestToken = requestToken
+        activeSessionSwitchToken = nil
+        await savePreferencesTask?.value
+        await awaitPendingCancellationIfNeeded()
+        guard activeNewChatRequestToken == requestToken, !isSending else {
+            isCreatingNewChat = false
+            return
+        }
         let expectedProjectID = selectedProjectID
         defer { isCreatingNewChat = false }
 
@@ -632,6 +748,7 @@ public final class ReaderViewModel: ObservableObject {
             messages = loadedChat.messages
             chatInput = ""
             pendingContextRefs = []
+            pendingChatImages = []
             streamingAssistantMessageID = nil
             generationProgressText = nil
             pendingContextTrace = nil
@@ -777,6 +894,8 @@ public final class ReaderViewModel: ObservableObject {
         )
 
         let requestToken = UUID()
+        let priorCancellation = cancellingSendTask
+        cancellingSendTask = nil
         activeSendRequestToken = requestToken
         lastCancelledSendToken = nil
         let expectedSessionID = chatSession.id
@@ -790,6 +909,8 @@ public final class ReaderViewModel: ObservableObject {
 
         sendTask = Task { [weak self, sendChatMessageUseCase] in
             do {
+                await priorCancellation?.value
+                try Task.checkCancellation()
                 try await sendChatMessageUseCase.executeStreaming(
                     session: configuredSession,
                     currentMessages: priorMessages,
@@ -812,14 +933,17 @@ public final class ReaderViewModel: ObservableObject {
                 )
                 try Task.checkCancellation()
                 await MainActor.run {
+                    self?.pruneUnpersistedStreamingAssistantIfEmpty(requestToken: requestToken)
                     self?.finishSending(requestToken: requestToken)
                 }
             } catch is CancellationError {
                 await MainActor.run {
+                    self?.pruneUnpersistedStreamingAssistantIfEmpty(requestToken: requestToken)
                     self?.finishSending(requestToken: requestToken)
                 }
             } catch {
                 await MainActor.run {
+                    self?.pruneUnpersistedStreamingAssistantIfEmpty(requestToken: requestToken)
                     self?.errorMessage = error.localizedDescription
                     self?.finishSending(requestToken: requestToken)
                 }
@@ -828,7 +952,11 @@ public final class ReaderViewModel: ObservableObject {
     }
 
     func regenerateAssistantMessage(_ messageID: String) async {
-        guard !isSending, !isCreatingNewChat, let chatSession, let truncateChatMessagesUseCase else {
+        guard !isSending, !isCreatingNewChat, let truncateChatMessagesUseCase else {
+            return
+        }
+        await awaitPendingCancellationIfNeeded()
+        guard !isSending, !isCreatingNewChat, let chatSession else {
             return
         }
         guard let assistantIndex = messages.firstIndex(where: { $0.id == messageID && $0.role == .assistant }) else {
@@ -858,7 +986,11 @@ public final class ReaderViewModel: ObservableObject {
     }
 
     func editAndResendUserMessage(_ messageID: String, newContent: String) async {
-        guard !isSending, !isCreatingNewChat, let chatSession, let truncateChatMessagesUseCase else {
+        guard !isSending, !isCreatingNewChat, let truncateChatMessagesUseCase else {
+            return
+        }
+        await awaitPendingCancellationIfNeeded()
+        guard !isSending, !isCreatingNewChat, let chatSession else {
             return
         }
         let trimmed = newContent.trimmingCharacters(in: .whitespacesAndNewlines)
@@ -903,6 +1035,8 @@ public final class ReaderViewModel: ObservableObject {
 
     func deleteChatSession(_ sessionID: String) async {
         guard !isSending, !isCreatingNewChat, let deleteChatSessionUseCase else { return }
+        await awaitPendingCancellationIfNeeded()
+        guard !isSending, !isCreatingNewChat else { return }
         do {
             try await deleteChatSessionUseCase.execute(sessionID: sessionID)
             chatSessions.removeAll { $0.id == sessionID }
@@ -990,7 +1124,11 @@ public final class ReaderViewModel: ObservableObject {
 
         switch event {
         case .progress(let progress):
-            generationProgressText = progress.readerProgressText
+            if progress == .thinking, isShowingStreamingReasoningCard {
+                generationProgressText = nil
+            } else {
+                generationProgressText = progress.readerProgressText
+            }
 
         case .assistantStarted(let message):
             guard message.sessionID == expectedSessionID else {
@@ -1010,7 +1148,11 @@ public final class ReaderViewModel: ObservableObject {
                   messages[index].sessionID == expectedSessionID else {
                 return
             }
-            messages[index].reasoningContent = (messages[index].reasoningContent ?? "") + delta
+            let updatedReasoning = (messages[index].reasoningContent ?? "") + delta
+            messages[index].reasoningContent = updatedReasoning
+            if !updatedReasoning.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                generationProgressText = nil
+            }
 
         case .assistantDelta(let messageID, let delta):
             guard streamingAssistantMessageID == messageID,
@@ -1069,8 +1211,15 @@ public final class ReaderViewModel: ObservableObject {
     }
 
     func stopSending() {
-        lastCancelledSendToken = activeSendRequestToken
-        sendTask?.cancel()
+        let runningTask = sendTask
+        if let activeToken = activeSendRequestToken {
+            lastCancelledSendToken = activeToken
+        }
+        pruneUnpersistedStreamingAssistantIfEmpty()
+        runningTask?.cancel()
+        if let runningTask {
+            cancellingSendTask = runningTask
+        }
         finishSending()
     }
 
@@ -2000,18 +2149,27 @@ public final class ReaderViewModel: ObservableObject {
     public func switchToSession(_ sessionID: String) async {
         guard !isSending, !isCreatingNewChat else { return }
         isShowingSessionList = false
+        let requestToken = UUID()
+        activeSessionSwitchToken = requestToken
+        activeNewChatRequestToken = nil
+        await awaitPendingCancellationIfNeeded()
+        guard activeSessionSwitchToken == requestToken, !isSending, !isCreatingNewChat else { return }
         do {
             let loadedChat = try await switchChatSessionUseCase.execute(sessionID: sessionID)
+            guard activeSessionSwitchToken == requestToken, !isSending, !isCreatingNewChat else { return }
             chatSession = loadedChat.session
             messages = loadedChat.messages
             chatInput = ""
             pendingContextRefs = []
+            pendingChatImages = []
             streamingAssistantMessageID = nil
             generationProgressText = nil
             pendingContextTrace = nil
             try await reloadChatModelProfiles(for: loadedChat.session)
         } catch {
-            errorMessage = error.localizedDescription
+            if activeSessionSwitchToken == requestToken {
+                errorMessage = error.localizedDescription
+            }
         }
     }
 
@@ -2159,6 +2317,50 @@ public final class ReaderViewModel: ObservableObject {
             } catch {
             }
         }
+    }
+
+    private var isShowingStreamingReasoningCard: Bool {
+        guard let streamingID = streamingAssistantMessageID,
+              let message = messages.first(where: { $0.id == streamingID }) else {
+            return false
+        }
+        return !(message.reasoningContent ?? "").trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+    }
+
+    private func awaitPendingCancellationIfNeeded() async {
+        guard let pending = cancellingSendTask else {
+            return
+        }
+        await pending.value
+        if cancellingSendTask == pending {
+            cancellingSendTask = nil
+        }
+    }
+
+    private func pruneUnpersistedStreamingAssistantIfEmpty(requestToken: UUID? = nil) {
+        if let requestToken, activeSendRequestToken != requestToken {
+            return
+        }
+        guard let streamingID = streamingAssistantMessageID,
+              let index = messages.firstIndex(where: { $0.id == streamingID }),
+              messages[index].content.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else {
+            return
+        }
+        messages.remove(at: index)
+    }
+
+    private func refreshProjectSourceExclusionStatus(projectID: String?) async {
+        guard let projectID, let listProjectSourceIndexStatusUseCase else {
+            if selectedProjectID == projectID {
+                hasExcludedProjectSources = false
+            }
+            return
+        }
+        let statuses = (try? await listProjectSourceIndexStatusUseCase.execute(projectID: projectID)) ?? []
+        guard selectedProjectID == projectID else {
+            return
+        }
+        hasExcludedProjectSources = statuses.contains(where: \.isExcluded)
     }
 
     private func finishSending(requestToken: UUID? = nil) {

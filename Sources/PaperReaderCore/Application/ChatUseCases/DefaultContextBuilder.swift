@@ -19,6 +19,7 @@ public struct DefaultContextBuilder: ContextBuilder {
     private let buildProjectContextUseCase: BuildProjectContextUseCase
     private let retrievePaperTextChunksUseCase: RetrievePaperTextChunksUseCase?
     private let modelProfileRepository: ModelProfileRepository?
+    private let chatPreferencesRepository: ChatPreferencesRepository?
     private let chatMemoryRepository: ChatMemoryRepository?
     private let sourcePreferenceRepository: ProjectSourcePreferenceRepository?
     private let skillRepository: SkillRepository?
@@ -34,6 +35,7 @@ public struct DefaultContextBuilder: ContextBuilder {
         buildProjectContextUseCase: BuildProjectContextUseCase,
         retrievePaperTextChunksUseCase: RetrievePaperTextChunksUseCase? = nil,
         modelProfileRepository: ModelProfileRepository? = nil,
+        chatPreferencesRepository: ChatPreferencesRepository? = nil,
         chatMemoryRepository: ChatMemoryRepository? = nil,
         sourcePreferenceRepository: ProjectSourcePreferenceRepository? = nil,
         skillRepository: SkillRepository? = nil,
@@ -48,6 +50,7 @@ public struct DefaultContextBuilder: ContextBuilder {
         self.buildProjectContextUseCase = buildProjectContextUseCase
         self.retrievePaperTextChunksUseCase = retrievePaperTextChunksUseCase
         self.modelProfileRepository = modelProfileRepository
+        self.chatPreferencesRepository = chatPreferencesRepository
         self.chatMemoryRepository = chatMemoryRepository
         self.sourcePreferenceRepository = sourcePreferenceRepository
         self.skillRepository = skillRepository
@@ -199,19 +202,20 @@ public struct DefaultContextBuilder: ContextBuilder {
 
         if let paper,
            allowAutomaticContext,
-           !exclusionPolicy.excludes(paperID: paper.id, attachmentID: nil),
            let pageContext = try await currentPaperPageContext(
                 paper: paper,
+                currentAttachmentID: request.currentAttachmentID,
                 currentPage: request.currentPage,
                 budget: budget,
                 exclusionPolicy: exclusionPolicy
            ),
-           !pageContext.isEmpty {
+           !pageContext.text.isEmpty {
             appendSource(ContextSource(
                 type: .currentPageNearbyText,
                 title: "当前论文第 \(request.currentPage + 1) 页附近文本",
-                content: pageContext,
+                content: pageContext.text,
                 paperID: paper.id,
+                attachmentID: pageContext.attachmentID,
                 paperTitle: paper.title,
                 pageStart: max(0, request.currentPage - 1),
                 pageEnd: max(0, request.currentPage + 1)
@@ -237,7 +241,10 @@ public struct DefaultContextBuilder: ContextBuilder {
                 recentMessages: request.recentMessages
             )
         } else {
-            enrichedMessages = composed.messages
+            enrichedMessages = annotateOmittedVisionImagesIfNeeded(
+                in: composed.messages,
+                currentUserMessage: request.userMessage
+            )
         }
 
         return LLMContext(
@@ -287,7 +294,7 @@ public struct DefaultContextBuilder: ContextBuilder {
             for idx in userIndices.reversed() {
                 let msgContent = result[idx].content
                 guard let matchedIndex = historyUsersWithImages[..<historyUpperBound]
-                    .lastIndex(where: { $0.content == msgContent }) else {
+                    .lastIndex(where: { matchesHistoryUserMessage($0.content, composedContent: msgContent) }) else {
                     continue
                 }
                 historyUpperBound = matchedIndex
@@ -311,6 +318,51 @@ public struct DefaultContextBuilder: ContextBuilder {
         }
 
         return result
+    }
+
+    private func annotateOmittedVisionImagesIfNeeded(
+        in llmMessages: [LLMMessage],
+        currentUserMessage: ChatMessage
+    ) -> [LLMMessage] {
+        let imageCount = currentUserMessage.attachments.filter { $0.kind == .image }.count
+        guard imageCount > 0,
+              let lastUserIndex = llmMessages.lastIndex(where: { $0.role == .user }) else {
+            return llmMessages
+        }
+        var result = llmMessages
+        let existing = result[lastUserIndex]
+        let notice = "[提示：用户附带了 \(imageCount) 张图片，但当前模型未开启“视觉看图”能力，图片未直接附在本次请求中。如已启用 analyze_current_visual 工具请优先调用分析，否则请如实告知用户在模型设置中开启“视觉看图”后再试，不要臆测图片内容。]"
+        let updatedContent = existing.content.isEmpty ? notice : "\(existing.content)\n\n\(notice)"
+        result[lastUserIndex] = LLMMessage(
+            role: existing.role,
+            content: updatedContent,
+            images: existing.images,
+            toolCalls: existing.toolCalls,
+            toolCallID: existing.toolCallID,
+            toolName: existing.toolName,
+            toolResultIsError: existing.toolResultIsError,
+            reasoningContent: existing.reasoningContent,
+            providerPayloads: existing.providerPayloads
+        )
+        return result
+    }
+
+    private func matchesHistoryUserMessage(_ original: String, composedContent: String) -> Bool {
+        if original == composedContent {
+            return true
+        }
+        let trimmedOriginal = original.trimmingCharacters(in: .whitespacesAndNewlines)
+        let trimmedComposed = composedContent.trimmingCharacters(in: .whitespacesAndNewlines)
+        if trimmedOriginal == trimmedComposed {
+            return true
+        }
+        if let ellipsisRange = trimmedComposed.range(of: "...", options: .backwards) {
+            let prefix = String(trimmedComposed[..<ellipsisRange.lowerBound]).trimmingCharacters(in: .whitespacesAndNewlines)
+            if prefix.count >= 12 && trimmedOriginal.hasPrefix(prefix) {
+                return true
+            }
+        }
+        return false
     }
 
     private func loadLLMImages(from attachments: [ChatMessageAttachment]) -> [LLMImageAttachment] {
@@ -382,7 +434,7 @@ public struct DefaultContextBuilder: ContextBuilder {
         refs.enumerated().map { offset, ref in
             let title: String
             if let start = ref.pageStart, let end = ref.pageEnd {
-                title = "第 \(start + 1)-\(end + 1) 页选区"
+                title = start == end ? "第 \(start + 1) 页选区" : "第 \(start + 1)-\(end + 1) 页选区"
             } else {
                 title = "选区 \(offset + 1)"
             }
@@ -452,11 +504,22 @@ public struct DefaultContextBuilder: ContextBuilder {
 
     private func currentPaperPageContext(
         paper: Paper,
+        currentAttachmentID: String?,
         currentPage: Int,
         budget: ContextBudget,
         exclusionPolicy: SourceExclusionPolicy
-    ) async throws -> String? {
-        guard let attachment = try await attachmentRepository.mainAttachment(for: paper) else {
+    ) async throws -> (attachmentID: String, text: String)? {
+        let attachment: Attachment?
+        if let currentAttachmentID,
+           let activeAttachment = try await attachmentRepository.find(id: currentAttachmentID, paperID: paper.id) {
+            attachment = activeAttachment
+        } else {
+            attachment = try await attachmentRepository.mainAttachment(for: paper)
+        }
+        guard let attachment else {
+            return nil
+        }
+        if attachment.role == .paper && exclusionPolicy.excludes(paperID: paper.id, attachmentID: nil) {
             return nil
         }
         guard !exclusionPolicy.excludes(paperID: paper.id, attachmentID: attachment.id) else {
@@ -467,7 +530,8 @@ public struct DefaultContextBuilder: ContextBuilder {
         let end = max(start, currentPage + 1)
         let maxCharacters = max(500, budget.tokenLimit(for: .currentPageNearbyText) * 4)
         do {
-            return try await textExtractionService.text(from: fileURL, pageRange: start...end, maxCharacters: maxCharacters)
+            let text = try await textExtractionService.text(from: fileURL, pageRange: start...end, maxCharacters: maxCharacters)
+            return (attachment.id, text)
         } catch {
             #if DEBUG
             print("[DefaultContextBuilder] 当前页文本提取失败: \(error)")
@@ -538,6 +602,10 @@ public struct DefaultContextBuilder: ContextBuilder {
         if let modelProfileID = request.session.modelProfileID,
            let profile = try await modelProfileRepository.find(id: modelProfileID) {
             return profile
+        }
+        if let lastID = try? await chatPreferencesRepository?.load().lastModelProfileID,
+           let preferred = try await modelProfileRepository.find(id: lastID) {
+            return preferred
         }
         return try await modelProfileRepository.defaultProfile()
     }

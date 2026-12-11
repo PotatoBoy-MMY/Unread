@@ -124,6 +124,8 @@ struct ChatPanelView: View {
     var pendingImageAttachments: [ChatMessageAttachment] = []
     var onRemovePendingImage: ((String) -> Void)? = nil
     var resolveImageURL: ((String) -> URL?)? = nil
+    var isShortcutActive: Bool = true
+    var hasExcludedProjectSources: Bool = false
     @State private var editingSessionID: String?
     @State private var editingSessionTitle: String = ""
     @State private var pendingDeleteSession: ChatSession?
@@ -487,6 +489,9 @@ struct ChatPanelView: View {
                                         .contentShape(Rectangle())
                                     }
                                     .buttonStyle(.plain)
+                                    .disabled(isSending)
+                                    .opacity(isSending ? 0.55 : 1)
+                                    .help(isSending ? "生成中暂不可切换会话" : "")
                                     .accessibilityLabel(session.title)
                                     .accessibilityValue(session.id == currentSessionID ? "当前对话" : "")
 
@@ -512,7 +517,9 @@ struct ChatPanelView: View {
                                                 .foregroundStyle(tokens.danger.opacity(0.85))
                                         }
                                         .buttonStyle(.plain)
-                                        .help("删除会话")
+                                        .disabled(isSending || isCreatingNewChat)
+                                        .opacity((isSending || isCreatingNewChat) ? 0.45 : 1)
+                                        .help(isSending ? "生成中暂不可删除会话" : "删除会话")
                                     }
                                 }
                             }
@@ -567,7 +574,7 @@ struct ChatPanelView: View {
             .onChange(of: isSending) { sending in
                 if sending {
                     shouldPinMessageListToBottom = true
-                    scrollToMessageListBottom(animated: true)
+                    scrollToMessageListBottom(animated: true, force: true)
                 } else {
                     shouldPinMessageListToBottom = isMessageListNearBottom
                     scrollToMessageListBottomIfNeeded(animated: false)
@@ -577,20 +584,20 @@ struct ChatPanelView: View {
                 guard shouldPinMessageListToBottom else {
                     return
                 }
-                scrollToMessageListBottom(animated: false)
+                scrollToMessageListBottom(animated: false, force: false)
             }
             .onChange(of: generationProgressText) { _ in
                 guard shouldPinMessageListToBottom else {
                     return
                 }
-                scrollToMessageListBottom(animated: false)
+                scrollToMessageListBottom(animated: false, force: false)
             }
 
             if !isMessageListNearBottom {
                 Button {
                     shouldPinMessageListToBottom = true
                     setMessageListNearBottom(true)
-                    scrollToMessageListBottom(animated: true)
+                    scrollToMessageListBottom(animated: true, force: true)
                 } label: {
                     Image(systemName: "arrow.down")
                 }
@@ -652,7 +659,9 @@ struct ChatPanelView: View {
                     tokens: tokens
                 )
             }
-            if isSending, let generationProgressText {
+            if isSending,
+               let generationProgressText,
+               !(isStreamingAssistantReasoningOnly && generationProgressText == SendChatMessageProgress.thinking.readerProgressText) {
                 AssistantProgressRow(text: generationProgressText, tokens: tokens)
             }
         }
@@ -703,7 +712,7 @@ struct ChatPanelView: View {
 
         didInitialMessageListScroll = false
         shouldPinMessageListToBottom = true
-        scrollToMessageListBottom(animated: false)
+        scrollToMessageListBottom(animated: false, force: true)
     }
 
     private func handleMessageCountChanged() {
@@ -716,7 +725,7 @@ struct ChatPanelView: View {
         let lastMessageIsUser = messages.last?.role == .user
         if lastMessageIsUser {
             shouldPinMessageListToBottom = true
-            scrollToMessageListBottom(animated: true)
+            scrollToMessageListBottom(animated: true, force: true)
             return
         }
 
@@ -728,19 +737,29 @@ struct ChatPanelView: View {
             return
         }
 
-        guard !didInitialMessageListScroll || shouldPinMessageListToBottom || isMessageListNearBottom else {
+        let isInitial = !didInitialMessageListScroll
+        guard isInitial || shouldPinMessageListToBottom || isMessageListNearBottom else {
             return
         }
 
-        scrollToMessageListBottom(animated: animated)
+        scrollToMessageListBottom(animated: animated, force: isInitial)
     }
 
-    private func scrollToMessageListBottom(animated: Bool) {
+    private func scrollToMessageListBottom(animated: Bool, force: Bool = false) {
         didInitialMessageListScroll = true
         messageListScrollRequest = MessageListScrollRequest(
             id: messageListScrollRequest.id &+ 1,
-            animated: animated
+            animated: animated,
+            force: force
         )
+    }
+
+    private var isStreamingAssistantReasoningOnly: Bool {
+        guard isSending, let last = messages.last, last.role == .assistant else {
+            return false
+        }
+        let hasReasoning = !(last.reasoningContent?.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ?? true)
+        return hasReasoning && last.content.isEmpty
     }
 
     private func selectionCard(tokens: ThemeTokens) -> some View {
@@ -762,7 +781,7 @@ struct ChatPanelView: View {
             ForEach(pendingContextRefs) { ref in
                 VStack(alignment: .leading, spacing: PaperSpacing.xs) {
                     if let start = ref.pageStart, let end = ref.pageEnd {
-                        Text("PDF 选区，第 \(start + 1)-\(end + 1) 页")
+                        Text(start == end ? "PDF 选区，第 \(start + 1) 页" : "PDF 选区，第 \(start + 1)-\(end + 1) 页")
                             .font(.caption2.weight(.medium))
                             .foregroundStyle(tokens.textSecondary)
                     }
@@ -792,11 +811,35 @@ struct ChatPanelView: View {
     private func inputBar(tokens: ThemeTokens) -> some View {
         VStack(spacing: PaperSpacing.sm) {
             PaperDivider(tokens: tokens, strength: .standard)
+            if hasExcludedProjectSources {
+                HStack(spacing: 6) {
+                    Image(systemName: "info.circle")
+                        .font(.caption2)
+                        .foregroundStyle(tokens.textSecondary)
+                    Text("已排除部分项目来源，为避免上下文泄漏，本轮不会携带多轮历史对话")
+                        .font(.caption2)
+                        .foregroundStyle(tokens.textSecondary)
+                        .frame(maxWidth: .infinity, alignment: .leading)
+                }
+                .padding(.horizontal, PaperSpacing.md)
+            }
             modelControlRow(tokens: tokens)
             if let selectedSkill {
                 selectedSkillStatusBar(skill: selectedSkill, tokens: tokens)
             }
             if !pendingImageAttachments.isEmpty {
+                if !selectedModelSupportsVision {
+                    HStack(spacing: 6) {
+                        Image(systemName: "exclamationmark.triangle")
+                            .font(.caption2)
+                            .foregroundStyle(Color.orange)
+                        Text("当前模型未开启“视觉看图”，图片不会直接发送给模型，请在模型设置中开启。")
+                            .font(.caption2)
+                            .foregroundStyle(tokens.textSecondary)
+                            .frame(maxWidth: .infinity, alignment: .leading)
+                    }
+                    .padding(.horizontal, PaperSpacing.md)
+                }
                 pendingImageStrip(tokens: tokens)
             }
             HStack(alignment: .bottom, spacing: PaperSpacing.sm) {
@@ -815,7 +858,7 @@ struct ChatPanelView: View {
                         Image(systemName: "paperplane.fill")
                     }
                 }
-                .keyboardShortcut(.return, modifiers: [.command])
+                .modifier(ConditionalCommandReturnShortcut(isActive: isShortcutActive))
                 .disabled(!isSending && (isCreatingNewChat || (inputText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty && pendingImageAttachments.isEmpty)))
                 .help(isSending ? "停止生成" : "发送")
                 .accessibilityLabel(isSending ? "停止生成" : "发送")
@@ -839,7 +882,7 @@ struct ChatPanelView: View {
                     ZStack(alignment: .topTrailing) {
                         Group {
                             if let url = resolveImageURL?(att.relativePath),
-                               let nsImage = NSImage(contentsOf: url) {
+                               let nsImage = ChatImageThumbnailCache.image(for: url) {
                                 Image(nsImage: nsImage)
                                     .resizable()
                                     .aspectRatio(contentMode: .fill)
@@ -1104,6 +1147,17 @@ struct ChatPanelView: View {
             return modelProfiles.isEmpty ? "未配置模型" : "选择模型"
         }
         return profile.modelName
+    }
+
+    private var selectedModelSupportsVision: Bool {
+        if let selectedModelProfileID,
+           let profile = modelProfiles.first(where: { $0.id == selectedModelProfileID }) {
+            return profile.supportsVision
+        }
+        if let defaultProfile = modelProfiles.first(where: { $0.isDefault }) {
+            return defaultProfile.supportsVision
+        }
+        return true
     }
 
     private func selectedSkillStatusBar(skill: Skill, tokens: ThemeTokens) -> some View {
@@ -1452,10 +1506,23 @@ private struct ChatPromptTextView: NSViewRepresentable {
             context.coordinator.updateHeight(for: textView)
             return
         }
+        let didReplaceFromEmpty = textView.string.isEmpty
+            && !text.isEmpty
+            && selectionRange.location == 0
+            && selectionRange.length == 0
         if textView.string != text {
             textView.string = text
         }
-        let nextSelectionRange = clampedSelectionRange(selectionRange, in: textView.string)
+        let nextSelectionRange: NSRange
+        if didReplaceFromEmpty {
+            nextSelectionRange = NSRange(location: (text as NSString).length, length: 0)
+            let coordinator = context.coordinator
+            DispatchQueue.main.async {
+                coordinator.parent.selectionRange = nextSelectionRange
+            }
+        } else {
+            nextSelectionRange = clampedSelectionRange(selectionRange, in: textView.string)
+        }
         if textView.selectedRange() != nextSelectionRange {
             textView.setSelectedRange(nextSelectionRange)
         }
@@ -1763,9 +1830,11 @@ private struct MessageBubble: View {
             .overlay(alignment: .topLeading) {
                 if isHovering && !isEditingUserDraft {
                     userActionBar
+                        .offset(y: -12)
                         .transition(.opacity)
                 }
             }
+            .zIndex(isHovering ? 2 : 0)
             .onHover { hovering in
                 isHovering = hovering
             }
@@ -1781,9 +1850,11 @@ private struct MessageBubble: View {
             .overlay(alignment: .topTrailing) {
                 if isHovering {
                     assistantActionBar
+                        .offset(y: -12)
                         .transition(.opacity)
                 }
             }
+            .zIndex(isHovering ? 2 : 0)
             .onHover { hovering in
                 isHovering = hovering
             }
@@ -1803,7 +1874,7 @@ private struct MessageBubble: View {
                 HStack(spacing: 8) {
                     ForEach(message.attachments.filter { $0.kind == .image }) { att in
                         if let url = resolveImageURL?(att.relativePath),
-                           let nsImage = NSImage(contentsOf: url) {
+                           let nsImage = ChatImageThumbnailCache.image(for: url) {
                             Image(nsImage: nsImage)
                                 .resizable()
                                 .aspectRatio(contentMode: .fit)
@@ -1823,6 +1894,7 @@ private struct MessageBubble: View {
                     messageID: message.id,
                     content: message.content,
                     rendersMarkdown: rendersMarkdown,
+                    isStreaming: isStreaming,
                     tokens: tokens
                 )
                     .font(.body)
@@ -2030,7 +2102,7 @@ private struct MessageBubble: View {
 
     @ViewBuilder
     private func citationChips(trace: ChatContextTrace) -> some View {
-        let citations = Array(trace.citationEntries.prefix(4))
+        let citations = prioritizedCitations(from: trace.citationEntries, limit: 4)
         if !citations.isEmpty {
             VStack(alignment: .leading, spacing: 5) {
                 Text("根据来源")
@@ -2072,6 +2144,67 @@ private struct MessageBubble: View {
         }
     }
 
+    private func prioritizedCitations(from entries: [ChatContextTraceEntry], limit: Int) -> [ChatContextTraceEntry] {
+        struct CitationKey: Hashable {
+            let paperID: String?
+            let attachmentID: String?
+            let pageStart: Int?
+            let pageEnd: Int?
+            let fallbackID: String?
+        }
+
+        let indexed = entries.enumerated().sorted { lhs, rhs in
+            let lHasPage = lhs.element.pageStart != nil
+            let rHasPage = rhs.element.pageStart != nil
+            if lHasPage != rHasPage {
+                return lHasPage
+            }
+            let lRank = citationSourceRank(lhs.element.sourceType)
+            let rRank = citationSourceRank(rhs.element.sourceType)
+            if lRank != rRank {
+                return lRank < rRank
+            }
+            let lScore = lhs.element.score ?? -Double.infinity
+            let rScore = rhs.element.score ?? -Double.infinity
+            if lScore != rScore {
+                return lScore > rScore
+            }
+            return lhs.offset < rhs.offset
+        }
+
+        var seen = Set<CitationKey>()
+        var result: [ChatContextTraceEntry] = []
+        result.reserveCapacity(limit)
+        for item in indexed {
+            let entry = item.element
+            let key = CitationKey(
+                paperID: entry.paperID,
+                attachmentID: entry.attachmentID,
+                pageStart: entry.pageStart,
+                pageEnd: entry.pageEnd,
+                fallbackID: (entry.pageStart == nil && entry.paperID == nil) ? entry.id : nil
+            )
+            if seen.insert(key).inserted {
+                result.append(entry)
+                if result.count == limit {
+                    break
+                }
+            }
+        }
+        return result
+    }
+
+    private func citationSourceRank(_ sourceType: ContextSourceType) -> Int {
+        switch sourceType {
+        case .toolResult: return 0
+        case .currentSelection: return 1
+        case .retrievedPaperChunk: return 2
+        case .currentPageNearbyText: return 3
+        case .paperAnnotations: return 4
+        default: return 5
+        }
+    }
+
     private func citationLabel(_ entry: ChatContextTraceEntry) -> String {
         let title = entry.paperTitle ?? entry.title
         if let start = entry.pageStart, let end = entry.pageEnd {
@@ -2086,13 +2219,22 @@ private struct MarkdownMessageText: View {
     let messageID: String
     let content: String
     let rendersMarkdown: Bool
+    let isStreaming: Bool
     let tokens: ThemeTokens
     @State private var cachedContent: CachedMarkdownContent
+    @State private var pendingParseTask: Task<Void, Never>?
 
-    init(messageID: String, content: String, rendersMarkdown: Bool = true, tokens: ThemeTokens) {
+    init(
+        messageID: String,
+        content: String,
+        rendersMarkdown: Bool = true,
+        isStreaming: Bool = false,
+        tokens: ThemeTokens
+    ) {
         self.messageID = messageID
         self.content = content
         self.rendersMarkdown = rendersMarkdown
+        self.isStreaming = isStreaming
         self.tokens = tokens
         _cachedContent = State(wrappedValue: CachedMarkdownContent(
             messageID: messageID,
@@ -2104,6 +2246,8 @@ private struct MarkdownMessageText: View {
     var body: some View {
         renderedContent
             .onChange(of: messageID) { newMessageID in
+                pendingParseTask?.cancel()
+                pendingParseTask = nil
                 guard cachedContent.messageID != newMessageID else {
                     return
                 }
@@ -2115,15 +2259,54 @@ private struct MarkdownMessageText: View {
             }
             .onChange(of: content) { newContent in
                 guard rendersMarkdown else {
+                    pendingParseTask?.cancel()
+                    pendingParseTask = nil
+                    return
+                }
+                if !isStreaming || cachedContent.blocks.isEmpty {
+                    pendingParseTask?.cancel()
+                    pendingParseTask = nil
+                    cachedContent = CachedMarkdownContent(
+                        messageID: messageID,
+                        content: newContent,
+                        rendersMarkdown: true
+                    )
+                    return
+                }
+                let targetMessageID = messageID
+                pendingParseTask?.cancel()
+                pendingParseTask = Task {
+                    try? await Task.sleep(nanoseconds: 60_000_000)
+                    guard !Task.isCancelled else {
+                        return
+                    }
+                    await MainActor.run {
+                        cachedContent = CachedMarkdownContent(
+                            messageID: targetMessageID,
+                            content: newContent,
+                            rendersMarkdown: true
+                        )
+                    }
+                }
+            }
+            .onChange(of: isStreaming) { streaming in
+                guard !streaming else {
+                    return
+                }
+                pendingParseTask?.cancel()
+                pendingParseTask = nil
+                guard rendersMarkdown else {
                     return
                 }
                 cachedContent = CachedMarkdownContent(
                     messageID: messageID,
-                    content: newContent,
+                    content: content,
                     rendersMarkdown: true
                 )
             }
             .onChange(of: rendersMarkdown) { shouldRenderMarkdown in
+                pendingParseTask?.cancel()
+                pendingParseTask = nil
                 guard shouldRenderMarkdown else {
                     return
                 }
@@ -2132,6 +2315,10 @@ private struct MarkdownMessageText: View {
                     content: content,
                     rendersMarkdown: true
                 )
+            }
+            .onDisappear {
+                pendingParseTask?.cancel()
+                pendingParseTask = nil
             }
     }
 
@@ -2243,12 +2430,20 @@ private struct MarkdownMessageText: View {
     }
 }
 
-private enum MarkdownTableAlignment {
+enum MarkdownTableAlignment {
     case leading
     case center
     case trailing
 
     var swiftUIAlignment: Alignment {
+        switch self {
+        case .leading: return .leading
+        case .center: return .center
+        case .trailing: return .trailing
+        }
+    }
+
+    var horizontalAlignment: HorizontalAlignment {
         switch self {
         case .leading: return .leading
         case .center: return .center
@@ -2266,10 +2461,15 @@ private struct MarkdownTableView: View {
 
     var body: some View {
         ScrollView(.horizontal, showsIndicators: false) {
-            VStack(alignment: .leading, spacing: 0) {
-                HStack(spacing: 0) {
+            Grid(alignment: .leading, horizontalSpacing: 0, verticalSpacing: 0) {
+                GridRow {
                     ForEach(Array(headers.enumerated()), id: \.offset) { colIndex, header in
-                        cellView(header, alignment: alignment(for: colIndex), isHeader: true)
+                        cellView(
+                            header,
+                            alignment: alignment(for: colIndex),
+                            isHeader: true,
+                            isLastColumn: colIndex == headers.count - 1
+                        )
                     }
                 }
                 .background(tokens.backgroundElevated.opacity(colorScheme == .dark ? 0.55 : 0.85))
@@ -2278,10 +2478,16 @@ private struct MarkdownTableView: View {
                     Rectangle()
                         .fill(tokens.borderSubtle)
                         .frame(height: 1)
-                    HStack(spacing: 0) {
+                        .gridCellUnsizedAxes(.horizontal)
+                    GridRow {
                         ForEach(0..<headers.count, id: \.self) { colIndex in
                             let cell = colIndex < row.count ? row[colIndex] : MarkdownInlineContent("")
-                            cellView(cell, alignment: alignment(for: colIndex), isHeader: false)
+                            cellView(
+                                cell,
+                                alignment: alignment(for: colIndex),
+                                isHeader: false,
+                                isLastColumn: colIndex == headers.count - 1
+                            )
                         }
                     }
                     .background(
@@ -2304,7 +2510,12 @@ private struct MarkdownTableView: View {
         return alignments[column]
     }
 
-    private func cellView(_ cell: MarkdownInlineContent, alignment: MarkdownTableAlignment, isHeader: Bool) -> some View {
+    private func cellView(
+        _ cell: MarkdownInlineContent,
+        alignment: MarkdownTableAlignment,
+        isHeader: Bool,
+        isLastColumn: Bool
+    ) -> some View {
         let content: Text = {
             if let attr = cell.attributedContent {
                 return Text(attr)
@@ -2315,23 +2526,26 @@ private struct MarkdownTableView: View {
             .font(isHeader ? .caption.weight(.semibold) : .caption)
             .foregroundStyle(tokens.textPrimary)
             .multilineTextAlignment(alignment == .center ? .center : (alignment == .trailing ? .trailing : .leading))
-            .frame(minWidth: 78, maxWidth: 220, alignment: alignment.swiftUIAlignment)
             .padding(.horizontal, 10)
             .padding(.vertical, 6)
+            .frame(minWidth: 72, maxWidth: 220, maxHeight: .infinity, alignment: alignment.swiftUIAlignment)
+            .gridColumnAlignment(alignment.horizontalAlignment)
             .textSelection(.enabled)
             .overlay(alignment: .trailing) {
-                Rectangle()
-                    .fill(tokens.borderSubtle.opacity(0.65))
-                    .frame(width: 1)
+                if !isLastColumn {
+                    Rectangle()
+                        .fill(tokens.borderSubtle.opacity(0.65))
+                        .frame(width: 1)
+                }
             }
     }
 }
 
-private struct MarkdownMessageBlock: Identifiable {
+struct MarkdownMessageBlock: Identifiable {
     let id: Int
     let kind: Kind
 
-    init(id: Int, draft: MarkdownMessageBlockDraft) {
+    fileprivate init(id: Int, draft: MarkdownMessageBlockDraft) {
         self.id = id
         switch draft {
         case let .paragraph(text):
@@ -2372,7 +2586,7 @@ private struct MarkdownMessageBlock: Identifiable {
     }
 }
 
-private struct MarkdownInlineContent {
+struct MarkdownInlineContent {
     let rawText: String
     let attributedContent: AttributedString?
 
@@ -2400,12 +2614,12 @@ private enum MarkdownMessageBlockDraft {
     case table(headers: [String], alignments: [MarkdownTableAlignment], rows: [[String]])
 }
 
-private enum MarkdownMessageParser {
+enum MarkdownMessageParser {
     static func parse(_ content: String) -> [MarkdownMessageBlock] {
         let normalizedContent = content
             .replacingOccurrences(of: "\r\n", with: "\n")
             .replacingOccurrences(of: "\r", with: "\n")
-        let lines = normalizedContent.split(separator: "\n", omittingEmptySubsequences: false).map(String.init)
+        var lines = normalizedContent.split(separator: "\n", omittingEmptySubsequences: false).map(String.init)
 
         var drafts: [MarkdownMessageBlockDraft] = []
         var paragraphLines: [String] = []
@@ -2458,6 +2672,7 @@ private enum MarkdownMessageParser {
             if let endMarker = mathEndMarker {
                 if let range = trimmedLine.range(of: endMarker) {
                     let prefix = String(trimmedLine[..<range.lowerBound]).trimmingCharacters(in: .whitespaces)
+                    let suffix = String(trimmedLine[range.upperBound...]).trimmingCharacters(in: .whitespaces)
                     if !prefix.isEmpty {
                         mathLines.append(prefix)
                     }
@@ -2470,6 +2685,10 @@ private enum MarkdownMessageParser {
                     }
                     mathEndMarker = nil
                     mathLines.removeAll()
+                    if !suffix.isEmpty, suffix.count < line.count {
+                        lines[lineIndex] = suffix
+                        continue
+                    }
                 } else {
                     mathLines.append(line)
                 }
@@ -2487,7 +2706,13 @@ private enum MarkdownMessageParser {
 
             if let singleMath = singleLineDisplayMath(from: trimmedLine) {
                 flushTextBlocks()
-                drafts.append(.mathBlock(singleMath))
+                if !singleMath.latex.isEmpty {
+                    drafts.append(.mathBlock(singleMath.latex))
+                }
+                if !singleMath.trailing.isEmpty, singleMath.trailing.count < line.count {
+                    lines[lineIndex] = singleMath.trailing
+                    continue
+                }
                 lineIndex += 1
                 continue
             }
@@ -2586,21 +2811,31 @@ private enum MarkdownMessageParser {
         }
     }
 
-    private static func singleLineDisplayMath(from trimmedLine: String) -> String? {
-        if trimmedLine.hasPrefix("$$"), trimmedLine.hasSuffix("$$"), trimmedLine.count > 4 {
-            let inner = String(trimmedLine.dropFirst(2).dropLast(2)).trimmingCharacters(in: .whitespaces)
-            return inner.isEmpty ? nil : inner
+    private static func singleLineDisplayMath(from trimmedLine: String) -> (latex: String, trailing: String)? {
+        if trimmedLine.hasPrefix("$$") {
+            let searchStart = trimmedLine.index(trimmedLine.startIndex, offsetBy: 2)
+            if let closeRange = trimmedLine.range(of: "$$", range: searchStart..<trimmedLine.endIndex) {
+                let inner = String(trimmedLine[searchStart..<closeRange.lowerBound]).trimmingCharacters(in: .whitespaces)
+                let trailing = String(trimmedLine[closeRange.upperBound...]).trimmingCharacters(in: .whitespaces)
+                return (inner, trailing)
+            }
         }
-        if trimmedLine.hasPrefix("\\["), trimmedLine.hasSuffix("\\]"), trimmedLine.count > 4 {
-            let inner = String(trimmedLine.dropFirst(2).dropLast(2)).trimmingCharacters(in: .whitespaces)
-            return inner.isEmpty ? nil : inner
+        if trimmedLine.hasPrefix("\\[") {
+            let searchStart = trimmedLine.index(trimmedLine.startIndex, offsetBy: 2)
+            if let closeRange = trimmedLine.range(of: "\\]", range: searchStart..<trimmedLine.endIndex) {
+                let inner = String(trimmedLine[searchStart..<closeRange.lowerBound]).trimmingCharacters(in: .whitespaces)
+                let trailing = String(trimmedLine[closeRange.upperBound...]).trimmingCharacters(in: .whitespaces)
+                return (inner, trailing)
+            }
         }
         if trimmedLine.hasPrefix("\\begin{"),
            let braceClose = trimmedLine.firstIndex(of: "}") {
             let env = String(trimmedLine[trimmedLine.index(trimmedLine.startIndex, offsetBy: 7)..<braceClose])
             let endMarker = "\\end{\(env)}"
-            if trimmedLine.contains(endMarker) {
-                return trimmedLine
+            if let closeRange = trimmedLine.range(of: endMarker, range: braceClose..<trimmedLine.endIndex) {
+                let latex = String(trimmedLine[..<closeRange.upperBound]).trimmingCharacters(in: .whitespaces)
+                let trailing = String(trimmedLine[closeRange.upperBound...]).trimmingCharacters(in: .whitespaces)
+                return (latex, trailing)
             }
         }
         return nil
@@ -2626,13 +2861,87 @@ private enum MarkdownMessageParser {
         return nil
     }
 
-    private static func splitTableRow(_ trimmedLine: String) -> [String] {
-        var stripped = trimmedLine
-        if stripped.hasPrefix("|") { stripped.removeFirst() }
-        if stripped.hasSuffix("|") { stripped.removeLast() }
-        return stripped
-            .components(separatedBy: "|")
-            .map { $0.trimmingCharacters(in: .whitespaces) }
+    static func splitTableRow(_ trimmedLine: String) -> [String] {
+        let chars = Array(trimmedLine)
+        var index = 0
+        if chars.first == "|" {
+            index = 1
+        }
+        var cells: [String] = []
+        var current = ""
+        var codeTickCount = 0
+        var dollarMathCount = 0
+        var inParenMath = false
+        var endedWithDelimiter = false
+
+        while index < chars.count {
+            let ch = chars[index]
+            if ch == "\\", index + 1 < chars.count {
+                let next = chars[index + 1]
+                if codeTickCount == 0 && next == "|" {
+                    current.append("|")
+                } else {
+                    if codeTickCount == 0 && dollarMathCount == 0 {
+                        if next == "(" {
+                            inParenMath = true
+                        } else if next == ")" {
+                            inParenMath = false
+                        }
+                    }
+                    current.append(ch)
+                    current.append(next)
+                }
+                endedWithDelimiter = false
+                index += 2
+                continue
+            }
+            if ch == "`", dollarMathCount == 0, !inParenMath {
+                var run = 0
+                while index + run < chars.count, chars[index + run] == "`" {
+                    current.append("`")
+                    run += 1
+                }
+                if codeTickCount == 0 {
+                    codeTickCount = run
+                } else if codeTickCount == run {
+                    codeTickCount = 0
+                }
+                endedWithDelimiter = false
+                index += run
+                continue
+            }
+            if ch == "$", codeTickCount == 0, !inParenMath {
+                var run = 0
+                while index + run < chars.count, chars[index + run] == "$", run < 2 {
+                    current.append("$")
+                    run += 1
+                }
+                if dollarMathCount == 0 {
+                    dollarMathCount = run
+                } else if dollarMathCount == run {
+                    dollarMathCount = 0
+                }
+                endedWithDelimiter = false
+                index += run
+                continue
+            }
+            if ch == "|", codeTickCount == 0, dollarMathCount == 0, !inParenMath {
+                cells.append(current.trimmingCharacters(in: .whitespaces))
+                current = ""
+                endedWithDelimiter = true
+                index += 1
+                continue
+            }
+            current.append(ch)
+            endedWithDelimiter = false
+            index += 1
+        }
+
+        let trailingCell = current.trimmingCharacters(in: .whitespaces)
+        if !endedWithDelimiter || !trailingCell.isEmpty {
+            cells.append(trailingCell)
+        }
+        return cells
     }
 
     private static func parseTableSeparatorRow(_ line: String) -> [MarkdownTableAlignment]? {
@@ -2762,6 +3071,13 @@ private enum MarkdownMessageParser {
 private struct MessageListScrollRequest: Equatable {
     let id: Int
     let animated: Bool
+    let force: Bool
+
+    init(id: Int, animated: Bool, force: Bool = false) {
+        self.id = id
+        self.animated = animated
+        self.force = force
+    }
 }
 
 private struct MessageListAppKitScrollView<Content: View>: NSViewRepresentable {
@@ -2865,6 +3181,8 @@ private struct MessageListAppKitScrollView<Content: View>: NSViewRepresentable {
         private var lastNearBottom: Bool?
         private var lastClipViewSize: CGSize = .zero
         private var userDetachedFromBottom = false
+        nonisolated(unsafe) private var immediateScrollWorkItem: DispatchWorkItem?
+        nonisolated(unsafe) private var settledScrollWorkItem: DispatchWorkItem?
 
         init(
             threshold: CGFloat,
@@ -2881,6 +3199,8 @@ private struct MessageListAppKitScrollView<Content: View>: NSViewRepresentable {
         }
 
         deinit {
+            immediateScrollWorkItem?.cancel()
+            settledScrollWorkItem?.cancel()
             NotificationCenter.default.removeObserver(self)
         }
 
@@ -2934,12 +3254,24 @@ private struct MessageListAppKitScrollView<Content: View>: NSViewRepresentable {
                 return false
             }
             handledScrollRequestID = scrollRequest.id
-            userDetachedFromBottom = false
-            scheduleScrollToBottom(animated: scrollRequest.animated, force: true)
+            if scrollRequest.force {
+                userDetachedFromBottom = false
+                scheduleScrollToBottom(animated: scrollRequest.animated, force: true)
+                return true
+            }
+            guard pinsToBottom && !userDetachedFromBottom else {
+                updateNearBottom()
+                return false
+            }
+            scheduleScrollToBottom(animated: scrollRequest.animated, force: false)
             return true
         }
 
         func handleUserScrollStarted() {
+            immediateScrollWorkItem?.cancel()
+            immediateScrollWorkItem = nil
+            settledScrollWorkItem?.cancel()
+            settledScrollWorkItem = nil
             userDetachedFromBottom = true
             lastNearBottom = false
             onUserScrolledAwayFromBottom()
@@ -2950,11 +3282,13 @@ private struct MessageListAppKitScrollView<Content: View>: NSViewRepresentable {
         }
 
         @objc private func boundsDidChange() {
-            resizeDocument()
             let clipViewSize = scrollView?.contentView.bounds.size ?? .zero
             let didVisibleSizeChange = abs(clipViewSize.width - lastClipViewSize.width) > 0.5
                 || abs(clipViewSize.height - lastClipViewSize.height) > 0.5
             lastClipViewSize = clipViewSize
+            if didVisibleSizeChange {
+                resizeDocument()
+            }
 
             if didVisibleSizeChange && pinsToBottom && !userDetachedFromBottom {
                 scheduleScrollToBottom(animated: false)
@@ -2997,21 +3331,31 @@ private struct MessageListAppKitScrollView<Content: View>: NSViewRepresentable {
             if force {
                 userDetachedFromBottom = false
             }
+            immediateScrollWorkItem?.cancel()
+            settledScrollWorkItem?.cancel()
             scrollToBottom(animated: animated)
-            DispatchQueue.main.async { [weak self] in
-                guard let self, !self.userDetachedFromBottom else {
-                    return
+            let immediate = DispatchWorkItem { [weak self] in
+                Task { @MainActor [weak self] in
+                    guard let self, !self.userDetachedFromBottom else {
+                        return
+                    }
+                    self.resizeDocument()
+                    self.scrollToBottom(animated: animated)
                 }
-                self.resizeDocument()
-                self.scrollToBottom(animated: animated)
             }
-            DispatchQueue.main.asyncAfter(deadline: .now() + 0.08) { [weak self] in
-                guard let self, !self.userDetachedFromBottom else {
-                    return
+            let settled = DispatchWorkItem { [weak self] in
+                Task { @MainActor [weak self] in
+                    guard let self, !self.userDetachedFromBottom else {
+                        return
+                    }
+                    self.resizeDocument()
+                    self.scrollToBottom(animated: false)
                 }
-                self.resizeDocument()
-                self.scrollToBottom(animated: false)
             }
+            immediateScrollWorkItem = immediate
+            settledScrollWorkItem = settled
+            DispatchQueue.main.async(execute: immediate)
+            DispatchQueue.main.asyncAfter(deadline: .now() + 0.08, execute: settled)
         }
 
         private func scrollToBottom(animated: Bool) {
@@ -3101,8 +3445,22 @@ private struct MessageListAppKitScrollView<Content: View>: NSViewRepresentable {
         }
 
         override func scrollWheel(with event: NSEvent) {
-            onUserScrollStarted?()
+            let beforeY = contentView.bounds.minY
+            let maxY = max(0, (documentView?.frame.height ?? 0) - contentView.bounds.height)
+            let isVerticalDominant = abs(event.scrollingDeltaY) >= abs(event.scrollingDeltaX)
+            let startedUpwardGesture = isVerticalDominant
+                && event.scrollingDeltaY > 0.5
+                && event.momentumPhase == []
+                && event.phase != []
+                && maxY > 1
+            if startedUpwardGesture {
+                onUserScrollStarted?()
+            }
             super.scrollWheel(with: event)
+            let afterY = contentView.bounds.minY
+            if !startedUpwardGesture && afterY < maxY - 1 && afterY < beforeY - 0.5 {
+                onUserScrollStarted?()
+            }
             onUserScrollUpdated?()
         }
     }
@@ -3319,5 +3677,39 @@ private struct ThinkingEffortCapsuleSlider: View {
                 break
             }
         }
+    }
+}
+
+private struct ConditionalCommandReturnShortcut: ViewModifier {
+    let isActive: Bool
+
+    @ViewBuilder
+    func body(content: Content) -> some View {
+        if isActive {
+            content.keyboardShortcut(.return, modifiers: [.command])
+        } else {
+            content
+        }
+    }
+}
+
+@MainActor
+private enum ChatImageThumbnailCache {
+    private static let cache: NSCache<NSString, NSImage> = {
+        let cache = NSCache<NSString, NSImage>()
+        cache.countLimit = 64
+        return cache
+    }()
+
+    static func image(for url: URL) -> NSImage? {
+        let key = url.path as NSString
+        if let cached = cache.object(forKey: key) {
+            return cached
+        }
+        guard let image = NSImage(contentsOf: url) else {
+            return nil
+        }
+        cache.setObject(image, forKey: key)
+        return image
     }
 }

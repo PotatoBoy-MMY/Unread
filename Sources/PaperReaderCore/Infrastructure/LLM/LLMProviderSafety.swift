@@ -71,6 +71,14 @@ enum LLMProviderSafety {
         .llm("\(providerName) stream returned an unsupported event format.")
     }
 
+    static func isBenignStreamMetadataObject(_ data: Data) -> Bool {
+        guard let object = try? JSONSerialization.jsonObject(with: data) as? [String: Any] else {
+            return false
+        }
+        let meaningfulKeys: Set<String> = ["choices", "error", "usage", "delta", "message"]
+        return meaningfulKeys.isDisjoint(with: object.keys)
+    }
+
     static func appendAssistantOutput(_ delta: String, to output: inout String) throws {
         guard output.count + delta.count <= maxAssistantOutputCharacters else {
             throw AppError.llm("Provider response exceeded the assistant output safety limit.")

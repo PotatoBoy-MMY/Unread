@@ -22,6 +22,8 @@ public final class LibraryViewModel: ObservableObject {
     @Published public var isImportingIdentifier = false
     @Published public private(set) var isEnrichingPaperID: String?
     @Published public var editingMetadataItem: PaperLibraryItem?
+    @Published public private(set) var availableProjects: [ResearchProject] = []
+    @Published public private(set) var selectedPaperProjects: [ResearchProject] = []
     @Published public var statusNoticeMessage: String?
     @Published public var errorMessage: String?
     @Published public var selectedFolderID: String? = nil
@@ -42,7 +44,11 @@ public final class LibraryViewModel: ObservableObject {
     private let exportLibraryUseCase: ExportLibraryUseCase?
     private let searchLibraryUseCase: SearchLibraryUseCase?
     private let removePaperFromFolderUseCase: RemovePaperFromFolderUseCase?
+    private let listProjectsUseCase: ListProjectsUseCase?
+    private let addPapersToProjectUseCase: AddPapersToProjectUseCase?
+    private let resolveReaderProjectContextUseCase: ResolveReaderProjectContextUseCase?
     private var filterTask: Task<Void, Never>?
+    private var selectedPaperProjectsToken = UUID()
 
     public init(
         listPapersUseCase: ListPapersUseCase,
@@ -59,7 +65,10 @@ public final class LibraryViewModel: ObservableObject {
         importPaperFromIdentifierUseCase: ImportPaperFromIdentifierUseCase? = nil,
         exportLibraryUseCase: ExportLibraryUseCase? = nil,
         searchLibraryUseCase: SearchLibraryUseCase? = nil,
-        removePaperFromFolderUseCase: RemovePaperFromFolderUseCase? = nil
+        removePaperFromFolderUseCase: RemovePaperFromFolderUseCase? = nil,
+        listProjectsUseCase: ListProjectsUseCase? = nil,
+        addPapersToProjectUseCase: AddPapersToProjectUseCase? = nil,
+        resolveReaderProjectContextUseCase: ResolveReaderProjectContextUseCase? = nil
     ) {
         self.listPapersUseCase = listPapersUseCase
         self.listPaperItemsUseCase = listPaperItemsUseCase
@@ -76,6 +85,9 @@ public final class LibraryViewModel: ObservableObject {
         self.exportLibraryUseCase = exportLibraryUseCase
         self.searchLibraryUseCase = searchLibraryUseCase
         self.removePaperFromFolderUseCase = removePaperFromFolderUseCase
+        self.listProjectsUseCase = listProjectsUseCase
+        self.addPapersToProjectUseCase = addPapersToProjectUseCase
+        self.resolveReaderProjectContextUseCase = resolveReaderProjectContextUseCase
     }
 
     var availableTags: [String] {
@@ -122,6 +134,8 @@ public final class LibraryViewModel: ObservableObject {
 
         do {
             try await refreshItems()
+            await refreshProjects()
+            await refreshSelectedPaperProjects()
         } catch {
             errorMessage = error.localizedDescription
         }
@@ -263,6 +277,9 @@ public final class LibraryViewModel: ObservableObject {
                 in: items,
                 preferredID: fallbackID
             )
+            NotificationCenter.default.post(name: .paperReaderProjectsDidChange, object: nil)
+            await refreshProjects()
+            await refreshSelectedPaperProjects()
             return true
         } catch {
             errorMessage = error.localizedDescription
@@ -430,6 +447,55 @@ public final class LibraryViewModel: ObservableObject {
             in: items,
             preferredID: preferredSelectionID
         )
+    }
+
+    public func refreshProjects() async {
+        guard let listProjectsUseCase else { return }
+        if let loaded = try? await listProjectsUseCase.execute() {
+            availableProjects = loaded
+        }
+    }
+
+    public func refreshSelectedPaperProjects() async {
+        let token = UUID()
+        selectedPaperProjectsToken = token
+        guard let resolveReaderProjectContextUseCase, let paperID = selectedPaperID else {
+            selectedPaperProjects = []
+            return
+        }
+        let loaded = (try? await resolveReaderProjectContextUseCase.execute(
+            paperID: paperID,
+            requestedProjectID: nil
+        )) ?? []
+        guard selectedPaperProjectsToken == token else {
+            return
+        }
+        selectedPaperProjects = loaded
+    }
+
+    public func addPaper(_ paperID: String, toProject project: ResearchProject) async {
+        guard let addPapersToProjectUseCase else { return }
+        do {
+            if let resolveReaderProjectContextUseCase {
+                let currentProjects = try await resolveReaderProjectContextUseCase.execute(
+                    paperID: paperID,
+                    requestedProjectID: nil
+                )
+                if currentProjects.contains(where: { $0.id == project.id }) {
+                    showStatusNotice("已在「\(project.name)」中")
+                    return
+                }
+            }
+            try await addPapersToProjectUseCase.execute(projectID: project.id, paperIDs: [paperID])
+            NotificationCenter.default.post(name: .paperReaderProjectsDidChange, object: nil)
+            await refreshProjects()
+            if selectedPaperID == paperID {
+                await refreshSelectedPaperProjects()
+            }
+            showStatusNotice("已添加到「\(project.name)」")
+        } catch {
+            errorMessage = error.localizedDescription
+        }
     }
 
     func showStatusNotice(_ text: String) {

@@ -10,10 +10,13 @@ public final class SQLiteProjectSourcePreferenceRepository: ProjectSourcePrefere
     public func preferences(projectID: String) async throws -> [ProjectSourcePreference] {
         let rows = try database.query(
             """
-            SELECT *
-            FROM project_source_preferences
-            WHERE project_id = ?
-            ORDER BY updated_at DESC;
+            SELECT psp.*
+            FROM project_source_preferences psp
+            INNER JOIN project_papers pp
+                ON pp.project_id = psp.project_id
+               AND pp.paper_id = psp.paper_id
+            WHERE psp.project_id = ?
+            ORDER BY psp.updated_at DESC;
             """,
             bindings: [.text(projectID)]
         )

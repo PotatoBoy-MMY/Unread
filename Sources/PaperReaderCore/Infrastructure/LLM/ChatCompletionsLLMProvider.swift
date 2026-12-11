@@ -434,6 +434,9 @@ public final class ChatCompletionsLLMProvider: LLMProvider, @unchecked Sendable 
         do {
             decoded = try JSONDecoder().decode(ChatCompletionStreamChunk.self, from: data)
         } catch {
+            if LLMProviderSafety.isBenignStreamMetadataObject(data) {
+                return
+            }
             throw LLMProviderSafety.unsupportedStreamEvent(providerName: providerName)
         }
 

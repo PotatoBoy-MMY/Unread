@@ -87,6 +87,22 @@ final class BlockEditorController: ObservableObject {
         }
     }
 
+    /// 编辑器就绪时读取实时 Markdown；未就绪或执行异常时返回 nil，避免用空串覆盖有效内容。
+    func getContentIfReady() async -> String? {
+        guard isReady, let webView else {
+            return nil
+        }
+        return await withCheckedContinuation { continuation in
+            webView.evaluateJavaScript("getMarkdown()") { result, error in
+                if error != nil {
+                    continuation.resume(returning: nil)
+                } else {
+                    continuation.resume(returning: result as? String)
+                }
+            }
+        }
+    }
+
     /// 在编辑器光标位置插入图片
     /// 使用 JSONEncoder 安全编码，防止 JS 注入
     /// - Parameter url: 图片的 URL 字符串

@@ -39,13 +39,22 @@ public struct CreateProjectUseCase: Sendable {
             createdAt: now,
             updatedAt: now
         )
-        try await projectRepository.insert(project)
-        try await projectRepository.addPaper(
-            projectID: project.id,
-            paperID: trimmedMainPaperID,
-            role: .main,
-            orderIndex: 0
-        )
+        if let sqliteRepository = projectRepository as? SQLiteProjectRepository {
+            try await sqliteRepository.createWithMainPaper(project)
+        } else {
+            try await projectRepository.insert(project)
+            do {
+                try await projectRepository.addPaper(
+                    projectID: project.id,
+                    paperID: trimmedMainPaperID,
+                    role: .main,
+                    orderIndex: 0
+                )
+            } catch {
+                try? await projectRepository.delete(id: project.id)
+                throw error
+            }
+        }
         try await warmIndexIfPossible(paperIDs: [trimmedMainPaperID])
         return project
     }
@@ -116,10 +125,14 @@ public struct DeleteProjectUseCase: Sendable {
         guard try await projectRepository.find(id: projectID) != nil else {
             throw AppError.notFound("未找到指定项目。")
         }
-        if let note = try await projectNoteRepository.find(projectID: projectID) {
-            try projectNoteStorage.delete(relativePath: note.relativePath)
+        let note = try await projectNoteRepository.find(projectID: projectID)
+        if let note {
+            try projectNoteStorage.validatePath(relativePath: note.relativePath)
         }
         try await projectRepository.delete(id: projectID)
+        if let note {
+            try projectNoteStorage.delete(relativePath: note.relativePath)
+        }
     }
 }
 
@@ -211,16 +224,20 @@ public struct SetProjectMainPaperUseCase: Sendable {
     }
 
     public func execute(projectID: String, paperID: String) async throws {
+        let trimmedPaperID = paperID.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmedPaperID.isEmpty else {
+            throw AppError.validation("主论文 ID 不能为空。")
+        }
         guard var project = try await projectRepository.find(id: projectID) else {
             throw AppError.notFound("未找到指定项目。")
         }
 
         var refs = try await projectRepository.paperRefs(projectID: projectID)
-        if !refs.contains(where: { $0.paperID == paperID }) {
+        if !refs.contains(where: { $0.paperID == trimmedPaperID }) {
             let now = Date()
             refs.append(ProjectPaperRef(
                 projectID: projectID,
-                paperID: paperID,
+                paperID: trimmedPaperID,
                 role: .main,
                 orderIndex: (refs.map(\.orderIndex).max() ?? -1) + 1,
                 createdAt: now,
@@ -229,7 +246,7 @@ public struct SetProjectMainPaperUseCase: Sendable {
         }
 
         let otherRefs = refs
-            .filter { $0.paperID != paperID }
+            .filter { $0.paperID != trimmedPaperID }
             .sorted { lhs, rhs in
                 if lhs.orderIndex == rhs.orderIndex {
                     return lhs.createdAt < rhs.createdAt
@@ -237,20 +254,28 @@ public struct SetProjectMainPaperUseCase: Sendable {
                 return lhs.orderIndex < rhs.orderIndex
             }
 
-        try await projectRepository.addPaper(projectID: projectID, paperID: paperID, role: .main, orderIndex: 0)
-        for (offset, ref) in otherRefs.enumerated() {
-            try await projectRepository.addPaper(
+        let orderedEntries: [(paperID: String, role: ProjectPaperRole)] =
+            [(paperID: trimmedPaperID, role: .main)] + otherRefs.map { (paperID: $0.paperID, role: .related) }
+        if let sqliteRepository = projectRepository as? SQLiteProjectRepository {
+            try await sqliteRepository.replacePaperRolesAndOrder(
                 projectID: projectID,
-                paperID: ref.paperID,
-                role: .related,
-                orderIndex: offset + 1
+                orderedEntries: orderedEntries,
+                updatedMainPaperID: trimmedPaperID
             )
+        } else {
+            for (offset, entry) in orderedEntries.enumerated() {
+                try await projectRepository.addPaper(
+                    projectID: projectID,
+                    paperID: entry.paperID,
+                    role: entry.role,
+                    orderIndex: offset
+                )
+            }
+            project.mainPaperID = trimmedPaperID
+            project.updatedAt = Date()
+            try await projectRepository.update(project)
         }
-
-        project.mainPaperID = paperID
-        project.updatedAt = Date()
-        try await projectRepository.update(project)
-        try await warmIndexIfPossible(paperIDs: [paperID])
+        try await warmIndexIfPossible(paperIDs: [trimmedPaperID])
     }
 
     private func warmIndexIfPossible(paperIDs: [String]) async throws {
@@ -279,15 +304,26 @@ public struct ReorderProjectPapersUseCase: Sendable {
         guard Set(orderedPaperIDs) == existingIDs, orderedPaperIDs.count == refs.count else {
             throw AppError.validation("论文排序与当前项目论文不匹配。")
         }
+        if !project.mainPaperID.isEmpty,
+           existingIDs.contains(project.mainPaperID),
+           orderedPaperIDs.first != project.mainPaperID {
+            throw AppError.validation("主论文必须保持在首位。")
+        }
 
-        for (offset, paperID) in orderedPaperIDs.enumerated() {
-            let role: ProjectPaperRole = paperID == project.mainPaperID ? .main : .related
-            try await projectRepository.addPaper(
-                projectID: projectID,
-                paperID: paperID,
-                role: role,
-                orderIndex: offset
-            )
+        let orderedEntries: [(paperID: String, role: ProjectPaperRole)] = orderedPaperIDs.map { paperID in
+            (paperID: paperID, role: paperID == project.mainPaperID ? .main : .related)
+        }
+        if let sqliteRepository = projectRepository as? SQLiteProjectRepository {
+            try await sqliteRepository.replacePaperRolesAndOrder(projectID: projectID, orderedEntries: orderedEntries)
+        } else {
+            for (offset, entry) in orderedEntries.enumerated() {
+                try await projectRepository.addPaper(
+                    projectID: projectID,
+                    paperID: entry.paperID,
+                    role: entry.role,
+                    orderIndex: offset
+                )
+            }
         }
     }
 }
@@ -302,13 +338,20 @@ public struct RemovePaperFromProjectUseCase: Sendable {
     public func execute(projectID: String, paperID: String) async throws {
         try await projectRepository.removePaper(projectID: projectID, paperID: paperID)
         let refs = try await projectRepository.paperRefs(projectID: projectID)
-        for (offset, ref) in refs.enumerated() {
-            try await projectRepository.addPaper(
-                projectID: projectID,
-                paperID: ref.paperID,
-                role: ref.role,
-                orderIndex: offset
-            )
+        let orderedEntries = refs.map { (paperID: $0.paperID, role: $0.role) }
+        if let sqliteRepository = projectRepository as? SQLiteProjectRepository {
+            if !orderedEntries.isEmpty {
+                try await sqliteRepository.replacePaperRolesAndOrder(projectID: projectID, orderedEntries: orderedEntries)
+            }
+        } else {
+            for (offset, entry) in orderedEntries.enumerated() {
+                try await projectRepository.addPaper(
+                    projectID: projectID,
+                    paperID: entry.paperID,
+                    role: entry.role,
+                    orderIndex: offset
+                )
+            }
         }
     }
 }
@@ -336,8 +379,21 @@ public struct LoadProjectNoteUseCase: Sendable {
         guard let note = try await projectNoteRepository.find(projectID: projectID) else {
             return LoadedProjectNote(note: nil, content: "")
         }
-        let content = (try? projectNoteStorage.read(relativePath: note.relativePath)) ?? ""
-        return LoadedProjectNote(note: note, content: content)
+        do {
+            let content = try projectNoteStorage.read(relativePath: note.relativePath)
+            return LoadedProjectNote(note: note, content: content)
+        } catch let error as CocoaError where error.code == .fileReadNoSuchFile {
+            return LoadedProjectNote(note: note, content: "")
+        } catch let error as POSIXError where error.code == .ENOENT {
+            return LoadedProjectNote(note: note, content: "")
+        } catch {
+            let nsError = error as NSError
+            if (nsError.domain == NSCocoaErrorDomain && nsError.code == NSFileReadNoSuchFileError)
+                || (nsError.domain == NSPOSIXErrorDomain && nsError.code == Int(ENOENT)) {
+                return LoadedProjectNote(note: note, content: "")
+            }
+            throw error
+        }
     }
 }
 
@@ -422,15 +478,18 @@ public struct BuildProjectContextUseCase: Sendable {
                 return lhs.orderIndex < rhs.orderIndex
             }
         let papersByID = Dictionary(uniqueKeysWithValues: (try await projectRepository.papers(projectID: projectID)).map { ($0.id, $0) })
-        let excludedPaperIDs = try await excludedPaperIDs(projectID: projectID)
+        let activeProjectPaperIDs = Set(refs.map(\.paperID))
+        let excludedPaperIDs = try await excludedPaperIDs(projectID: projectID, activePaperIDs: activeProjectPaperIDs)
 
         var contextPapers: [ProjectContextPaper] = []
         let activeRefs = refs.filter { !excludedPaperIDs.contains($0.paperID) }
-        let limitedRefs: ArraySlice<ProjectPaperRef>
+        let mainRefs = activeRefs.filter { $0.paperID == project.mainPaperID || $0.role == .main }
+        let relatedRefs = activeRefs.filter { $0.paperID != project.mainPaperID && $0.role != .main }
+        let limitedRefs: [ProjectPaperRef]
         if let maxRelatedPapers {
-            limitedRefs = activeRefs.prefix(maxRelatedPapers + 1)
+            limitedRefs = mainRefs + Array(relatedRefs.prefix(max(0, maxRelatedPapers)))
         } else {
-            limitedRefs = activeRefs[...]
+            limitedRefs = mainRefs + relatedRefs
         }
         for ref in limitedRefs {
             guard let paper = papersByID[ref.paperID] else {
@@ -474,14 +533,14 @@ public struct BuildProjectContextUseCase: Sendable {
         return nil
     }
 
-    private func excludedPaperIDs(projectID: String) async throws -> Set<String> {
+    private func excludedPaperIDs(projectID: String, activePaperIDs: Set<String>) async throws -> Set<String> {
         guard let sourcePreferenceRepository else {
             return []
         }
         return Set(
             try await sourcePreferenceRepository
                 .preferences(projectID: projectID)
-                .filter { $0.isExcluded && $0.sourceKind == .paperPDF }
+                .filter { $0.isExcluded && $0.sourceKind == .paperPDF && activePaperIDs.contains($0.paperID) }
                 .map(\.paperID)
         )
     }
@@ -495,14 +554,7 @@ public struct ResolveReaderProjectContextUseCase: Sendable {
     }
 
     public func execute(paperID: String, requestedProjectID: String?) async throws -> [ResearchProject] {
-        if let requestedProjectID {
-            guard let project = try await projectRepository.find(id: requestedProjectID) else {
-                throw AppError.notFound("未找到指定项目。")
-            }
-            return [project]
-        }
-        let containingProjects = try await projectRepository.projects(containing: paperID)
-        return containingProjects.sorted { lhs, rhs in
+        let sortedContaining = try await projectRepository.projects(containing: paperID).sorted { lhs, rhs in
             switch (lhs.mainPaperID == paperID, rhs.mainPaperID == paperID) {
             case (true, false):
                 return true
@@ -512,6 +564,13 @@ public struct ResolveReaderProjectContextUseCase: Sendable {
                 return lhs.updatedAt > rhs.updatedAt
             }
         }
+        if let requestedProjectID {
+            guard let project = try await projectRepository.find(id: requestedProjectID) else {
+                throw AppError.notFound("未找到指定项目。")
+            }
+            return [project] + sortedContaining.filter { $0.id != project.id }
+        }
+        return sortedContaining
     }
 }
 

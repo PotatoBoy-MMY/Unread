@@ -2,10 +2,10 @@
 //  ProjectDetailView.swift
 //  PaperReaderCore
 //
-//  作用：展示研究项目详情，包括项目内文献排序、全文索引状态管理、来源排除开关、项目笔记、批量导出与项目级多篇 AI 对话。
-//  运行：从 ProjectsView 点击某个研究项目后进入。
-//  输入：projectID、AppContainer 与导航/跨论文跳转回调。
-//  输出：可交互的项目工作区、RAG 索引控制面板与右侧多篇论文问答抽屉。
+//  作用：展示研究项目详情，包括项目编辑与删除、文献排序、全文索引状态管理、来源排除开关、项目笔记、批量导出与项目级多篇 AI 对话。
+//  运行：从 ProjectsView 或论文库信息栏点击某个研究项目后进入。
+//  输入：projectID、AppContainer 与导航/删除/跨论文跳转回调。
+//  输出：可交互的项目工作区、RAG 索引控制面板与可拖拽调宽的右侧多篇论文问答抽屉。
 //  注意事项：点击项目对话中的引用角标可通过 onOpenCitationPaper 直接跳转到对应论文和页码。
 //
 
@@ -16,11 +16,21 @@ import SwiftUI
 private let projectNoteEditorMinHeight: CGFloat = 260
 
 struct ProjectDetailView: View {
+    private static let minChatDrawerWidth: Double = 320
+    private static let maxChatDrawerWidth: Double = 640
+
+    private let projectID: String
     @StateObject private var viewModel: ProjectDetailViewModel
     /// 项目笔记块编辑器控制器
     @StateObject private var noteEditorController = BlockEditorController()
+    @ObservedObject private var commandRelay = AppCommandRelay.shared
     @State private var isShowingAddPaperSheet = false
+    @State private var isShowingDeleteConfirmation = false
+    @State private var chatDrawerDragStartWidth: Double?
+    @State private var isHoveringChatResizeHandle = false
+    @AppStorage("PaperReader.projectChatDrawerWidth") private var chatDrawerWidth: Double = 380
     let onBack: () -> Void
+    var onProjectDeleted: ((String) -> Void)? = nil
     let onOpenPaper: (String, String) -> Void
     let onOpenCitationPaper: ((String, String?, Int?) -> Void)?
     @EnvironmentObject private var themeManager: ThemeManager
@@ -30,12 +40,16 @@ struct ProjectDetailView: View {
         projectID: String,
         container: AppContainer,
         onBack: @escaping () -> Void,
+        onProjectDeleted: ((String) -> Void)? = nil,
         onOpenPaper: @escaping (String, String) -> Void,
         onOpenCitationPaper: ((String, String?, Int?) -> Void)? = nil
     ) {
+        self.projectID = projectID
         _viewModel = StateObject(wrappedValue: ProjectDetailViewModel(
             projectID: projectID,
             loadProjectDetailUseCase: container.loadProjectDetailUseCase,
+            updateProjectUseCase: container.updateProjectUseCase,
+            deleteProjectUseCase: container.deleteProjectUseCase,
             listPapersUseCase: container.listPapersUseCase,
             listFoldersUseCase: container.listFoldersUseCase,
             listPapersInFolderUseCase: container.listPapersInFolderUseCase,
@@ -66,6 +80,7 @@ struct ProjectDetailView: View {
             saveChatPreferencesUseCase: container.saveChatPreferencesUseCase
         ))
         self.onBack = onBack
+        self.onProjectDeleted = onProjectDeleted
         self.onOpenPaper = onOpenPaper
         self.onOpenCitationPaper = onOpenCitationPaper
     }
@@ -95,13 +110,27 @@ struct ProjectDetailView: View {
             .background(tokens.backgroundPrimary)
 
             if viewModel.isChatDrawerVisible {
-                PaperDivider(tokens: tokens, strength: .standard, isVertical: true)
+                chatDrawerResizeHandle(tokens: tokens)
                 projectChatDrawer(tokens: tokens)
-                    .frame(width: 368)
+                    .frame(width: CGFloat(clampedChatDrawerWidth))
             }
         }
         .task {
             await viewModel.load()
+        }
+        .task {
+            if commandRelay.consumeToggleChatPanel() {
+                viewModel.toggleChatDrawer()
+            }
+        }
+        .onChange(of: commandRelay.pendingToggleChatPanel) { isPending in
+            guard isPending, commandRelay.consumeToggleChatPanel() else { return }
+            viewModel.toggleChatDrawer()
+        }
+        .onChange(of: isShowingAddPaperSheet) { isShowing in
+            if !isShowing {
+                viewModel.resetAddPaperPickerState()
+            }
         }
         .onReceive(NotificationCenter.default.publisher(for: .paperReaderModelProfilesDidChange)) { _ in
             Task {
@@ -109,12 +138,32 @@ struct ProjectDetailView: View {
             }
         }
         .onDisappear {
-            Task {
-                await viewModel.flushNoteSave()
+            let controller = noteEditorController
+            let vm = viewModel
+            Task { @MainActor in
+                let liveContent = await controller.getContentIfReady()
+                await vm.flushNoteSave(liveContent: liveContent)
             }
         }
         .sheet(isPresented: $isShowingAddPaperSheet) {
             addPaperSheet(tokens: tokens)
+        }
+        .sheet(isPresented: $viewModel.isEditingProject) {
+            editProjectSheet(tokens: tokens)
+                .frame(width: 460)
+                .padding(20)
+        }
+        .destructiveConfirm(
+            "删除项目",
+            message: "只会删除项目、项目关系和项目 Markdown 笔记，不会删除论文库中的 PDF。",
+            isPresented: $isShowingDeleteConfirmation
+        ) {
+            Task {
+                let deleted = await viewModel.deleteCurrentProject()
+                if deleted {
+                    onProjectDeleted?(projectID)
+                }
+            }
         }
         .alert("操作失败", isPresented: errorBinding) {
             Button("确定", role: .cancel) {}
@@ -123,11 +172,53 @@ struct ProjectDetailView: View {
         }
     }
 
+    private var clampedChatDrawerWidth: Double {
+        min(max(chatDrawerWidth, Self.minChatDrawerWidth), Self.maxChatDrawerWidth)
+    }
+
+    private func chatDrawerResizeHandle(tokens: ThemeTokens) -> some View {
+        ZStack {
+            PaperDivider(
+                tokens: tokens,
+                strength: isHoveringChatResizeHandle || chatDrawerDragStartWidth != nil ? .strong : .standard,
+                isVertical: true
+            )
+            Color.clear
+                .frame(width: 8)
+                .contentShape(Rectangle())
+        }
+        .frame(width: 1)
+        .onHover { hovering in
+            if hovering != isHoveringChatResizeHandle {
+                isHoveringChatResizeHandle = hovering
+                if hovering {
+                    NSCursor.resizeLeftRight.push()
+                } else {
+                    NSCursor.pop()
+                }
+            }
+        }
+        .gesture(
+            DragGesture(minimumDistance: 1, coordinateSpace: .global)
+                .onChanged { value in
+                    if chatDrawerDragStartWidth == nil {
+                        chatDrawerDragStartWidth = clampedChatDrawerWidth
+                    }
+                    let proposed = (chatDrawerDragStartWidth ?? clampedChatDrawerWidth) - value.translation.width
+                    chatDrawerWidth = min(max(proposed, Self.minChatDrawerWidth), Self.maxChatDrawerWidth)
+                }
+                .onEnded { _ in
+                    chatDrawerDragStartWidth = nil
+                }
+        )
+    }
+
     private func toolbar(tokens: ThemeTokens) -> some View {
         HStack(spacing: PaperSpacing.sm) {
             Button {
                 Task {
-                    await viewModel.flushNoteSave()
+                    let liveContent = await noteEditorController.getContentIfReady()
+                    await viewModel.flushNoteSave(liveContent: liveContent)
                     onBack()
                 }
             } label: {
@@ -145,13 +236,14 @@ struct ProjectDetailView: View {
                         .font(.callout)
                         .foregroundStyle(tokens.textSecondary)
                         .lineLimit(1)
+                        .help(description)
                 }
             }
 
             Spacer()
 
             Button {
-                viewModel.warmIndexesInBackground()
+                viewModel.warmIndexesInBackground(retryFailed: true)
             } label: {
                 if viewModel.isWarmingIndexes {
                     HStack(spacing: 5) {
@@ -163,22 +255,7 @@ struct ProjectDetailView: View {
                 }
             }
             .disabled(viewModel.isWarmingIndexes || viewModel.projectPapers.isEmpty)
-            .help("为项目内全部文献构建全文与向量索引")
-            .buttonStyle(PaperGlassButtonStyle(.secondary, compact: true))
-
-            Button {
-                let panel = NSOpenPanel()
-                panel.canChooseDirectories = true
-                panel.canChooseFiles = false
-                panel.canCreateDirectories = true
-                panel.title = "选择导出文件夹（Obsidian Markdown + 项目汇总）"
-                if panel.runModal() == .OK, let dirURL = panel.url {
-                    Task { await viewModel.exportProjectBundle(to: dirURL) }
-                }
-            } label: {
-                Label("导出项目", systemImage: "square.and.arrow.up")
-            }
-            .disabled(viewModel.projectPapers.isEmpty)
+            .help("为项目内文献构建或重试全文与向量索引")
             .buttonStyle(PaperGlassButtonStyle(.secondary, compact: true))
 
             Button {
@@ -186,18 +263,103 @@ struct ProjectDetailView: View {
             } label: {
                 Label("项目对话", systemImage: "bubble.left.and.bubble.right")
             }
+            .disabled(viewModel.project == nil)
+            .help("展开或收起项目对话")
             .buttonStyle(PaperGlassButtonStyle(viewModel.isChatDrawerVisible ? .primary : .secondary, compact: true))
 
             Button {
                 isShowingAddPaperSheet = true
-                Task {
-                    await viewModel.prepareAddPaperPicker()
-                }
             } label: {
                 Label("添加论文", systemImage: "plus")
             }
+            .disabled(viewModel.project == nil)
             .help("从现有论文库加入项目")
             .buttonStyle(PaperGlassButtonStyle(.primary, compact: true))
+
+            Menu {
+                if viewModel.canEditProject {
+                    Button {
+                        viewModel.beginEditingProject()
+                    } label: {
+                        Label("编辑项目", systemImage: "pencil")
+                    }
+                }
+                Button {
+                    chooseExportDirectory()
+                } label: {
+                    Label("导出项目", systemImage: "square.and.arrow.up")
+                }
+                .disabled(viewModel.projectPapers.isEmpty)
+                if viewModel.canDeleteProject {
+                    Divider()
+                    Button(role: .destructive) {
+                        isShowingDeleteConfirmation = true
+                    } label: {
+                        Label("删除项目", systemImage: "trash")
+                    }
+                    .disabled(viewModel.isDeletingProject)
+                }
+            } label: {
+                Image(systemName: "ellipsis")
+                    .font(.system(size: 13, weight: .semibold))
+                    .foregroundStyle(tokens.textSecondary)
+                    .frame(width: 28, height: 28)
+                    .background(tokens.backgroundElevated.opacity(0.6), in: RoundedRectangle(cornerRadius: PaperRadius.sm, style: .continuous))
+                    .overlay {
+                        RoundedRectangle(cornerRadius: PaperRadius.sm, style: .continuous)
+                            .strokeBorder(tokens.border(.standard), lineWidth: 1)
+                    }
+            }
+            .menuStyle(.borderlessButton)
+            .menuIndicator(.hidden)
+            .fixedSize()
+            .help("更多项目操作")
+            .accessibilityLabel("更多项目操作")
+        }
+    }
+
+    private func chooseExportDirectory() {
+        let panel = NSOpenPanel()
+        panel.canChooseDirectories = true
+        panel.canChooseFiles = false
+        panel.canCreateDirectories = true
+        panel.title = "选择导出文件夹（Obsidian Markdown + 项目汇总）"
+        if panel.runModal() == .OK, let dirURL = panel.url {
+            Task {
+                if let liveContent = await noteEditorController.getContentIfReady() {
+                    viewModel.noteContent = liveContent
+                }
+                await viewModel.exportProjectBundle(to: dirURL)
+            }
+        }
+    }
+
+    private func editProjectSheet(tokens: ThemeTokens) -> some View {
+        VStack(alignment: .leading, spacing: 14) {
+            Text("编辑项目")
+                .font(.headline)
+                .foregroundStyle(tokens.textPrimary)
+            TextField("项目名称", text: $viewModel.editingProjectName)
+                .textFieldStyle(.roundedBorder)
+            TextField("描述", text: $viewModel.editingProjectDescription, axis: .vertical)
+                .textFieldStyle(.roundedBorder)
+                .lineLimit(3...5)
+            HStack {
+                Spacer()
+                Button("取消") {
+                    viewModel.cancelEditingProject()
+                }
+                Button("保存") {
+                    Task {
+                        await viewModel.saveProjectEdit()
+                    }
+                }
+                .disabled(
+                    viewModel.isSavingProjectEdit
+                        || viewModel.editingProjectName.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+                )
+                .buttonStyle(PaperGlassButtonStyle(.primary, compact: true))
+            }
         }
     }
 
@@ -206,7 +368,7 @@ struct ProjectDetailView: View {
             PaperSectionHeader(
                 tokens: tokens,
                 title: "项目论文",
-                countText: "\(viewModel.projectPapers.count) 篇"
+                countText: viewModel.projectPaperCountSummary
             )
 
             if viewModel.isLoading {
@@ -216,8 +378,37 @@ struct ProjectDetailView: View {
                 emptyProjectPapers(tokens: tokens)
             } else {
                 LazyVStack(spacing: PaperSpacing.sm) {
-                    ForEach(Array(viewModel.projectPaperRows.enumerated()), id: \.element.id) { index, row in
-                        paperRow(row: row, index: index, tokens: tokens)
+                    ForEach(viewModel.projectPaperRows) { row in
+                        ProjectPaperCardRow(
+                            row: row,
+                            statuses: viewModel.sourceIndexStatusesByPaperID[row.paper.id] ?? [],
+                            metadataText: paperMetadataText(row.paper),
+                            isRebuilding: viewModel.rebuildingPaperIDs.contains(row.paper.id),
+                            canMoveUp: viewModel.canMovePaperUp(row.paper.id),
+                            canMoveDown: viewModel.canMovePaperDown(row.paper.id),
+                            tokens: tokens,
+                            onOpen: {
+                                onOpenPaper(row.paper.id, projectID)
+                            },
+                            onRebuildIndex: {
+                                Task { await viewModel.rebuildIndex(for: row.paper.id) }
+                            },
+                            onSetMain: {
+                                Task { await viewModel.setMainPaper(row.paper.id) }
+                            },
+                            onMoveUp: {
+                                Task { await viewModel.movePaper(row.paper.id, direction: .up) }
+                            },
+                            onMoveDown: {
+                                Task { await viewModel.movePaper(row.paper.id, direction: .down) }
+                            },
+                            onRemove: {
+                                Task { await viewModel.removePaper(row.paper.id) }
+                            },
+                            onToggleSourceExcluded: { status in
+                                Task { await viewModel.setSourceExcluded(status, isExcluded: !status.isExcluded) }
+                            }
+                        )
                     }
                 }
             }
@@ -232,168 +423,6 @@ struct ProjectDetailView: View {
             message: nil
         )
         .frame(minHeight: 200)
-    }
-
-    private func paperRow(row: ProjectPaperRow, index: Int, tokens: ThemeTokens) -> some View {
-        PaperCard(
-            tokens: tokens,
-            padding: PaperSpacing.md,
-            fillOpacity: 0.56,
-            borderStrength: .standard
-        ) {
-            HStack(spacing: PaperSpacing.md) {
-                VStack(alignment: .leading, spacing: 5) {
-                    HStack(spacing: PaperSpacing.sm) {
-                        Text(row.paper.title)
-                            .font(.headline)
-                            .foregroundStyle(tokens.textPrimary)
-                            .lineLimit(2)
-                        if row.isMain {
-                            Text("主论文")
-                                .font(.caption.weight(.medium))
-                                .foregroundStyle(tokens.accent)
-                                .padding(.horizontal, 8)
-                                .padding(.vertical, 3)
-                                .background(tokens.accentSoft.opacity(0.35), in: Capsule(style: .continuous))
-                        }
-                    }
-
-                    if let metadata = paperMetadataText(row.paper) {
-                        Text(metadata)
-                            .font(.caption)
-                            .foregroundStyle(tokens.textSecondary)
-                            .lineLimit(1)
-                    }
-
-                    if let statuses = viewModel.sourceIndexStatusesByPaperID[row.paper.id], !statuses.isEmpty {
-                        HStack(spacing: 6) {
-                            ForEach(statuses) { status in
-                                indexStatusBadge(status: status, isRebuilding: viewModel.rebuildingPaperIDs.contains(row.paper.id), tokens: tokens)
-                            }
-                        }
-                    }
-                }
-
-                Spacer(minLength: PaperSpacing.md)
-
-                if viewModel.rebuildingPaperIDs.contains(row.paper.id) {
-                    ProgressView().controlSize(.small)
-                } else {
-                    PaperIconButton(
-                        tokens: tokens,
-                        systemImage: "arrow.clockwise",
-                        label: "重建该论文索引",
-                        prominence: .ghost,
-                        action: {
-                            Task {
-                                await viewModel.rebuildIndex(for: row.paper.id)
-                            }
-                        }
-                    )
-                }
-
-                PaperIconButton(
-                    tokens: tokens,
-                    systemImage: "book",
-                    label: "从项目中打开",
-                    prominence: .secondary,
-                    action: {
-                        onOpenPaper(row.paper.id, viewModel.project?.id ?? "")
-                    }
-                )
-
-                PaperIconButton(
-                    tokens: tokens,
-                    systemImage: "star",
-                    label: row.isMain ? "已是主论文" : "设为主论文",
-                    prominence: .ghost,
-                    isEnabled: !row.isMain,
-                    action: {
-                        Task {
-                            await viewModel.setMainPaper(row.paper.id)
-                        }
-                    }
-                )
-
-                PaperIconButton(
-                    tokens: tokens,
-                    systemImage: "chevron.up",
-                    label: "上移",
-                    prominence: .ghost,
-                    isEnabled: !row.isMain && index > (viewModel.project?.mainPaperID != nil ? 1 : 0),
-                    action: {
-                        Task {
-                            await viewModel.movePaper(row.paper.id, direction: .up)
-                        }
-                    }
-                )
-
-                PaperIconButton(
-                    tokens: tokens,
-                    systemImage: "chevron.down",
-                    label: "下移",
-                    prominence: .ghost,
-                    isEnabled: !row.isMain && index < viewModel.projectPaperRows.count - 1,
-                    action: {
-                        Task {
-                            await viewModel.movePaper(row.paper.id, direction: .down)
-                        }
-                    }
-                )
-
-                PaperIconButton(
-                    tokens: tokens,
-                    systemImage: "minus.circle",
-                    label: row.isMain ? "主论文不能从项目移除" : "从项目移除",
-                    prominence: .ghost,
-                    isDestructive: true,
-                    isEnabled: !row.isMain,
-                    action: {
-                        Task {
-                            await viewModel.removePaper(row.paper.id)
-                        }
-                    }
-                )
-            }
-        }
-    }
-
-    private func indexStatusBadge(status: ProjectSourceIndexStatus, isRebuilding: Bool, tokens: ThemeTokens) -> some View {
-        let (stateLabel, tint): (String, Color) = {
-            if isRebuilding || status.state == .indexing {
-                return ("索引中", tokens.accent)
-            }
-            switch status.state {
-            case .ready:
-                return ("已索引(\(status.chunkCount))", tokens.success)
-            case .failed:
-                return ("索引失败", tokens.danger)
-            case .stale:
-                return ("待更新", tokens.warning)
-            case .notIndexed:
-                return ("未索引", tokens.textTertiary)
-            case .indexing:
-                return ("索引中", tokens.accent)
-            }
-        }()
-
-        return Button {
-            Task {
-                await viewModel.setSourceExcluded(status, isExcluded: !status.isExcluded)
-            }
-        } label: {
-            HStack(spacing: 4) {
-                Text("\(status.sourceTitle): \(stateLabel)")
-                Text(status.isExcluded ? "· 已排除" : "· 参与检索")
-            }
-            .font(.caption2)
-            .foregroundStyle(status.isExcluded ? tokens.textTertiary : tint)
-            .padding(.horizontal, 6)
-            .padding(.vertical, 2)
-            .background(tint.opacity(status.isExcluded ? 0.06 : 0.12), in: Capsule())
-        }
-        .buttonStyle(.plain)
-        .help(status.isExcluded ? "点击恢复参与项目 AI 检索" : "点击从项目 AI 检索中排除此来源")
     }
 
     private func projectChatDrawer(tokens: ThemeTokens) -> some View {
@@ -421,7 +450,7 @@ struct ProjectDetailView: View {
                     if let onOpenCitationPaper {
                         onOpenCitationPaper(paperID, entry.attachmentID, entry.pageStart)
                     } else {
-                        onOpenPaper(paperID, viewModel.project?.id ?? "")
+                        onOpenPaper(paperID, projectID)
                     }
                 }
             },
@@ -434,8 +463,15 @@ struct ProjectDetailView: View {
             onDeleteSession: { sid in Task { await viewModel.deleteProjectChatSession(sid) } },
             onRegenerateMessage: { mid in Task { await viewModel.regenerateProjectAssistantMessage(mid) } },
             onEditUserMessage: { mid, content in Task { await viewModel.editAndResendProjectUserMessage(mid, newContent: content) } },
-            onSaveMessageToNote: { content in Task { await viewModel.saveProjectChatMessageToNote(content) } },
-            onJumpToPage: nil
+            onSaveMessageToNote: { content in
+                Task {
+                    let liveContent = await noteEditorController.getContentIfReady()
+                    await viewModel.saveProjectChatMessageToNote(content, liveNoteContent: liveContent)
+                }
+            },
+            onJumpToPage: nil,
+            isShortcutActive: viewModel.isChatDrawerVisible,
+            hasExcludedProjectSources: viewModel.hasExcludedSources
         )
     }
 
@@ -466,19 +502,17 @@ struct ProjectDetailView: View {
                         if let status = viewModel.noteStatusMessage {
                             Text(status)
                                 .font(.caption)
-                                .foregroundStyle(tokens.textSecondary)
+                                .foregroundStyle(status == "保存失败" ? tokens.danger : tokens.textSecondary)
                                 .accessibilityLabel("笔记状态：\(status)")
                         }
 
                         Button {
                             let projectTitle = viewModel.project?.name ?? "项目笔记"
-                            let fallbackContent = viewModel.noteContent
-                            noteEditorController.getContent { liveMarkdown in
-                                let content = liveMarkdown.isEmpty ? fallbackContent : liveMarkdown
-                                Task { @MainActor in
-                                    if case .failure(let error) = NoteMarkdownExporter.exportWithSavePanel(defaultTitle: projectTitle, markdown: content) {
-                                        viewModel.errorMessage = error.localizedDescription
-                                    }
+                            Task { @MainActor in
+                                let liveMarkdown = await noteEditorController.getContentIfReady()
+                                let content = liveMarkdown ?? viewModel.noteContent
+                                if case .failure(let error) = NoteMarkdownExporter.exportWithSavePanel(defaultTitle: projectTitle, markdown: content) {
+                                    viewModel.errorMessage = error.localizedDescription
                                 }
                             }
                         } label: {
@@ -488,7 +522,8 @@ struct ProjectDetailView: View {
 
                         Button {
                             Task {
-                                await viewModel.saveNote()
+                                let liveContent = await noteEditorController.getContentIfReady()
+                                await viewModel.saveNote(overrideContent: liveContent)
                             }
                         } label: {
                             if viewModel.isSavingNote {
@@ -498,6 +533,7 @@ struct ProjectDetailView: View {
                                 Label("保存笔记", systemImage: "square.and.arrow.down")
                             }
                         }
+                        .disabled(viewModel.isSavingNote || viewModel.project == nil)
                         .buttonStyle(PaperGlassButtonStyle(.primary, compact: true))
                         .accessibilityLabel(viewModel.isSavingNote ? "正在保存笔记" : "保存笔记")
                     }
@@ -548,6 +584,7 @@ struct ProjectDetailView: View {
                 Button("取消") {
                     isShowingAddPaperSheet = false
                 }
+                .disabled(viewModel.isAddingPapers)
                 .buttonStyle(PaperGlassButtonStyle(.ghost, compact: true))
 
                 Button {
@@ -558,9 +595,17 @@ struct ProjectDetailView: View {
                         }
                     }
                 } label: {
-                    Label("添加选中", systemImage: "plus")
+                    if viewModel.isAddingPapers {
+                        HStack(spacing: 5) {
+                            ProgressView()
+                                .controlSize(.small)
+                            Text("添加中")
+                        }
+                    } else {
+                        Label("添加选中", systemImage: "plus")
+                    }
                 }
-                .disabled(viewModel.selectedPaperIDsToAdd.isEmpty)
+                .disabled(viewModel.isAddingPapers || viewModel.selectedPaperIDsToAdd.isEmpty)
                 .buttonStyle(PaperGlassButtonStyle(.primary, compact: true))
             }
             .padding(18)
@@ -663,14 +708,23 @@ struct ProjectDetailView: View {
 
     private func addPaperCandidateList(tokens: ThemeTokens) -> some View {
         VStack(alignment: .leading, spacing: PaperSpacing.md) {
-            TextField("搜索论文标题关键词", text: $viewModel.paperSearchText)
+            TextField("搜索标题、作者、年份、会议、DOI 或标签", text: $viewModel.paperSearchText)
                 .textFieldStyle(.roundedBorder)
 
             PaperSectionHeader(
                 tokens: tokens,
                 title: viewModel.selectedAddPaperFolderName,
                 countText: "\(viewModel.availablePapersToAdd.count) 篇可添加"
-            )
+            ) {
+                if !viewModel.availablePapersToAdd.isEmpty {
+                    Button(viewModel.areAllAvailablePapersSelected ? "取消全选" : "全选当前") {
+                        viewModel.toggleSelectAllAvailablePapers()
+                    }
+                    .buttonStyle(.borderless)
+                    .font(.caption.weight(.medium))
+                    .foregroundStyle(tokens.accent)
+                }
+            }
 
             if viewModel.isLoadingAddPaperCandidates {
                 ProgressView()
@@ -680,7 +734,7 @@ struct ProjectDetailView: View {
                     Image(systemName: "magnifyingglass")
                         .font(.title2)
                         .foregroundStyle(tokens.textSecondary)
-                    Text(viewModel.paperSearchText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ? "没有可添加论文" : "没有匹配的标题")
+                    Text(viewModel.paperSearchText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ? "没有可添加论文" : "没有匹配的论文")
                         .font(.headline)
                         .foregroundStyle(tokens.textPrimary)
                 }
@@ -732,6 +786,241 @@ struct ProjectDetailView: View {
                 }
             }
         )
+    }
+}
+
+/// 项目论文卡片行：支持双击打开阅读、来源索引徽章自动换行，以及重建索引、设为主论文、排序与移除操作。
+private struct ProjectPaperCardRow: View {
+    let row: ProjectPaperRow
+    let statuses: [ProjectSourceIndexStatus]
+    let metadataText: String?
+    let isRebuilding: Bool
+    let canMoveUp: Bool
+    let canMoveDown: Bool
+    let tokens: ThemeTokens
+    let onOpen: () -> Void
+    let onRebuildIndex: () -> Void
+    let onSetMain: () -> Void
+    let onMoveUp: () -> Void
+    let onMoveDown: () -> Void
+    let onRemove: () -> Void
+    let onToggleSourceExcluded: (ProjectSourceIndexStatus) -> Void
+
+    @State private var isHovering = false
+
+    var body: some View {
+        PaperCard(
+            tokens: tokens,
+            padding: PaperSpacing.md,
+            fillOpacity: 0.56,
+            borderStrength: isHovering ? .strong : .standard
+        ) {
+            HStack(alignment: .center, spacing: PaperSpacing.md) {
+                VStack(alignment: .leading, spacing: 5) {
+                    HStack(spacing: PaperSpacing.sm) {
+                        Text(row.paper.title)
+                            .font(.headline)
+                            .foregroundStyle(tokens.textPrimary)
+                            .lineLimit(2)
+                        if row.isMain {
+                            Text("主论文")
+                                .font(.caption.weight(.medium))
+                                .foregroundStyle(tokens.accent)
+                                .padding(.horizontal, 8)
+                                .padding(.vertical, 3)
+                                .background(tokens.accentSoft.opacity(0.35), in: Capsule(style: .continuous))
+                                .fixedSize()
+                        }
+                    }
+
+                    if let metadataText {
+                        Text(metadataText)
+                            .font(.caption)
+                            .foregroundStyle(tokens.textSecondary)
+                            .lineLimit(1)
+                    }
+
+                    if !statuses.isEmpty {
+                        ProjectBadgeFlowLayout(spacing: 6) {
+                            ForEach(statuses) { status in
+                                indexStatusBadge(status: status)
+                            }
+                        }
+                    }
+                }
+                .frame(maxWidth: .infinity, alignment: .leading)
+                .contentShape(Rectangle())
+                .onTapGesture(count: 2, perform: onOpen)
+
+                HStack(spacing: PaperSpacing.xs) {
+                    if isRebuilding {
+                        ProgressView()
+                            .controlSize(.small)
+                            .frame(width: 28, height: 28)
+                    } else {
+                        PaperIconButton(
+                            tokens: tokens,
+                            systemImage: "arrow.clockwise",
+                            label: "重建该论文索引",
+                            prominence: .ghost,
+                            action: onRebuildIndex
+                        )
+                    }
+
+                    PaperIconButton(
+                        tokens: tokens,
+                        systemImage: "book",
+                        label: "从项目中打开",
+                        prominence: .secondary,
+                        action: onOpen
+                    )
+
+                    PaperIconButton(
+                        tokens: tokens,
+                        systemImage: row.isMain ? "star.fill" : "star",
+                        label: row.isMain ? "已是主论文" : "设为主论文",
+                        prominence: .ghost,
+                        isEnabled: !row.isMain,
+                        action: onSetMain
+                    )
+
+                    PaperIconButton(
+                        tokens: tokens,
+                        systemImage: "chevron.up",
+                        label: "上移",
+                        prominence: .ghost,
+                        isEnabled: canMoveUp,
+                        action: onMoveUp
+                    )
+
+                    PaperIconButton(
+                        tokens: tokens,
+                        systemImage: "chevron.down",
+                        label: "下移",
+                        prominence: .ghost,
+                        isEnabled: canMoveDown,
+                        action: onMoveDown
+                    )
+
+                    PaperIconButton(
+                        tokens: tokens,
+                        systemImage: "minus.circle",
+                        label: row.isMain ? "主论文不能从项目移除" : "从项目移除",
+                        prominence: .ghost,
+                        isDestructive: true,
+                        isEnabled: !row.isMain,
+                        action: onRemove
+                    )
+                }
+                .fixedSize()
+            }
+        }
+        .onHover { hovering in
+            isHovering = hovering
+        }
+        .paperAnimation(PaperMotion.quick, value: isHovering)
+    }
+
+    @ViewBuilder
+    private func indexStatusBadge(status: ProjectSourceIndexStatus) -> some View {
+        let canToggle = status.attachmentID != nil && status.isIndexable
+        let (stateLabel, tint): (String, Color) = {
+            if status.attachmentID == nil {
+                return ("无附件", tokens.textTertiary)
+            }
+            if !status.isIndexable {
+                return ("不可索引", tokens.textTertiary)
+            }
+            if isRebuilding || status.state == .indexing {
+                return ("索引中", tokens.accent)
+            }
+            switch status.state {
+            case .ready:
+                return ("已索引(\(status.chunkCount))", tokens.success)
+            case .failed:
+                return ("索引失败", tokens.danger)
+            case .stale:
+                return ("待更新", tokens.warning)
+            case .notIndexed:
+                return ("未索引", tokens.textTertiary)
+            case .indexing:
+                return ("索引中", tokens.accent)
+            }
+        }()
+
+        let badgeLabel = HStack(spacing: 4) {
+            Text("\(status.sourceTitle): \(stateLabel)")
+                .lineLimit(1)
+            if canToggle {
+                Text(status.isExcluded ? "· 已排除" : "· 参与检索")
+                    .lineLimit(1)
+            }
+        }
+        .font(.caption2)
+        .foregroundStyle(status.isExcluded ? tokens.textTertiary : tint)
+        .padding(.horizontal, 6)
+        .padding(.vertical, 2)
+        .background(tint.opacity(status.isExcluded ? 0.06 : 0.12), in: Capsule())
+
+        if canToggle {
+            let toggleHint = status.isExcluded ? "点击恢复参与项目 AI 检索" : "点击从项目 AI 检索中排除此来源"
+            let helpText = [status.errorMessage?.trimmingCharacters(in: .whitespacesAndNewlines), toggleHint]
+                .compactMap { $0?.isEmpty == false ? $0 : nil }
+                .joined(separator: "\n")
+            Button {
+                onToggleSourceExcluded(status)
+            } label: {
+                badgeLabel
+            }
+            .buttonStyle(.plain)
+            .help(helpText)
+        } else {
+            badgeLabel
+                .help(status.errorMessage ?? (status.attachmentID == nil ? "该论文暂无可索引附件" : "当前文件类型不支持索引"))
+        }
+    }
+}
+
+private struct ProjectBadgeFlowLayout: Layout {
+    let spacing: CGFloat
+
+    func sizeThatFits(proposal: ProposedViewSize, subviews: Subviews, cache: inout ()) -> CGSize {
+        arrangement(for: subviews, width: proposal.width ?? .infinity).size
+    }
+
+    func placeSubviews(in bounds: CGRect, proposal: ProposedViewSize, subviews: Subviews, cache: inout ()) {
+        let frames = arrangement(for: subviews, width: bounds.width).frames
+        for (subview, frame) in zip(subviews, frames) {
+            subview.place(
+                at: CGPoint(x: bounds.minX + frame.minX, y: bounds.minY + frame.minY),
+                anchor: .topLeading,
+                proposal: ProposedViewSize(frame.size)
+            )
+        }
+    }
+
+    private func arrangement(for subviews: Subviews, width: CGFloat) -> (size: CGSize, frames: [CGRect]) {
+        var frames: [CGRect] = []
+        var rowX: CGFloat = 0
+        var rowY: CGFloat = 0
+        var rowHeight: CGFloat = 0
+        var usedWidth: CGFloat = 0
+        let proposal = ProposedViewSize(width: width.isFinite ? width : nil, height: nil)
+
+        for subview in subviews {
+            let size = subview.sizeThatFits(proposal)
+            if rowX > 0 && rowX + size.width > width {
+                rowX = 0
+                rowY += rowHeight + spacing
+                rowHeight = 0
+            }
+            let frame = CGRect(origin: CGPoint(x: rowX, y: rowY), size: size)
+            frames.append(frame)
+            usedWidth = max(usedWidth, frame.maxX)
+            rowX = frame.maxX + spacing
+            rowHeight = max(rowHeight, size.height)
+        }
+        return (CGSize(width: usedWidth, height: rowY + rowHeight), frames)
     }
 }
 

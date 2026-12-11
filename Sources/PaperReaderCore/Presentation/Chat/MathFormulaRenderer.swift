@@ -534,22 +534,38 @@ public enum LatexInlineConverter {
         var output = ""
         let chars = Array(raw)
         var i = 0
-        var inBackticks = false
+        var backtickFenceLength = 0
 
         while i < chars.count {
             let ch = chars[i]
             if ch == "`" {
-                inBackticks.toggle()
-                output.append(ch)
-                i += 1
+                var run = 0
+                while i + run < chars.count, chars[i + run] == "`" {
+                    run += 1
+                }
+                output.append(contentsOf: chars[i..<(i + run)])
+                if backtickFenceLength == 0 {
+                    backtickFenceLength = run
+                } else if backtickFenceLength == run {
+                    backtickFenceLength = 0
+                }
+                i += run
                 continue
             }
-            if !inBackticks {
+            if backtickFenceLength == 0 {
+                // Skip Markdown link URL destination: ](https://...)
+                if ch == "]", i + 1 < chars.count, chars[i + 1] == "(", (i == 0 || chars[i - 1] != "\\") {
+                    if let destEnd = findMarkdownLinkDestinationEnd(chars: chars, openParenIndex: i + 1) {
+                        output.append(contentsOf: chars[i...destEnd])
+                        i = destEnd + 1
+                        continue
+                    }
+                }
                 // \( ... \)
                 if ch == "\\", i + 1 < chars.count, chars[i + 1] == "(" {
                     if let endRange = findClosing(chars: chars, from: i + 2, pattern: ["\\", ")"]) {
                         let expr = String(chars[(i + 2)..<endRange])
-                        output += convertExpression(expr)
+                        output += escapeMarkdownEmphasis(convertExpression(expr))
                         i = endRange + 2
                         continue
                     }
@@ -559,13 +575,13 @@ public enum LatexInlineConverter {
                     if i + 1 < chars.count, chars[i + 1] == "$" {
                         if let end = findClosingDoubleDollar(chars: chars, from: i + 2) {
                             let expr = String(chars[(i + 2)..<end])
-                            output += convertExpression(expr)
+                            output += escapeMarkdownEmphasis(convertExpression(expr))
                             i = end + 2
                             continue
                         }
                     } else if let end = findClosingSingleDollar(chars: chars, from: i + 1) {
                         let expr = String(chars[(i + 1)..<end])
-                        output += convertExpression(expr)
+                        output += escapeMarkdownEmphasis(convertExpression(expr))
                         i = end + 1
                         continue
                     }
@@ -575,6 +591,57 @@ public enum LatexInlineConverter {
             i += 1
         }
         return output
+    }
+
+    private static func findMarkdownLinkDestinationEnd(chars: [Character], openParenIndex: Int) -> Int? {
+        var depth = 0
+        var idx = openParenIndex
+        while idx < chars.count {
+            let ch = chars[idx]
+            if ch == "\n" {
+                return nil
+            }
+            if ch == "\\", idx + 1 < chars.count {
+                idx += 2
+                continue
+            }
+            if ch == "(" {
+                depth += 1
+            } else if ch == ")" {
+                depth -= 1
+                if depth == 0 {
+                    return idx
+                }
+            }
+            idx += 1
+        }
+        return nil
+    }
+
+    private static func escapeMarkdownEmphasis(_ text: String) -> String {
+        guard text.contains("_") || text.contains("*") || text.contains("~") || text.contains("`") else {
+            return text
+        }
+        var result = ""
+        result.reserveCapacity(text.count + 4)
+        var escaped = false
+        for ch in text {
+            if escaped {
+                result.append(ch)
+                escaped = false
+                continue
+            }
+            if ch == "\\" {
+                result.append(ch)
+                escaped = true
+                continue
+            }
+            if ch == "_" || ch == "*" || ch == "~" || ch == "`" {
+                result.append("\\")
+            }
+            result.append(ch)
+        }
+        return result
     }
 
     public static func convertExpression(_ raw: String) -> String {

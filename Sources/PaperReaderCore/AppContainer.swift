@@ -464,6 +464,7 @@ public final class AppContainer {
             buildProjectContextUseCase: buildProjectContextUseCase,
             retrievePaperTextChunksUseCase: retrievePaperTextChunksUseCase,
             modelProfileRepository: modelProfileRepository,
+            chatPreferencesRepository: chatPreferencesRepository,
             chatMemoryRepository: chatMemoryRepository,
             sourcePreferenceRepository: projectSourcePreferenceRepository,
             skillRepository: skillRepository,
@@ -477,13 +478,15 @@ public final class AppContainer {
         let updateChatMemoryUseCase = UpdateChatMemoryUseCase(
             memoryRepository: chatMemoryRepository,
             llmGateway: llmGateway,
-            modelProfileRepository: modelProfileRepository
+            modelProfileRepository: modelProfileRepository,
+            chatPreferencesRepository: chatPreferencesRepository
         )
         let llmToolExecutor = DefaultLLMToolExecutor(
             retrievePaperTextChunksUseCase: retrievePaperTextChunksUseCase,
             buildProjectContextUseCase: buildProjectContextUseCase,
             mcpService: mcpService,
-            visualContextProvider: visualContextProvider
+            visualContextProvider: visualContextProvider,
+            fileStorageService: storage
         )
         let googleTranslationProvider = GoogleTranslationProvider()
         let microsoftTranslationProvider = MicrosoftTranslationProvider(

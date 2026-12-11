@@ -31,6 +31,7 @@ struct ReaderView: View {
     /// 接收菜单栏「折叠 / 展开对话面板」命令的中转站
     @ObservedObject private var commandRelay = AppCommandRelay.shared
     @Binding private var isImmersiveMode: Bool
+    let projectID: String?
     let isActiveTab: Bool
     let navigationPage: Int?
     let navigationToken: UUID
@@ -125,9 +126,11 @@ struct ReaderView: View {
             visualContextProvider: container.visualContextProvider,
             chatImageAttachmentUseCase: container.chatImageAttachmentUseCase,
             loadChatPreferencesUseCase: container.loadChatPreferencesUseCase,
-            saveChatPreferencesUseCase: container.saveChatPreferencesUseCase
+            saveChatPreferencesUseCase: container.saveChatPreferencesUseCase,
+            listProjectSourceIndexStatusUseCase: container.listProjectSourceIndexStatusUseCase
         ))
         _isImmersiveMode = isImmersiveMode
+        self.projectID = projectID
         self.isActiveTab = isActiveTab
         self.navigationPage = navigationPage
         self.navigationToken = navigationToken
@@ -167,11 +170,22 @@ struct ReaderView: View {
                 viewModel.exitImmersiveMode()
             }
         }
+        .onChange(of: projectID) { newProjectID in
+            Task {
+                await viewModel.syncRequestedProjectContext(newProjectID)
+            }
+        }
+        .onReceive(NotificationCenter.default.publisher(for: .paperReaderProjectsDidChange)) { _ in
+            Task {
+                await viewModel.refreshProjectContexts()
+            }
+        }
         .onChange(of: isActiveTab) { active in
             if active {
                 Task {
                     await viewModel.refreshAvailableChatModels()
                     await viewModel.reloadSkills()
+                    await viewModel.refreshProjectContexts()
                 }
             } else {
                 // 切到其他标签或临时返回时，主动退出沉浸态并刷写阅读进度与笔记，但不取消后台任务
@@ -1443,7 +1457,9 @@ struct ReaderView: View {
                     },
                     resolveImageURL: { relativePath in
                         viewModel.resolveChatImageURL(relativePath: relativePath)
-                    }
+                    },
+                    isShortcutActive: viewModel.activeRightPanel == .chat && !viewModel.isImmersiveMode && viewModel.isChatVisible,
+                    hasExcludedProjectSources: viewModel.hasExcludedProjectSources
                 )
                 .frame(maxWidth: .infinity, maxHeight: .infinity)
                 .opacity(viewModel.activeRightPanel == .chat ? 1 : 0)

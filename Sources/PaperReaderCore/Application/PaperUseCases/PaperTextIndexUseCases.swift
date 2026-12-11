@@ -644,7 +644,7 @@ public struct RebuildPaperTextIndexUseCase: Sendable {
         }
         let textIndex = try await ensureIndexUseCase.executeAllIndexableAttachments(paper: paper, forceRebuild: true).first
         if let ragIndexUseCase {
-            _ = try? await ragIndexUseCase.execute(paper: paper, forceRebuild: true)
+            _ = try? await ragIndexUseCase.execute(paper: paper, forceRebuild: true, rebuildTextIndex: false)
         }
         return textIndex
     }
@@ -743,12 +743,21 @@ public struct EnsurePaperRAGIndexUseCase: Sendable {
     }
 
     @discardableResult
-    public func execute(paper: Paper, forceRebuild: Bool = false) async throws -> [PaperTextEmbeddingIndex] {
+    public func execute(
+        paper: Paper,
+        forceRebuild: Bool = false,
+        rebuildTextIndex: Bool = true
+    ) async throws -> [PaperTextEmbeddingIndex] {
         let attachments = try await ensureTextIndexUseCase.indexableAttachments(for: paper)
         var indexes: [PaperTextEmbeddingIndex] = []
         for attachment in attachments {
             try Task.checkCancellation()
-            if let index = try await execute(paper: paper, attachment: attachment, forceRebuild: forceRebuild) {
+            if let index = try await execute(
+                paper: paper,
+                attachment: attachment,
+                forceRebuild: forceRebuild,
+                rebuildTextIndex: rebuildTextIndex
+            ) {
                 indexes.append(index)
             }
         }
@@ -756,8 +765,17 @@ public struct EnsurePaperRAGIndexUseCase: Sendable {
     }
 
     @discardableResult
-    public func execute(paper: Paper, attachment: Attachment, forceRebuild: Bool = false) async throws -> PaperTextEmbeddingIndex? {
-        guard try await ensureTextIndexUseCase.execute(paper: paper, attachment: attachment, forceRebuild: forceRebuild) != nil else {
+    public func execute(
+        paper: Paper,
+        attachment: Attachment,
+        forceRebuild: Bool = false,
+        rebuildTextIndex: Bool = true
+    ) async throws -> PaperTextEmbeddingIndex? {
+        guard try await ensureTextIndexUseCase.execute(
+            paper: paper,
+            attachment: attachment,
+            forceRebuild: forceRebuild && rebuildTextIndex
+        ) != nil else {
             return nil
         }
         let chunks = try await indexRepository.chunks(paperID: paper.id, attachmentID: attachment.id)

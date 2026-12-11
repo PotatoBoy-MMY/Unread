@@ -41,6 +41,9 @@ public extension Notification.Name {
 
     /// 本地模型档案增删改后广播，通知保活中的对话面板刷新可用模型列表。
     static let paperReaderModelProfilesDidChange = Notification.Name("PaperReader.ModelProfilesDidChange")
+
+    /// 研究项目增删改或成员论文变更后广播，通知项目页、论文库与保活阅读标签页同步状态。
+    static let paperReaderProjectsDidChange = Notification.Name("PaperReader.ProjectsDidChange")
 }
 
 /// 菜单命令发送入口。

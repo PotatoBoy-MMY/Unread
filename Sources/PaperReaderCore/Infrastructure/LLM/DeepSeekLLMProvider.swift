@@ -232,6 +232,9 @@ public final class DeepSeekLLMProvider: LLMProvider, @unchecked Sendable {
         do {
             decoded = try JSONDecoder().decode(DeepSeekStreamChunk.self, from: data)
         } catch {
+            if LLMProviderSafety.isBenignStreamMetadataObject(data) {
+                return
+            }
             throw LLMProviderSafety.unsupportedStreamEvent(providerName: "DeepSeek")
         }
         state.providerMessageID = decoded.id ?? state.providerMessageID

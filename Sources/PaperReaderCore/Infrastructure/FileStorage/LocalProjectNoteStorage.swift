@@ -19,6 +19,10 @@ public final class LocalProjectNoteStorage: ProjectNoteStorage, @unchecked Senda
         "Library/projects/\(projectID)/notes/project.md"
     }
 
+    public func validatePath(relativePath: String) throws {
+        _ = try resolve(relativePath: relativePath)
+    }
+
     public func read(relativePath: String) throws -> String {
         try String(contentsOf: try resolve(relativePath: relativePath), encoding: .utf8)
     }
@@ -41,6 +45,24 @@ public final class LocalProjectNoteStorage: ProjectNoteStorage, @unchecked Senda
         let url = try resolve(relativePath: relativePath)
         if fileManager.fileExists(atPath: url.path) {
             try fileManager.removeItem(at: url)
+        }
+        removeEmptyAncestorDirectories(startingAt: url.deletingLastPathComponent())
+    }
+
+    private func removeEmptyAncestorDirectories(startingAt directoryURL: URL) {
+        let projectsRoot = baseURL.appendingPathComponent("Library/projects", isDirectory: true).standardizedFileURL
+        var current = directoryURL.standardizedFileURL
+        while current.path != projectsRoot.path && current.path.hasPrefix(projectsRoot.path + "/") {
+            guard let contents = try? fileManager.contentsOfDirectory(atPath: current.path),
+                  contents.isEmpty else {
+                break
+            }
+            do {
+                try fileManager.removeItem(at: current)
+            } catch {
+                break
+            }
+            current = current.deletingLastPathComponent().standardizedFileURL
         }
     }
 

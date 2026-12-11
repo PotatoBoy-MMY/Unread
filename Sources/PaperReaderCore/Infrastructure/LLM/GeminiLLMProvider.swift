@@ -152,7 +152,7 @@ public final class GeminiLLMProvider: LLMProvider, @unchecked Sendable {
         if let usage = decoded.usageMetadata?.tokenUsage {
             state.usage = usage
         }
-        state.appendToolCalls(decoded.toolCalls)
+        state.appendRawFunctionCalls(decoded.rawFunctionCalls)
 
         let reasoning = decoded.rawReasoningContent
         if !reasoning.isEmpty {
@@ -458,6 +458,7 @@ private struct GeminiGenerationConfig: Encodable {
 private struct GeminiThinkingConfig: Encodable {
     let thinkingBudget: Int?
     let thinkingLevel: String?
+    let includeThoughts: Bool?
 
     init?(
         thinkingMode: LLMThinkingMode?,
@@ -469,6 +470,7 @@ private struct GeminiThinkingConfig: Encodable {
         }
 
         let normalizedModel = model.lowercased()
+        includeThoughts = thinkingMode == .enabled ? true : nil
         if normalizedModel.contains("gemini-3") || normalizedModel.contains("gemini-4") {
             thinkingBudget = nil
             if thinkingMode == .enabled {
@@ -533,21 +535,32 @@ private struct GeminiGenerateContentResponse: Decodable {
             .joined() ?? ""
     }
 
-    var toolCalls: [LLMToolCall] {
+    var rawFunctionCalls: [(id: String?, name: String, arguments: [String: LLMJSONValue], metadata: [String: LLMJSONValue])] {
         candidates?
-            .flatMap { candidate -> [LLMToolCall] in
-                candidate.content?.parts.enumerated().compactMap { index, part in
+            .flatMap { candidate in
+                candidate.content?.parts.compactMap { part in
                     guard let functionCall = part.functionCall else {
                         return nil
                     }
-                    return LLMToolCall(
-                        id: functionCall.id ?? "gemini-\(functionCall.name)-\(index)",
+                    return (
+                        id: functionCall.id,
                         name: functionCall.name,
                         arguments: functionCall.args ?? [:],
                         metadata: part.thoughtSignature.map { [GeminiProviderMetadata.thoughtSignature: .string($0)] } ?? [:]
                     )
                 } ?? []
             } ?? []
+    }
+
+    var toolCalls: [LLMToolCall] {
+        rawFunctionCalls.enumerated().map { index, call in
+            LLMToolCall(
+                id: call.id ?? "gemini-\(call.name)-\(index)",
+                name: call.name,
+                arguments: call.arguments,
+                metadata: call.metadata
+            )
+        }
     }
 
     var textContent: String {
@@ -599,13 +612,31 @@ private struct GeminiStreamState {
     var finishReason: String?
     var usage: TokenUsage?
     var toolCalls: [LLMToolCall] = []
+    var nextToolCallSequence = 0
     var reasoningContent = ""
     var content = ""
     var didComplete = false
 
-    mutating func appendToolCalls(_ newToolCalls: [LLMToolCall]) {
-        for toolCall in newToolCalls where !toolCalls.contains(where: { $0.id == toolCall.id }) {
-            toolCalls.append(toolCall)
+    mutating func appendRawFunctionCalls(
+        _ calls: [(id: String?, name: String, arguments: [String: LLMJSONValue], metadata: [String: LLMJSONValue])]
+    ) {
+        for call in calls {
+            let resolvedID: String
+            if let explicitID = call.id, !explicitID.isEmpty {
+                resolvedID = explicitID
+                if toolCalls.contains(where: { $0.id == resolvedID }) {
+                    continue
+                }
+            } else {
+                resolvedID = "gemini-\(call.name)-\(nextToolCallSequence)"
+                nextToolCallSequence += 1
+            }
+            toolCalls.append(LLMToolCall(
+                id: resolvedID,
+                name: call.name,
+                arguments: call.arguments,
+                metadata: call.metadata
+            ))
         }
     }
 
