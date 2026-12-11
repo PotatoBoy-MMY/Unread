@@ -249,3 +249,109 @@ swift build                                                                # 通
 swift test                                                                 # 编译通过（Build complete! (1.84s)，本机仅 Command Line Tools，无 XCTest 运行时）
 swift run --skip-build PaperReaderSmokeTests                             # 全量通过：PaperReader smoke tests passed.（默认跳过在线测试 PAPERREADER_MICROSOFT_LIVE 与 PAPERREADER_ENGINE_E2E）
 ```
+
+### 2026-12-11（项目功能缺陷修复与闭环完善）：加固数据一致性、消除重建索引重复抽取、补齐项目与文库/阅读器联动
+
+修改的文件：
+
+- `Sources/PaperReaderCore/Domain/Services/ProjectNoteStorage.swift`：新增 `validatePath(relativePath:)` 协议方法（附向后兼容默认空实现）。
+- `Sources/PaperReaderCore/Infrastructure/FileStorage/LocalProjectNoteStorage.swift`：通过 `pathResolver.resolve(relativePath:)` 实现删除前路径校验，并在删除笔记文件后向上清理 `Library/projects/` 内的空目录。
+- `Sources/PaperReaderCore/Infrastructure/Database/SQLiteProjectRepository.swift`：`update(_:)` 兼容空 `mainPaperID` 绑定为 `NULL`；`delete(id:)` 在事务内删除 `project` 作用域会话并将非 `project` 会话的 `project_id` 置空；新增事务辅助方法 `createWithMainPaper(_:)` 与 `replacePaperRolesAndOrder(projectID:orderedEntries:updatedMainPaperID:)`；`removePaper(projectID:paperID:)` 同步清理对应的 `project_source_preferences`。
+- `Sources/PaperReaderCore/Infrastructure/Database/SQLiteProjectSourcePreferenceRepository.swift`：查询偏好时通过 `INNER JOIN project_papers` 过滤已移除论文的遗留孤儿排除记录。
+- `Sources/PaperReaderCore/Application/ProjectUseCases/ProjectUseCases.swift`：项目创建、设为主论文、重排（禁止将主论文移出首位）与移除论文均改为原子事务更新（通用仓储保留创建失败回滚）；`SetProjectMainPaperUseCase` 拒绝空白 ID；`DeleteProjectUseCase` 改为先校验笔记路径、再删库、最后删文件；`LoadProjectNoteUseCase` 仅在文件缺失时返回空串，其余读取/路径错误直接抛出；`BuildProjectContextUseCase` 在 `maxRelatedPapers` 受限时固定保留主论文并与有效成员求排除交集；`ResolveReaderProjectContextUseCase` 缺失指定项目时抛出 `AppError.notFound`，存在时返回指定项目置顶并附带其余所属项目。
+- `Sources/PaperReaderCore/Application/PaperUseCases/PaperTextIndexUseCases.swift`：为 `EnsurePaperRAGIndexUseCase.execute` 增加默认参数 `rebuildTextIndex: Bool = true`，`RebuildPaperTextIndexUseCase` 调用时传入 `false`，避免重建索引重复执行完整 PDF 文本抽取。
+- `Sources/PaperReaderCore/Presentation/Shell/AppCommands.swift`：新增 `.paperReaderProjectsDidChange` 通知用于跨视图同步项目变更。
+- `Sources/PaperReaderCore/Presentation/Common/BlockEditor/BlockEditorController.swift`：新增 `getContentIfReady()`，避免将用户清空后的空字符串笔记误回退为旧内容。
+- `Sources/PaperReaderCore/Presentation/Projects/ProjectsViewModel.swift`、`Sources/PaperReaderCore/Presentation/Projects/ProjectsView.swift`：补充项目论文数与主论文标题展示、项目搜索筛选、`load()` 请求令牌防竞态、创建/编辑防重复提交、空论文库禁用选择并隐藏新建入口，以及 `.paperReaderProjectsDidChange` 广播与订阅。
+- `Sources/PaperReaderCore/Presentation/Projects/ProjectDetailViewModel.swift`、`Sources/PaperReaderCore/Presentation/Projects/ProjectDetailView.swift`：固定不可变 `projectID`；补齐详情页编辑项目与删除项目确认流程；新增可拖拽调宽的项目对话抽屉（持久化宽度并响应切换对话面板快捷键）；修复主论文排序边界判断、添加论文弹窗并发竞态/防重复提交/状态重置、多字段搜索与全选切换；改进索引预热并发令牌、完成提示、不可索引/无附件来源徽章展示与错误上报；完善笔记未保存/保存成功/失败状态同步及聊天内容写入实时笔记；修复项目对话取消流式占位、创建新会话并发互斥、切会话配置同步、重命名去除首尾空白与错误提示。
+- `Sources/PaperReaderCore/Presentation/Reader/ReaderViewModel.swift`、`Sources/PaperReaderCore/Presentation/Reader/ReaderView.swift`：当 `initialProjectID` 已被删除时降级为无指定项目继续打开 PDF；监听 `projectID`、标签激活与 `.paperReaderProjectsDidChange` 实时刷新或清空已失效的项目上下文。
+- `Sources/PaperReaderCore/Presentation/Library/LibraryViewModel.swift`、`Sources/PaperReaderCore/Presentation/Library/LibraryView.swift`、`Sources/PaperReaderCore/Presentation/Library/PaperInspectorView.swift`：论文列表右键菜单新增「添加到项目」（含重复加入提示），右侧信息栏新增「所属项目」标签展示、点击直达项目与「+ 加入」菜单，删除论文后同步广播项目变更。
+- `Sources/PaperReaderCore/Presentation/Shell/RootView.swift`：注入新增项目用例依赖，允许项目详情页响应对话面板快捷键，展开/收起侧边栏在项目详情页保持高亮，为 `ProjectDetailView` 绑定 `.id(projectID)`，并在删除项目后清理已打开阅读标签的 `projectID` 且退出当前详情页。
+- `Tests/PaperReaderCoreTests/ProjectFeatureTests.swift`、`Sources/PaperReaderSmokeTests/main.swift`：补充项目原子创建、主论文排序保护、移除论文清理排除偏好、孤儿偏好过滤、上下文主论文置顶、跨项目上下文解析、索引单次抽取重建、删除路径校验与会话/空目录清理，以及 `ProjectsViewModel`、`ProjectDetailViewModel`、`LibraryViewModel` 回归测试（含 `PAPERREADER_SMOKE_ONLY=project-fixes`）。
+
+验证命令和结果：
+
+```bash
+swift build --disable-sandbox --disable-index-store ...                    # 通过（Build complete! (20.47s)）
+swift test --disable-sandbox --disable-index-store ...                     # 编译通过（Build complete! (3.60s)，本机仅 Command Line Tools，无 XCTest 运行时）
+PAPERREADER_SMOKE_ONLY=project-fixes .build/debug/PaperReaderSmokeTests    # 通过：PaperReader project-fixes smoke test passed.
+.build/debug/PaperReaderSmokeTests                                         # 受当前执行沙箱限制，访问 ~/Library/Application Support/PaperReader 报 NSCocoaErrorDomain Code=512
+CFFIXED_USER_HOME=/tmp/pr-smoke-home HOME=/tmp/pr-smoke-home .build/debug/PaperReaderSmokeTests
+# 已通过前置全部用例至 testWave6ProjectChatTranslationMCPAndConnector()，在 testFullAuditBugFixRegressions() 第 3906 行因工作区既有未提交改动 MiniMaxLLMProvider.swift 的无关断言失败中断（未改动该文件）
+```
+
+### 2026-12-11（MiniMax 流式去重修复）：修复重复增量分片被误判为累积快照并跑通全量冒烟测试
+
+修改的文件：
+
+- `Sources/PaperReaderCore/Infrastructure/LLM/MiniMaxLLMProvider.swift`：`MiniMaxStreamState` 新增 `contentChunkCount` 与 `usesCumulativeSnapshots`，并将 `choice.finishReason != nil` 传入 `appendProviderContent(_:isTerminalChunk:)`；仅在已确认处于累积快照流，或终止分片（`finish_reason != nil`）且已累计超过 1 个分片时才忽略与当前 `content` 等长的重复内容，避免首字连续重复增量（如 `"*"` + `"*"`）被吞掉。
+
+验证命令和结果：
+
+```bash
+swift build --disable-sandbox --disable-index-store ...                    # 通过（Build complete! (6.30s)）
+swift test --disable-sandbox --disable-index-store ...                     # 编译通过（Build complete! (2.27s)，本机仅 Command Line Tools，无 XCTest 运行时）
+CFFIXED_USER_HOME=/tmp/pr-smoke-home HOME=/tmp/pr-smoke-home .build/debug/PaperReaderSmokeTests
+# 全量通过：PaperReader smoke tests passed.（默认跳过在线测试 PAPERREADER_MICROSOFT_LIVE 与 PAPERREADER_ENGINE_E2E）
+```
+
+### 2026-12-11（更新最新品牌 Logo）：替换为深灰圆角矩形「不读论文」图标并补充透明角与尺寸校验
+
+修改的文件：
+
+- `Sources/PaperReaderCore/Resources/branding/AppIcon.png`：将用户上传的新版 1024×1024 深灰圆角矩形「不读论文」JPEG 图像按既有超椭圆圆角轮廓与抗锯齿边缘执行去黑边（un-premultiply）及角落杂点清理，生成 sRGB 1024×1024 RGBA 透明圆角 PNG，覆盖项目唯一品牌 Logo 与应用图标源资源（侧边栏 `RootView.brandMark`、开发态 Dock 图标 `AppBrandIcon.loadDockNSImage()` 与发版脚本 `scripts/package_macos_app.sh` 共用）。
+- `Sources/PaperReaderSmokeTests/main.swift`：在 `testAppBrandIconResourceLoading()` 中补充 `AppIcon.png` 的 `1024×1024` 位图尺寸、`hasAlpha`、四角透明（`(0, 0)`、`(1023, 0)`、`(0, 1023)`、`(1023, 1023)` `alpha == 0`）与中心不透明（`(512, 512)` `alpha > 0.99`）断言。
+- `Tests/PaperReaderCoreTests/AppUpdateTests.swift`：在 `testAppBrandIconLoadsSourceAndDockImages()` 中同步补充上述 `1024×1024`、`hasAlpha`、四角透明与中心不透明断言。
+
+已知限制与未执行项：
+
+- 本机仅安装 Command Line Tools，缺少 XCTest 运行时，`swift test` 仅可验证编译链接通过而未执行 `AppUpdateTests` 用例；对应 `AppBrandIcon` 校验逻辑已由 `PaperReaderSmokeTests` 实际执行覆盖。
+- 遵循 `AGENTS.md` 本地端打包规则，未执行 `scripts/package_macos_app.sh` 打包 `.app`/`.dmg`；且受当前执行沙箱限制，直接运行 `swift build` / `PaperReaderSmokeTests` 会因模块缓存及写入 `~/Library/Application Support/PaperReader` 权限被拒而失败，已使用沙箱缓存目录与临时 `HOME` 完成等价验证。
+
+验证命令和结果：
+
+```bash
+sips -g all Sources/PaperReaderCore/Resources/branding/AppIcon.png
+# 通过：1024×1024 PNG，samplesPerPixel: 4，hasAlpha: yes，profile: sRGB IEC61966-2.1；且浅/深背景合成预览确认边缘平滑无黑边
+
+CLANG_MODULE_CACHE_PATH=/tmp/clang-module-cache swift build --disable-sandbox --disable-index-store --cache-path .build/spm-cache --config-path .build/spm-config --security-path .build/spm-security
+# 通过（Build complete! (16.06s)）
+
+CLANG_MODULE_CACHE_PATH=/tmp/clang-module-cache swift test --disable-sandbox --disable-index-store --cache-path .build/spm-cache --config-path .build/spm-config --security-path .build/spm-security
+# 编译通过（Build complete! (0.78s)，本机仅 Command Line Tools，无 XCTest 运行时）
+
+CFFIXED_USER_HOME=/tmp/pr-smoke-home HOME=/tmp/pr-smoke-home .build/debug/PaperReaderSmokeTests
+# 全量通过：PaperReader smoke tests passed.（含「· 品牌 Logo 资源加载与 Dock 图标生成冒烟检查通过」；默认跳过在线测试 PAPERREADER_MICROSOFT_LIVE 与 PAPERREADER_ENGINE_E2E）
+```
+
+### 2026-12-11（发布 v0.1.2）：版本号升级至 0.1.2、修复 XCTest 回归用例编译漂移并触发 GitHub Release 发版
+
+修改的文件：
+
+- `Sources/PaperReaderCore/AppBranding.swift`：将 `fallbackVersion` 由 `"0.1.1"` 更新为 `"0.1.2"`。
+- `scripts/package_macos_app.sh`：将默认打包版本号 `VERSION` 由 `"0.1.1"` 更新为 `"0.1.2"`。
+- `Tests/PaperReaderCoreTests/ProjectFeatureTests.swift`：修复工作区新增回归测试中的接口漂移，包括更新 `Attachment(...)` 初始化参数名（`fileName`/`role: .paper`/`fileSize`/`checksum`）、补全 `LoadProjectDetailUseCase` / `ListProjectSourceIndexStatusUseCase` / `SetProjectSourceExclusionUseCase` / `WarmProjectTextIndexesUseCase` 参数列表、修正 `paperRepo` / `attachmentRepo` 变量名，以及同步 `ProjectDetailViewModel` 的 `paperSearchText` / `availablePapersToAdd` / `selectedPaperIDsToAdd` 属性名。
+
+已知限制与未执行项：
+
+- 本机仅安装 Command Line Tools（无 XCTest 运行时），无法直接执行 `swift test` 中的 XCTest 用例；已通过临时构造 macOS 13.0 极简 `XCTest` 桩模块对全部 37 个 `Tests/PaperReaderCoreTests/*.swift` 文件执行 Swift 6 严格类型检查确认零报错，并运行全量 `PaperReaderSmokeTests` 覆盖核心回归路径。
+- 遵循 `AGENTS.md` 本地端打包规则，未在本地执行 `scripts/package_macos_app.sh` 打包 `.app`/`.dmg`；发版打包与 `SHA256SUMS.txt` 生成交由推送 `v0.1.2` 标签触发的 `.github/workflows/release.yml` 在 `macos-15` Runner 上完成。
+
+验证命令和结果：
+
+```bash
+bash -n scripts/package_macos_app.sh
+# 通过（exit code 0）
+
+CLANG_MODULE_CACHE_PATH=/tmp/clang-module-cache swiftc -typecheck -swift-version 6 -target arm64-apple-macosx13.0 -enable-testing -I .build/arm64-apple-macosx/debug/Modules -I /tmp/pr-xctest-typecheck Tests/PaperReaderCoreTests/*.swift
+# 通过：XCTest typecheck passed for all files.（全部 37 个测试文件在 Swift 6 / macOS 13.0 下零编译错误）
+
+CLANG_MODULE_CACHE_PATH=/tmp/clang-module-cache swift build --disable-sandbox --disable-index-store --cache-path .build/spm-cache --config-path .build/spm-config --security-path .build/spm-security
+# 通过（Build complete! (0.40s)）
+
+CLANG_MODULE_CACHE_PATH=/tmp/clang-module-cache swift test --disable-sandbox --disable-index-store --cache-path .build/spm-cache --config-path .build/spm-config --security-path .build/spm-security
+# 编译通过（Build complete! (0.90s)，本机无 XCTest 运行时）
+
+CFFIXED_USER_HOME=/tmp/pr-smoke-home HOME=/tmp/pr-smoke-home .build/debug/PaperReaderSmokeTests
+# 全量通过：PaperReader smoke tests passed.（默认跳过在线测试 PAPERREADER_MICROSOFT_LIVE 与 PAPERREADER_ENGINE_E2E）
+```
