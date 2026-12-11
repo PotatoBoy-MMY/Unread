@@ -216,3 +216,19 @@ swift test                                                                 # 编
 python3 /tmp/pr-xctest runner (37 classes, 264 methods)                    # 本地临时 XCTest 桩全量执行通过：passed=263, skipped=1, failed=0, total=264
 swift run --skip-build PaperReaderSmokeTests                             # 全量通过：PaperReader smoke tests passed.（默认跳过在线测试 PAPERREADER_MICROSOFT_LIVE 与 PAPERREADER_ENGINE_E2E）
 ```
+
+### 2026-12-11（发布 v0.1.1）：版本号升级至 `0.1.1` 并触发 GitHub Release 发版
+
+修改的文件：
+
+- `Sources/PaperReaderCore/AppBranding.swift`：将 `fallbackVersion` 由 `"0.1.0"` 更新为 `"0.1.1"`。
+- `scripts/package_macos_app.sh`：将默认打包版本号 `VERSION` 由 `"0.1.0"` 更新为 `"0.1.1"`。
+
+验证命令和结果：
+
+```bash
+bash -n scripts/package_macos_app.sh                                     # 通过
+swift build                                                                # 通过（Build complete! (15.52s)）
+swift test                                                                 # 编译通过（Build complete! (2.08s)，本机仅 Command Line Tools，无 XCTest 运行时）
+swift run --skip-build PaperReaderSmokeTests                             # 全量通过：PaperReader smoke tests passed.（默认跳过在线测试 PAPERREADER_MICROSOFT_LIVE 与 PAPERREADER_ENGINE_E2E）
+```
