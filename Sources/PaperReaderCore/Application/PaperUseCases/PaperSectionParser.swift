@@ -1,3 +1,14 @@
+//
+//  PaperSectionParser.swift
+//  PaperReaderCore
+//
+//  作用：从论文分块文本中识别中英文章节标题（Chapter / Section / 数字标题 / 中文第X章），并为分块标注所属章节与标题层级路径。
+//  运行：由 EnsurePaperTextIndexUseCase 在索引构建阶段调用，也由 RetrievePaperTextChunksUseCase 用于解析查询中的目标章节编号。
+//  输入：按顺序排列的 PaperTextChunk 列表或用户检索查询字符串。
+//  输出：包含提取章节列表与章节富化分块的 PaperSectionParseResult，或规范化的章节编号字符串。
+//  注意事项：对中文长正文句（超过 60 字符、以句末标点结尾或无章节分隔符）不误判为章节标题。
+//
+
 import Foundation
 
 public struct PaperSectionParseResult: Sendable {
@@ -152,11 +163,19 @@ public struct PaperSectionParser: Sendable {
     }
 
     private func chineseHeading(from line: String, chunk: PaperTextChunk) -> DetectedHeading? {
-        guard let match = Self.firstMatch(in: line, pattern: #"^第\s*([0-9一二三四五六七八九十百]+)\s*([章节])\s*(.*)$"#, captureGroup: 1),
+        guard line.count <= 60 else {
+            return nil
+        }
+        let sentenceEndingPunctuation = Set("。.！!？?；;")
+        if let last = line.last, sentenceEndingPunctuation.contains(last) {
+            return nil
+        }
+        let pattern = #"^第\s*([0-9一二三四五六七八九十百]+)\s*([章节])(?:$|[\s:：、.\-—]+(.+))$"#
+        guard let match = Self.firstMatch(in: line, pattern: pattern, captureGroup: 1),
               let key = Self.normalizeSectionNumber(match) else {
             return nil
         }
-        let title = Self.firstMatch(in: line, pattern: #"^第\s*[0-9一二三四五六七八九十百]+\s*[章节]\s*(.*)$"#, captureGroup: 1) ?? ""
+        let title = Self.firstMatch(in: line, pattern: pattern, captureGroup: 3) ?? ""
         return DetectedHeading(
             key: key,
             title: title.trimmingCharacters(in: .whitespacesAndNewlines).nilIfEmpty ?? "第 \(key) 章",

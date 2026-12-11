@@ -199,7 +199,14 @@ final class ReaderImmersiveModeTests: XCTestCase {
         XCTAssertFalse(viewModel.isLeftDrawerVisible)
         XCTAssertEqual(viewModel.noteActionNoticeMessage, "已保存批注")
 
-        // 再次进入（幂等）与退出沉浸模式
+        // 再次进入（幂等）不覆盖已有非沉浸提示，退出后保留该提示
+        viewModel.enterImmersiveMode()
+        XCTAssertEqual(viewModel.noteActionNoticeMessage, "已保存批注")
+        viewModel.exitImmersiveMode()
+        XCTAssertFalse(viewModel.isImmersiveMode)
+        XCTAssertEqual(viewModel.noteActionNoticeMessage, "已保存批注")
+
+        // 重新进入沉浸模式并退出后，进入提示应被清空
         viewModel.enterImmersiveMode()
         XCTAssertEqual(viewModel.noteActionNoticeMessage, ReaderViewModel.immersiveModeEntryHint)
         viewModel.exitImmersiveMode()

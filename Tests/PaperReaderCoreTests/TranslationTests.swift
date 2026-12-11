@@ -93,19 +93,19 @@ final class TranslationTests: XCTestCase {
         let session = URLSession(configuration: configuration)
 
         TranslationStubURLProtocol.handler = { request in
-            XCTAssertEqual(request.url?.absoluteString, "https://example.test/v1/chat/completions")
+            XCTAssertEqual(request.url?.absoluteString, "https://example.test/v1/responses")
             XCTAssertEqual(request.value(forHTTPHeaderField: "Authorization"), "Bearer secret")
             let body = try requestBodyData(from: request)
             let json = try XCTUnwrap(JSONSerialization.jsonObject(with: body) as? [String: Any])
             XCTAssertEqual(json["model"] as? String, "translation-model")
             XCTAssertEqual(json["temperature"] as? Double, 0.1)
-            XCTAssertEqual(json["max_tokens"] as? Int, 320)
-            XCTAssertEqual((json["response_format"] as? [String: Any])?["type"] as? String, "json_object")
-            let messages = try XCTUnwrap(json["messages"] as? [[String: Any]])
-            XCTAssertEqual(messages.first?["role"] as? String, "system")
-            XCTAssertTrue((messages.first?["content"] as? String)?.contains("必须返回的 JSON 结构") == true)
-            XCTAssertEqual(messages.last?["role"] as? String, "user")
-            let userPrompt = try XCTUnwrap(messages.last?["content"] as? String)
+            XCTAssertEqual(json["max_output_tokens"] as? Int, 320)
+            XCTAssertEqual((json["text"] as? [String: Any]).flatMap { ($0["format"] as? [String: Any])?["type"] as? String }, "json_object")
+            let input = try XCTUnwrap(json["input"] as? [[String: Any]])
+            XCTAssertEqual(input.first?["role"] as? String, "system")
+            XCTAssertTrue((input.first?["content"] as? String)?.contains("必须返回的 JSON 结构") == true)
+            XCTAssertEqual(input.last?["role"] as? String, "user")
+            let userPrompt = try XCTUnwrap(input.last?["content"] as? String)
             XCTAssertTrue(userPrompt.contains("任务：translate_selection"))
             XCTAssertTrue(userPrompt.contains("论文 ID：paper-1"))
             XCTAssertTrue(userPrompt.contains("PDF 页码范围：1-1"))
@@ -120,18 +120,22 @@ final class TranslationTests: XCTestCase {
             )!
             let data = Data("""
             {
-              "id": "cmpl-translation",
+              "id": "resp-translation",
+              "status": "completed",
               "model": "translation-model",
-              "choices": [
+              "output": [
                 {
-                  "message": {
-                    "role": "assistant",
-                    "content": "{\\"schemaVersion\\":\\"paper-reader.translation.v1\\",\\"task\\":\\"translate_selection\\",\\"sourceLanguage\\":\\"en\\",\\"targetLanguage\\":\\"zh-Hans\\",\\"translation\\":\\"为了解决这种不匹配问题，我们引入了进化枝级元生产力。\\",\\"glossary\\":[{\\"source\\":\\"clade-level metaproductivity\\",\\"target\\":\\"进化枝级元生产力\\",\\"note\\":\\"论文核心术语\\"}]}"
-                  },
-                  "finish_reason": "stop"
+                  "type": "message",
+                  "role": "assistant",
+                  "content": [
+                    {
+                      "type": "output_text",
+                      "text": "{\\"schemaVersion\\":\\"paper-reader.translation.v1\\",\\"task\\":\\"translate_selection\\",\\"sourceLanguage\\":\\"en\\",\\"targetLanguage\\":\\"zh-Hans\\",\\"translation\\":\\"为了解决这种不匹配问题，我们引入了进化枝级元生产力。\\",\\"glossary\\":[{\\"source\\":\\"clade-level metaproductivity\\",\\"target\\":\\"进化枝级元生产力\\",\\"note\\":\\"论文核心术语\\"}]}"
+                    }
+                  ]
                 }
               ],
-              "usage": { "prompt_tokens": 42, "completion_tokens": 24 }
+              "usage": { "input_tokens": 42, "output_tokens": 24 }
             }
             """.utf8)
             return (response, data)
@@ -250,10 +254,17 @@ final class TranslationTests: XCTestCase {
             )!
             let data = Data("""
             {
-              "id": "cmpl-invalid",
+              "id": "resp-invalid",
+              "status": "completed",
               "model": "translation-model",
-              "choices": [
-                { "message": { "role": "assistant", "content": "译文：你好" } }
+              "output": [
+                {
+                  "type": "message",
+                  "role": "assistant",
+                  "content": [
+                    { "type": "output_text", "text": "译文：你好" }
+                  ]
+                }
               ]
             }
             """.utf8)

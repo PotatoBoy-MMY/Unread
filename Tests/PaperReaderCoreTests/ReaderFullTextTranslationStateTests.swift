@@ -338,7 +338,7 @@ private final class StubFullTextTranslationEngine: DocumentTranslationEngine, @u
 
     func translate(texts: [String], targetLanguage: String) async throws -> [String?] {
         if shouldFail {
-            throw NSError(domain: "ReaderFullTextTranslationStateTests", code: 2, userInfo: [NSLocalizedDescriptionKey: "Simulated translation error"])
+            throw AppError.llm("Simulated translation error")
         }
         return texts.map { "[\(targetLanguage)] \($0)" }
     }

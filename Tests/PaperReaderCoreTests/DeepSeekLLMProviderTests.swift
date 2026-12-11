@@ -264,13 +264,15 @@ final class DeepSeekLLMProviderTests: XCTestCase {
 
         XCTAssertEqual(events, [
             .textDelta("Hi "),
+            .reasoningDelta("hidden"),
             .textDelta("there"),
             .completed(LLMResponse(
                 content: "Hi there",
                 finishReason: "stop",
                 usage: TokenUsage(inputTokens: 7, outputTokens: 2),
                 providerMessageID: "deepseek-stream",
-                rawModel: "deepseek-chat"
+                rawModel: "deepseek-chat",
+                reasoningContent: "hidden"
             ))
         ])
     }

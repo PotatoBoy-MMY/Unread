@@ -138,7 +138,7 @@ final class RepositoryTests: XCTestCase {
         XCTAssertEqual(renamed.title, "Updated Item Title")
         XCTAssertEqual(stored?.title, "Updated Item Title")
         XCTAssertEqual(stored?.authors, ["Alice"])
-        XCTAssertGreaterThanOrEqual(stored?.updatedAt.timeIntervalSince1970 ?? 0, now.timeIntervalSince1970)
+        XCTAssertGreaterThanOrEqual(stored?.updatedAt.timeIntervalSince1970 ?? 0, floor(now.timeIntervalSince1970))
 
         do {
             _ = try await RenamePaperUseCase(paperRepository: paperRepository).execute(
@@ -210,7 +210,8 @@ final class RepositoryTests: XCTestCase {
 
         XCTAssertEqual(paperAttachments.count, 1)
         XCTAssertEqual(paperAttachments.first?.id, paper.mainAttachmentID)
-        XCTAssertEqual(supplementaryAttachments, [supplementary])
+        XCTAssertEqual(supplementaryAttachments.count, 1)
+        assertAttachmentMatches(supplementaryAttachments.first, supplementary)
         XCTAssertTrue(supplementary.relativePath.contains("/attachments/"))
         XCTAssertEqual(item?.paperAttachment?.id, paper.mainAttachmentID)
         XCTAssertEqual(item?.supplementaryAttachments.map(\.id), [supplementary.id])
@@ -341,7 +342,7 @@ final class RepositoryTests: XCTestCase {
         let imageBundle = try await loadForReading.execute(paperID: paper.id, attachmentID: image.id)
 
         XCTAssertEqual(mainBundle.attachment.id, paper.mainAttachmentID)
-        XCTAssertEqual(supplementBundle.attachment, supplement)
+        assertAttachmentMatches(supplementBundle.attachment, supplement)
         XCTAssertTrue(supplementBundle.fileURL.path.contains("/attachments/"))
         XCTAssertEqual(imageBundle.attachment.previewKind, .image)
 
@@ -829,6 +830,27 @@ final class RepositoryTests: XCTestCase {
         let url = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString, isDirectory: true)
         try? FileManager.default.createDirectory(at: url, withIntermediateDirectories: true)
         return url
+    }
+
+    private func assertAttachmentMatches(
+        _ actual: Attachment?,
+        _ expected: Attachment,
+        file: StaticString = #filePath,
+        line: UInt = #line
+    ) {
+        guard let actual else {
+            XCTFail("Expected non-nil attachment.", file: file, line: line)
+            return
+        }
+        XCTAssertEqual(actual.id, expected.id, file: file, line: line)
+        XCTAssertEqual(actual.paperID, expected.paperID, file: file, line: line)
+        XCTAssertEqual(actual.fileName, expected.fileName, file: file, line: line)
+        XCTAssertEqual(actual.fileType, expected.fileType, file: file, line: line)
+        XCTAssertEqual(actual.role, expected.role, file: file, line: line)
+        XCTAssertEqual(actual.relativePath, expected.relativePath, file: file, line: line)
+        XCTAssertEqual(actual.fileSize, expected.fileSize, file: file, line: line)
+        XCTAssertEqual(actual.checksum, expected.checksum, file: file, line: line)
+        XCTAssertLessThan(abs(actual.createdAt.timeIntervalSince(expected.createdAt)), 1.0, file: file, line: line)
     }
 }
 

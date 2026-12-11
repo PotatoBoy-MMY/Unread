@@ -21,7 +21,7 @@ final class V02FeatureTests: XCTestCase {
         let databaseURL = baseURL.appendingPathComponent("paperreader.sqlite")
         let database = try SQLiteDatabase(url: databaseURL)
 
-        XCTAssertEqual(try migrationVersions(in: database), Array(1...21))
+        XCTAssertEqual(try migrationVersions(in: database), Array(1...24))
         XCTAssertFalse(try database.query("SELECT name FROM sqlite_master WHERE type = 'table' AND name = 'projects';").isEmpty)
         XCTAssertFalse(try database.query("SELECT name FROM sqlite_master WHERE type = 'table' AND name = 'model_profiles';").isEmpty)
         XCTAssertFalse(try database.query("SELECT name FROM sqlite_master WHERE type = 'table' AND name = 'project_notes';").isEmpty)
@@ -35,6 +35,8 @@ final class V02FeatureTests: XCTestCase {
         XCTAssertFalse(try database.query("SELECT name FROM sqlite_master WHERE type = 'table' AND name = 'project_context_summaries';").isEmpty)
         XCTAssertFalse(try database.query("SELECT name FROM sqlite_master WHERE type = 'table' AND name = 'project_source_preferences';").isEmpty)
         XCTAssertFalse(try database.query("SELECT name FROM sqlite_master WHERE type = 'table' AND name = 'paper_notes';").isEmpty)
+        XCTAssertFalse(try database.query("SELECT name FROM sqlite_master WHERE type = 'table' AND name = 'embedding_settings';").isEmpty)
+        XCTAssertFalse(try database.query("SELECT name FROM sqlite_master WHERE type = 'table' AND name = 'paper_annotations';").isEmpty)
         XCTAssertTrue(try columnNames(table: "model_profiles", in: database).contains("allows_thinking"))
         XCTAssertTrue(try columnNames(table: "model_profiles", in: database).contains("is_enabled_in_chat"))
         XCTAssertTrue(try columnNames(table: "model_profiles", in: database).contains("context_window_tokens"))
@@ -67,7 +69,7 @@ final class V02FeatureTests: XCTestCase {
         }
 
         let reopened = try SQLiteDatabase(url: databaseURL)
-        XCTAssertEqual(try migrationVersions(in: reopened), Array(1...21))
+        XCTAssertEqual(try migrationVersions(in: reopened), Array(1...24))
     }
 
     func testStartupRecreatesMissingPaperTextFTSObjects() throws {
@@ -95,7 +97,7 @@ final class V02FeatureTests: XCTestCase {
     func testDefaultTextExtractionRejectsOversizedPlainTextAttachment() async throws {
         let baseURL = temporaryDirectory()
         let textURL = baseURL.appendingPathComponent("oversized.md")
-        try Data(repeating: 65, count: 33).write(to: textURL)
+        try Data(repeating: 65, count: 1_025).write(to: textURL)
         let attachment = Attachment(
             id: "text-source",
             paperID: "paper-1",
@@ -103,13 +105,13 @@ final class V02FeatureTests: XCTestCase {
             fileType: .other,
             role: .supplementary,
             relativePath: "oversized.md",
-            fileSize: 33,
+            fileSize: 1_025,
             checksum: nil,
             createdAt: Date()
         )
         let service = DefaultTextExtractionService(
             pdfTextExtractionService: StubPDFTextExtractionService(text: ""),
-            maxPlainTextBytes: 32
+            maxPlainTextBytes: 1_024
         )
 
         do {
@@ -498,10 +500,10 @@ final class V02FeatureTests: XCTestCase {
             pageRangeText: ""
         )
         let pageTextExtraction = RecordingPDFPageTextExtractionService(pages: [
-            PaperTextPage(pageIndex: 0, text: "Preface overview."),
-            PaperTextPage(pageIndex: 1, text: "Chapter four explains project-level retrieval."),
-            PaperTextPage(pageIndex: 2, text: "第四章介绍缓存检索。"),
-            PaperTextPage(pageIndex: 3, text: "Appendix text about unrelated setup.")
+            PaperTextPage(pageIndex: 0, text: Array(repeating: "Preface overview introduces background framing.", count: 3).joined(separator: " ")),
+            PaperTextPage(pageIndex: 1, text: Array(repeating: "Chapter four explains project-level retrieval.", count: 3).joined(separator: " ")),
+            PaperTextPage(pageIndex: 2, text: Array(repeating: "第四章介绍缓存检索。", count: 14).joined()),
+            PaperTextPage(pageIndex: 3, text: Array(repeating: "Appendix text about unrelated setup.", count: 4).joined(separator: " "))
         ])
         let ensure = EnsurePaperTextIndexUseCase(
             attachmentRepository: attachmentRepository,
@@ -509,7 +511,7 @@ final class V02FeatureTests: XCTestCase {
             textExtractionService: fullTextExtraction,
             pageTextExtractionService: pageTextExtraction,
             indexRepository: indexRepository,
-            chunker: PaperTextChunker(maxCharacters: 60, overlapCharacters: 0)
+            chunker: PaperTextChunker(maxCharacters: 200, overlapCharacters: 0)
         )
         let retrieve = RetrievePaperTextChunksUseCase(
             paperRepository: paperRepository,
@@ -594,7 +596,7 @@ final class V02FeatureTests: XCTestCase {
             textExtractionService: fullTextExtraction,
             pageTextExtractionService: FailingPDFPageTextExtractionService(),
             indexRepository: indexRepository,
-            chunker: PaperTextChunker(maxCharacters: 60, overlapCharacters: 0)
+            chunker: PaperTextChunker(maxCharacters: 200, overlapCharacters: 0)
         )
         do {
             _ = try await RebuildPaperTextIndexUseCase(
@@ -997,7 +999,11 @@ final class V02FeatureTests: XCTestCase {
         try await attachmentRepository.insert(attachment)
 
         let textExtraction = RecordingPDFTextExtractionService(
-            fullDocumentText: "Chapter four explains project-level retrieval.\n\n第四章介绍缓存检索。\n\nAppendix text about unrelated setup.",
+            fullDocumentText: [
+                Array(repeating: "Chapter four explains project-level retrieval.", count: 3).joined(separator: " "),
+                Array(repeating: "第四章介绍缓存检索。", count: 14).joined(),
+                Array(repeating: "Appendix text about unrelated setup.", count: 4).joined(separator: " ")
+            ].joined(separator: "\n\n"),
             pageRangeText: ""
         )
         let ensure = EnsurePaperTextIndexUseCase(
@@ -1005,7 +1011,7 @@ final class V02FeatureTests: XCTestCase {
             fileStorageService: storage,
             textExtractionService: textExtraction,
             indexRepository: indexRepository,
-            chunker: PaperTextChunker(maxCharacters: 80, overlapCharacters: 10)
+            chunker: PaperTextChunker(maxCharacters: 200, overlapCharacters: 10)
         )
         let retrieve = RetrievePaperTextChunksUseCase(
             paperRepository: paperRepository,
@@ -1481,6 +1487,17 @@ final class V02FeatureTests: XCTestCase {
             updatedAt: now
         )
         try await paperRepository.insert(paper)
+        try await attachmentRepository.insert(Attachment(
+            id: "memory-source",
+            paperID: paper.id,
+            fileName: "memory-source.pdf",
+            fileType: .pdf,
+            role: .paper,
+            relativePath: "Library/papers/paper-memory/paper/memory-source.pdf",
+            fileSize: 3,
+            checksum: nil,
+            createdAt: now
+        ))
         try await projectRepository.insert(ResearchProject(
             id: "project-memory",
             name: "Memory Project",
@@ -1491,9 +1508,20 @@ final class V02FeatureTests: XCTestCase {
         ))
         try await projectRepository.addPaper(projectID: "project-memory", paperID: paper.id, role: .main, orderIndex: 0)
 
+        let chatRepository = SQLiteChatRepository(database: database)
+        let session = ChatSession(
+            id: "session-memory",
+            paperID: paper.id,
+            projectID: "project-memory",
+            title: "Chat",
+            createdAt: now,
+            updatedAt: now
+        )
+        try await chatRepository.createSession(session)
+
         try await chatMemoryRepository.upsertSessionSummary(ChatSessionSummary(
             id: "summary-memory",
-            sessionID: "session-memory",
+            sessionID: session.id,
             summary: "会话摘要：早期目标是比较 CMP oracle 与项目检索计划。",
             summarizedMessageCount: 2,
             lastSummarizedMessageID: "old-assistant",
@@ -1504,7 +1532,7 @@ final class V02FeatureTests: XCTestCase {
             id: "project-summary-memory",
             projectID: "project-memory",
             summary: "项目长期摘要：保留 CMP oracle 与项目级上下文构建的共同目标。",
-            sourceSessionIDs: ["session-memory"],
+            sourceSessionIDs: [session.id],
             createdAt: now,
             updatedAt: now
         ))
@@ -1523,14 +1551,6 @@ final class V02FeatureTests: XCTestCase {
                 projectNoteStorage: noteStorage
             ),
             chatMemoryRepository: chatMemoryRepository
-        )
-        let session = ChatSession(
-            id: "session-memory",
-            paperID: paper.id,
-            projectID: "project-memory",
-            title: "Chat",
-            createdAt: now,
-            updatedAt: now
         )
         let history = [
             ChatMessage(id: "old-user", sessionID: session.id, role: .user, content: "old raw objective should be summarized", createdAt: now),

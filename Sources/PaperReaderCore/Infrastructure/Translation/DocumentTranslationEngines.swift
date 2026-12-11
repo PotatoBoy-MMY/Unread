@@ -318,9 +318,13 @@ private struct LooseBatchTranslationItem: Decodable {
 
     init(from decoder: Decoder) throws {
         let container = try decoder.container(keyedBy: CodingKeys.self)
-        let stringID = try container.decodeIfPresent(String.self, forKey: .id)
-        let intID = try container.decodeIfPresent(Int.self, forKey: .id)
-        id = stringID ?? intID.map(String.init) ?? ""
+        if let stringID = try? container.decode(String.self, forKey: .id) {
+            id = stringID
+        } else if let intID = try? container.decode(Int.self, forKey: .id) {
+            id = String(intID)
+        } else {
+            id = ""
+        }
         translation = (try Self.firstString(in: container, keys: [.translation, .translatedText, .text])) ?? ""
     }
 
@@ -336,7 +340,7 @@ private struct LooseBatchTranslationItem: Decodable {
         keys: [CodingKeys]
     ) throws -> String? {
         for key in keys {
-            if let value = try container.decodeIfPresent(String.self, forKey: key) {
+            if let value = try? container.decodeIfPresent(String.self, forKey: key) {
                 return value
             }
         }

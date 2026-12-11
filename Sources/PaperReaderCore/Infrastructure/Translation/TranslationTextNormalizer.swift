@@ -41,12 +41,19 @@ enum TranslationTextNormalizer {
         "，。；：！？、（）《》【】「」『』".unicodeScalars
     )
 
+    private static let asciiOperatorScalars: Set<Unicode.Scalar> = Set(
+        "&+-*/=<>|^~".unicodeScalars
+    )
+
     static func shouldKeepSpace(between left: Unicode.Scalar?, and right: Unicode.Scalar) -> Bool {
         guard let left else {
             return false
         }
         if cjkNoTrailingSpacePunctuation.contains(left) {
             return false
+        }
+        if asciiOperatorScalars.contains(right) && left.isASCII {
+            return true
         }
         if CharacterSet.punctuationCharacters.contains(right) {
             return false

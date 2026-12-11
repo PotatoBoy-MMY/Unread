@@ -341,13 +341,15 @@ final class QwenGLMLLMProviderTests: XCTestCase {
 
         XCTAssertEqual(events, [
             .textDelta("你"),
+            .reasoningDelta("hidden"),
             .textDelta("好"),
             .completed(LLMResponse(
                 content: "你好",
                 finishReason: "stop",
                 usage: TokenUsage(inputTokens: 5, outputTokens: 2),
                 providerMessageID: "qwen-stream",
-                rawModel: "qwen-plus"
+                rawModel: "qwen-plus",
+                reasoningContent: "hidden"
             ))
         ])
     }

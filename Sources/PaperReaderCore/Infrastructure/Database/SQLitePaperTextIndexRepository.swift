@@ -63,6 +63,24 @@ public final class SQLitePaperTextIndexRepository: PaperTextIndexRepository, @un
             return []
         }
 
+        if terms.contains(where: containsCJK) {
+            let inMemoryHits = try searchWithInMemoryScore(scopes: uniqueScopes, terms: terms, limit: limit)
+            if !inMemoryHits.isEmpty {
+                return inMemoryHits
+            }
+            if ftsTableExists(), let ftsQuery = ftsQuery(from: terms) {
+                do {
+                    let ftsHits = try searchWithFTS(scopes: uniqueScopes, ftsQuery: ftsQuery, limit: limit)
+                    if !ftsHits.isEmpty {
+                        return ftsHits
+                    }
+                } catch {
+                    // Malformed tokenizer output or optional FTS state should not block chat retrieval.
+                }
+            }
+            return try leadingChunkFallback(scopes: uniqueScopes, limit: limit)
+        }
+
         if ftsTableExists(), let ftsQuery = ftsQuery(from: terms) {
             do {
                 let ftsHits = try searchWithFTS(scopes: uniqueScopes, ftsQuery: ftsQuery, limit: limit)
@@ -454,6 +472,17 @@ public final class SQLitePaperTextIndexRepository: PaperTextIndexRepository, @un
             }
         }
         return score
+    }
+
+    private func containsCJK(_ text: String) -> Bool {
+        text.unicodeScalars.contains { scalar in
+            switch scalar.value {
+            case 0x3400...0x4DBF, 0x4E00...0x9FFF, 0xF900...0xFAFF:
+                return true
+            default:
+                return false
+            }
+        }
     }
 
     private func uniqueSearchScopes(_ scopes: [PaperTextSearchScope]) -> [PaperTextSearchScope] {

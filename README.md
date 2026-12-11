@@ -187,3 +187,32 @@ swift build                                                                # 通
 swift test                                                                 # 编译通过（Build complete! (13.86s)，本机仅 Command Line Tools，无 XCTest 运行时）
 swift run --skip-build PaperReaderSmokeTests                             # 全量通过：PaperReader smoke tests passed.（默认跳过在线测试）
 ```
+
+### 2026-12-11（全量 XCTest 修复）：修复 6 处核心缺陷并同步 10 个 XCTest 测试集
+
+修改的文件：
+
+- `Sources/PaperReaderCore/Infrastructure/FileStorage/SafeStoragePathResolver.swift`：新增 `resolvingSymlinksIncludingNonexistentTail(for:)`，通过 `lstat` 与祖先逐级解析软链接（含尚不存在的叶路径与悬空链接防环保护），阻止经由软链接目录向存储目录外逃逸，并补充文件头注释。
+- `Sources/PaperReaderCore/Infrastructure/Translation/DocumentTranslationEngines.swift`：修复 `LooseBatchTranslationItem.init(from:)` 在字符串 `id` 解码后继续尝试 `Int` 解码导致抛错并被上层 `try?` 吞没的问题（同时在 `firstString` 使用 `try?` 安全回退）。
+- `Sources/PaperReaderCore/Infrastructure/Translation/TranslationTextNormalizer.swift`：在 `shouldKeepSpace(between:and:)` 中为 ASCII 运算符（`&+-*/=<>|^~`）前侧保留必要的 ASCII 空格，修复 `C & D` 与 `d_SR(G, G) = 0` 等公式空格被误删的问题。
+- `Sources/PaperReaderCore/Application/PaperUseCases/PaperSectionParser.swift`：收紧 `chineseHeading(from:chunk:)` 长度上限（`<= 60`）、句末标点排除及分隔符要求，避免中文长正文句（如 `"第四章讲..."`）被误判为章节标题，并补充文件头注释。
+- `Sources/PaperReaderCore/Infrastructure/Database/SQLitePaperTextIndexRepository.swift`：在 `searchChunks` 中对包含 CJK 的查询优先走 `searchWithInMemoryScore`，避免 SQLite FTS5 `unicode61` 因整句分词无法子串匹配中文而被双语同义词直接短路。
+- `Sources/PaperReaderCore/Application/PaperUseCases/PaperTextIndexUseCases.swift`：`PaperTextChunker.chunkEnd` 优先在 `"\n\n"` 段落边界断开避免孤立切分章节标题；`RetrievePaperTextChunksUseCase` 将纯邻域扩展分块从 RRF 排名中隔离并按种子分块 `0.55` 倍衰减得分，同时校准 `lexicalBoost` 弱偏置至 RRF 量纲，避免主 PDF 后排块或非命中邻域挤掉直接命中来源。
+- `Tests/PaperReaderCoreTests/OpenAICompatibleLLMProviderTests.swift`：改用 `openAIRequestBodyData(from:)` 读取 `httpBodyStream` 请求体。
+- `Tests/PaperReaderCoreTests/DeepSeekLLMProviderTests.swift` & `Tests/PaperReaderCoreTests/QwenGLMLLMProviderTests.swift`：更新流式断言以包含 `.reasoningDelta("hidden")` 与 `reasoningContent`。
+- `Tests/PaperReaderCoreTests/TranslationTests.swift`：对齐 `OpenAILLMProvider` 当前使用的 OpenAI Responses API（`/v1/responses`）请求体与响应 JSON 契约。
+- `Tests/PaperReaderCoreTests/RepositoryTests.swift`：兼容 `DateCoding` 秒级 ISO8601 精度对时间戳断言的影响。
+- `Tests/PaperReaderCoreTests/ReaderViewModelProgressTests.swift`：同步 `.readingContext` 进度文案为 `"正在构建论文知识库"` 并补充文件头注释。
+- `Tests/PaperReaderCoreTests/ReaderFullTextTranslationStateTests.swift`：Stub 翻译引擎异常类型更新为 `AppError.llm(...)`，匹配首批配置/模型错误立即失败策略。
+- `Tests/PaperReaderCoreTests/ReaderImmersiveModeTests.swift`：对齐幂等进入沉浸模式保留已有非进入提示、退出沉浸模式仅清理进入提示的行为。
+- `Tests/PaperReaderCoreTests/ContextEvaluationTests.swift`：调整第 0 页测试文本长度使第 0–4 页分块边界一对一稳定，并补充文件头注释。
+- `Tests/PaperReaderCoreTests/V02FeatureTests.swift`：升级迁移断言至 V1–V24 并校验新增表；对齐 `DefaultTextExtractionService` 1,024 字节下限与 `PaperTextChunker` 200 字分块下限；在 `testContextBuilderIncludesMemorySummariesWithoutRepeatingSummarizedHistory` 中预置 `chat_sessions` 与 `attachments` 行满足外键约束。
+
+验证命令和结果：
+
+```bash
+swift build                                                                # 通过（Build complete! (0.50s)）
+swift test                                                                 # 编译通过（Build complete! (1.30s)，本机仅 Command Line Tools，无 XCTest 运行时）
+python3 /tmp/pr-xctest runner (37 classes, 264 methods)                    # 本地临时 XCTest 桩全量执行通过：passed=263, skipped=1, failed=0, total=264
+swift run --skip-build PaperReaderSmokeTests                             # 全量通过：PaperReader smoke tests passed.（默认跳过在线测试 PAPERREADER_MICROSOFT_LIVE 与 PAPERREADER_ENGINE_E2E）
+```

@@ -1,3 +1,14 @@
+//
+//  ContextEvaluationTests.swift
+//  PaperReaderCoreTests
+//
+//  作用：覆盖上下文检索命中率、Prompt 快照稳定性及混合检索/邻域扩展回归评测。
+//  运行：安装完整 Xcode 后通过 `swift test --filter ContextEvaluationTests` 运行。
+//  输入：预设固定页文本与项目笔记的 SQLite 评测夹具。
+//  输出：验证 Top1/TopK 命中率、Prompt 结构标题顺序及异常回退策略。
+//  注意事项：缺失 XCTest 环境下通过 `#if canImport(XCTest)` 条件编译跳过。
+//
+
 import Foundation
 import PaperReaderCore
 
@@ -316,7 +327,7 @@ final class ContextEvaluationTests: XCTestCase {
         let textExtraction = ContextEvaluationPDFTextExtractionService(pageRangeText: "当前页附近：第四章固定回归。")
         let sourceExtraction = ContextEvaluationTextExtractionService(pagesByAttachmentID: [
             "eval-main-pdf": [
-                PaperTextPage(pageIndex: 0, text: repeated("Introduction defines metaproductivity mismatch for project context evaluation", count: 3) + "."),
+                PaperTextPage(pageIndex: 0, text: repeated("Introduction defines metaproductivity mismatch for project context evaluation", count: 2) + "."),
                 PaperTextPage(pageIndex: 1, text: repeated("第二章说明算法部分会收集候选证据", count: 9) + "。"),
                 PaperTextPage(pageIndex: 2, text: repeated("第三章描述实验部分用消融实验验证算法选择", count: 8) + "。"),
                 PaperTextPage(pageIndex: 3, text: repeated("第四章讲上下文构建评测体系包含 golden questions 和 prompt snapshot", count: 3) + "."),

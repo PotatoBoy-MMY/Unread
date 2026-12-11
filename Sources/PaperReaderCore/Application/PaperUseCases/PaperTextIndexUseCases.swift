@@ -121,6 +121,16 @@ public struct PaperTextChunker: Sendable {
             return text.endIndex
         }
 
+        let minOffset = max(1, maxCharacters / 4)
+        let minimumParagraphBreak = text.index(start, offsetBy: minOffset, limitedBy: hardEnd) ?? start
+        if let paragraphRange = text.range(
+            of: "\n\n",
+            options: [.backwards],
+            range: minimumParagraphBreak..<hardEnd
+        ) {
+            return paragraphRange.upperBound
+        }
+
         var candidate = hardEnd
         while candidate > start {
             let previous = text.index(before: candidate)
@@ -1013,13 +1023,18 @@ public struct RetrievePaperTextChunksUseCase: Sendable {
             existingHits: initialHits,
             limit: max(limit * 8, 48)
         )
-        let expandedHits = try await neighborExpandedHits(
-            hits: pageHits + sectionHits + initialHits + semanticCandidates,
+        let directHits = pageHits + sectionHits + initialHits + semanticCandidates
+        let directHitIDs = Set(directHits.filter { $0.score > 0.011 }.map(\.chunk.id))
+        let expansion = try await neighborExpandedHits(
+            hits: directHits,
+            directHitIDs: directHitIDs,
             scopes: scopes,
             limit: max(limit * 6, 24)
         )
         let rankedHits = await rerankedHits(
-            expandedHits,
+            expansion.hits,
+            directHitIDs: directHitIDs,
+            neighborSeedByChunkID: expansion.neighborSeedByChunkID,
             queryEmbeddingResult: queryEmbeddingResult,
             queryPlan: queryPlan,
             scopes: scopes,
@@ -1195,9 +1210,10 @@ public struct RetrievePaperTextChunksUseCase: Sendable {
 
     private func neighborExpandedHits(
         hits: [PaperTextChunkSearchHit],
+        directHitIDs: Set<String>,
         scopes: [PaperTextSearchScope],
         limit: Int
-    ) async throws -> [PaperTextChunkSearchHit] {
+    ) async throws -> (hits: [PaperTextChunkSearchHit], neighborSeedByChunkID: [String: String]) {
         var hitsByChunkID: [String: PaperTextChunkSearchHit] = [:]
         for hit in hits {
             merge(hit, into: &hitsByChunkID)
@@ -1209,6 +1225,8 @@ public struct RetrievePaperTextChunksUseCase: Sendable {
             .sorted { $0.score > $1.score }
             .prefix(max(4, limit / 3))
         var chunksByScope: [PaperTextSearchScope: [PaperTextChunk]] = [:]
+        var neighborSeedByChunkID: [String: String] = [:]
+        var bestSeedScoreByNeighborID: [String: Double] = [:]
 
         for seed in seeds {
             let scope = PaperTextSearchScope(paperID: seed.chunk.paperID, attachmentID: seed.chunk.attachmentID)
@@ -1227,14 +1245,20 @@ public struct RetrievePaperTextChunksUseCase: Sendable {
                 guard let neighbor = chunks.first(where: { $0.chunkIndex == neighborIndex }) else {
                     continue
                 }
+                let neighborScore = max(0.02, seed.score * 0.72)
+                if !directHitIDs.contains(neighbor.id),
+                   seed.score > (bestSeedScoreByNeighborID[neighbor.id] ?? -1) {
+                    bestSeedScoreByNeighborID[neighbor.id] = seed.score
+                    neighborSeedByChunkID[neighbor.id] = seed.chunk.id
+                }
                 merge(
-                    PaperTextChunkSearchHit(chunk: neighbor, score: max(0.02, seed.score * 0.72)),
+                    PaperTextChunkSearchHit(chunk: neighbor, score: neighborScore),
                     into: &hitsByChunkID
                 )
             }
         }
 
-        return Array(hitsByChunkID.values)
+        return (Array(hitsByChunkID.values), neighborSeedByChunkID)
     }
 
     public static func reciprocalRankFusion(ftsRank: Int?, vectorRank: Int?, k: Double = 60.0) -> Double {
@@ -1245,6 +1269,8 @@ public struct RetrievePaperTextChunksUseCase: Sendable {
 
     private func rerankedHits(
         _ hits: [PaperTextChunkSearchHit],
+        directHitIDs: Set<String>,
+        neighborSeedByChunkID: [String: String],
         queryEmbeddingResult: (identity: TextEmbeddingIdentity, embedding: TextEmbedding)?,
         queryPlan: RetrievalQueryPlan,
         scopes: [PaperTextSearchScope],
@@ -1255,7 +1281,7 @@ public struct RetrievePaperTextChunksUseCase: Sendable {
         let scopeOrder = scopeOrderByFirstOccurrence(scopes)
 
         let lexicalRankedIDs = hits
-            .filter { $0.score > 0.011 }
+            .filter { directHitIDs.contains($0.chunk.id) && $0.score > 0.011 }
             .sorted { $0.score > $1.score }
             .enumerated()
             .reduce(into: [String: Int]()) { partial, entry in
@@ -1272,12 +1298,22 @@ public struct RetrievePaperTextChunksUseCase: Sendable {
                 partial[entry.element.key] = entry.offset
             }
 
-        var reranked: [PaperTextChunkSearchHit] = []
+        var primaryReranked: [PaperTextChunkSearchHit] = []
+        var pureNeighborHits: [PaperTextChunkSearchHit] = []
+        var rerankedScoreByID: [String: Double] = [:]
+
         for hit in hits {
             let ftsRank = lexicalRankedIDs[hit.chunk.id]
             let vecRank = vectorRankedIDs[hit.chunk.id]
             if hit.score <= 0.011 && vecRank == nil {
-                reranked.append(hit)
+                primaryReranked.append(hit)
+                rerankedScoreByID[hit.chunk.id] = hit.score
+                continue
+            }
+
+            let isPureNeighbor = !directHitIDs.contains(hit.chunk.id) && vecRank == nil
+            if isPureNeighbor {
+                pureNeighborHits.append(hit)
                 continue
             }
 
@@ -1299,8 +1335,17 @@ public struct RetrievePaperTextChunksUseCase: Sendable {
                 exactAnchorBonus = 0.0
             }
             let cosine = semanticScores[hit.chunk.id] ?? 0.0
-            let combinedScore = (rrfScore * 60.0) * boost + cosine * 0.4 + exactAnchorBonus
-            reranked.append(PaperTextChunkSearchHit(chunk: hit.chunk, score: max(0.012, combinedScore)))
+            let combinedScore = max(0.012, (rrfScore * 60.0) * boost + cosine * 0.4 + exactAnchorBonus)
+            rerankedScoreByID[hit.chunk.id] = combinedScore
+            primaryReranked.append(PaperTextChunkSearchHit(chunk: hit.chunk, score: combinedScore))
+        }
+
+        var reranked = primaryReranked
+        for hit in pureNeighborHits {
+            let seedID = neighborSeedByChunkID[hit.chunk.id]
+            let seedScore = seedID.flatMap { rerankedScoreByID[$0] } ?? 0.5
+            let neighborScore = max(0.012, seedScore * 0.55)
+            reranked.append(PaperTextChunkSearchHit(chunk: hit.chunk, score: neighborScore))
         }
 
         return diversified(
@@ -1384,22 +1429,22 @@ public struct RetrievePaperTextChunksUseCase: Sendable {
     ) -> Double {
         var boost = 1.0
         if (scopeOrder[PaperTextSearchScope(paperID: hit.chunk.paperID, attachmentID: hit.chunk.attachmentID)] ?? 999) == 0 {
-            boost += 0.12
+            boost += 0.008
         }
         if let paper, queryPlan.terms.contains(where: { paper.title.lowercased().contains($0) }) {
-            boost += 0.18
+            boost += 0.012
         }
         if isLikelyChapterQuery(queryPlan.originalQuery), queryPlan.terms.contains(where: { hit.chunk.searchableText.contains($0) }) {
-            boost += 0.16
+            boost += 0.012
         }
         if let sectionKey = queryPlan.requestedSectionKey, hit.chunk.matches(sectionKey: sectionKey) {
-            boost += 3.0
+            boost += 0.5
         }
         if let pageIndex = queryPlan.requestedPageIndex, hit.chunk.overlaps(pageIndex: pageIndex) {
-            boost += 4.0
+            boost += 0.5
         }
         if hit.chunk.sourceKind == .paperPDF {
-            boost += 0.03
+            boost += 0.003
         }
         return boost
     }

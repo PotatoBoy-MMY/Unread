@@ -29,7 +29,7 @@ final class OpenAICompatibleLLMProviderTests: XCTestCase {
         StubURLProtocol.handler = { request in
             XCTAssertEqual(request.url?.absoluteString, "https://example.test/v1/responses")
             XCTAssertEqual(request.value(forHTTPHeaderField: "Authorization"), "Bearer secret")
-            let body = try XCTUnwrap(request.httpBody)
+            let body = try openAIRequestBodyData(from: request)
             let json = try XCTUnwrap(JSONSerialization.jsonObject(with: body) as? [String: Any])
             XCTAssertEqual(json["model"] as? String, "test-model")
             XCTAssertEqual(json["max_output_tokens"] as? Int, 777)
@@ -87,7 +87,7 @@ final class OpenAICompatibleLLMProviderTests: XCTestCase {
         let toolCall = LLMToolCall(id: "call-1", name: "search_paper_text", arguments: ["query": .string("intro")])
 
         StubURLProtocol.handler = { request in
-            let body = try XCTUnwrap(request.httpBody)
+            let body = try openAIRequestBodyData(from: request)
             let json = try XCTUnwrap(JSONSerialization.jsonObject(with: body) as? [String: Any])
             let tools = try XCTUnwrap(json["tools"] as? [[String: Any]])
             XCTAssertEqual(tools.first?["type"] as? String, "function")
@@ -196,7 +196,7 @@ final class OpenAICompatibleLLMProviderTests: XCTestCase {
         let session = URLSession(configuration: configuration)
 
         StubURLProtocol.handler = { request in
-            let body = try XCTUnwrap(request.httpBody)
+            let body = try openAIRequestBodyData(from: request)
             let json = try XCTUnwrap(JSONSerialization.jsonObject(with: body) as? [String: Any])
             XCTAssertNil(json["reasoning"])
 
@@ -244,7 +244,7 @@ final class OpenAICompatibleLLMProviderTests: XCTestCase {
 
         StubURLProtocol.handler = { request in
             XCTAssertEqual(request.url?.absoluteString, "https://example.test/v1/responses")
-            let body = try XCTUnwrap(request.httpBody)
+            let body = try openAIRequestBodyData(from: request)
             let json = try XCTUnwrap(JSONSerialization.jsonObject(with: body) as? [String: Any])
             XCTAssertEqual(json["stream"] as? Bool, true)
 
