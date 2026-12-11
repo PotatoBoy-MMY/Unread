@@ -318,10 +318,7 @@ public final class MacOSAppUpdateInstallService: AppUpdateInstallService, @unche
             attributes: [.posixPermissions: 0o700]
         )
 
-        _ = try await runProcess(
-            executablePath: "/usr/bin/hdiutil",
-            arguments: ["attach", dmgURL.path, "-nobrowse", "-readonly", "-noautoopen", "-mountpoint", mountPoint.path]
-        )
+        try await attachDMG(at: dmgURL, mountPoint: mountPoint)
 
         do {
             let sourceAppURL = try locateAppBundle(in: mountPoint)
@@ -335,6 +332,34 @@ public final class MacOSAppUpdateInstallService: AppUpdateInstallService, @unche
         } catch {
             await detachDMG(at: mountPoint)
             throw error
+        }
+    }
+
+    private func attachDMG(at dmgURL: URL, mountPoint: URL) async throws {
+        let maxAttempts = 4
+        var lastError: Error?
+
+        for attempt in 1...maxAttempts {
+            try Task.checkCancellation()
+            do {
+                _ = try await runProcess(
+                    executablePath: "/usr/bin/hdiutil",
+                    arguments: ["attach", dmgURL.path, "-nobrowse", "-readonly", "-noautoopen", "-mountpoint", mountPoint.path]
+                )
+                return
+            } catch {
+                lastError = error
+                await detachDMG(at: mountPoint)
+                guard attempt < maxAttempts else {
+                    break
+                }
+                let delayNanoseconds = UInt64(Double(attempt) * 1.5 * 1_000_000_000)
+                try await Task.sleep(nanoseconds: delayNanoseconds)
+            }
+        }
+
+        if let lastError {
+            throw lastError
         }
     }
 

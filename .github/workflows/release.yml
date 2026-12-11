@@ -69,7 +69,24 @@ jobs:
             rm -rf "${MOUNT_DIR}"
           }
           trap cleanup EXIT
-          hdiutil attach "${DMG_FILE}" -nobrowse -readonly -noautoopen -mountpoint "${MOUNT_DIR}"
+          sleep 2
+          ATTACH_OK=0
+          for ATTEMPT in 1 2 3 4 5; do
+            if hdiutil attach "${DMG_FILE}" -nobrowse -readonly -noautoopen -mountpoint "${MOUNT_DIR}"; then
+              ATTACH_OK=1
+              break
+            fi
+            hdiutil detach "${MOUNT_DIR}" -force >/dev/null 2>&1 || true
+            if [[ "${ATTEMPT}" -lt 5 ]]; then
+              DELAY=$((ATTEMPT * 3))
+              echo "warn: hdiutil attach failed (attempt ${ATTEMPT}/5), retrying in ${DELAY}s..." >&2
+              sleep "${DELAY}"
+            fi
+          done
+          if [[ "${ATTACH_OK}" -ne 1 ]]; then
+            echo "error: hdiutil attach failed after 5 attempts" >&2
+            exit 1
+          fi
           APP_BUNDLE="${MOUNT_DIR}/不读论文.app"
           test -x "${APP_BUNDLE}/Contents/MacOS/PaperReader"
           BUNDLE_VERSION="$(/usr/libexec/PlistBuddy -c 'Print :CFBundleShortVersionString' "${APP_BUNDLE}/Contents/Info.plist")"

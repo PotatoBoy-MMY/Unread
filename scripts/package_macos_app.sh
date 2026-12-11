@@ -320,7 +320,23 @@ if [[ "${CREATE_DMG}" == "1" ]]; then
     mkdir -p "${DMG_STAGING_DIR}"
     ditto "${APP_DIR}" "${DMG_STAGING_DIR}/${APP_NAME}.app"
     ln -s /Applications "${DMG_STAGING_DIR}/Applications"
-    hdiutil create -volname "${APP_NAME}" -srcfolder "${DMG_STAGING_DIR}" -ov -format UDZO "${DMG_PATH}"
+    DMG_CREATED=0
+    for ATTEMPT in 1 2 3 4 5; do
+        if hdiutil create -volname "${APP_NAME}" -srcfolder "${DMG_STAGING_DIR}" -ov -format UDZO "${DMG_PATH}"; then
+            DMG_CREATED=1
+            break
+        fi
+        rm -f "${DMG_PATH}"
+        if [[ "${ATTEMPT}" -lt 5 ]]; then
+            DELAY=$((ATTEMPT * 3))
+            echo "warn: hdiutil create failed (attempt ${ATTEMPT}/5), retrying in ${DELAY}s..." >&2
+            sleep "${DELAY}"
+        fi
+    done
+    if [[ "${DMG_CREATED}" -ne 1 ]]; then
+        echo "error: hdiutil create failed after 5 attempts" >&2
+        exit 1
+    fi
     rm -rf "${DMG_STAGING_DIR}"
 
     if [[ -n "${NOTARYTOOL_PROFILE:-}" ]]; then

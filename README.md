@@ -232,3 +232,20 @@ swift build                                                                # 通
 swift test                                                                 # 编译通过（Build complete! (2.08s)，本机仅 Command Line Tools，无 XCTest 运行时）
 swift run --skip-build PaperReaderSmokeTests                             # 全量通过：PaperReader smoke tests passed.（默认跳过在线测试 PAPERREADER_MICROSOFT_LIVE 与 PAPERREADER_ENGINE_E2E）
 ```
+
+### 2026-12-11（发版流水线加固）：为 DMG 制作与挂载增加退避重试，修复 macOS Runner 偶发资源锁冲突
+
+修改的文件：
+
+- `.github/workflows/release.yml`：在 `Verify packaged DMG contents` 步骤 `hdiutil attach` 前增加 2 秒静默等待并加入最多 5 次的退避重试循环（每次失败先清理 `detach -force` 再等待递增时长）。
+- `scripts/package_macos_app.sh`：为 `hdiutil create` 增加最多 5 次的退避重试循环，降低 `macos-15` Runner 偶发 `Resource temporarily unavailable` 概率。
+- `Sources/PaperReaderCore/Infrastructure/Update/MacOSAppUpdateInstallService.swift`：抽取 `attachDMG(at:mountPoint:)` 方法，为客户端自动更新挂载 `.dmg` 增加最多 4 次异步退避重试与取消检查。
+
+验证命令和结果：
+
+```bash
+bash -n scripts/package_macos_app.sh                                     # 通过
+swift build                                                                # 通过（Build complete! (12.39s)）
+swift test                                                                 # 编译通过（Build complete! (1.84s)，本机仅 Command Line Tools，无 XCTest 运行时）
+swift run --skip-build PaperReaderSmokeTests                             # 全量通过：PaperReader smoke tests passed.（默认跳过在线测试 PAPERREADER_MICROSOFT_LIVE 与 PAPERREADER_ENGINE_E2E）
+```
