@@ -99,8 +99,8 @@ swift run PaperReader
    - 选中段落即可呼出翻译（默认内置免密钥微软/谷歌划词通道），右侧可随时开启块级笔记、高亮批注与双栏对照。
 3. **配置你自己的 AI 模型（可选）**
    - 按 `⌘,` 打开「**设置 → 本地 API 与模型**」，选择你常用的云端模型并填入 API Key，或填写本机 `Ollama / LM Studio` 地址，即可启用正文问答、框选图表提问与 Skill 一键精读笔记。
-4. **开启整篇保版面翻译（可选）**
-   - 前往「**设置 → 翻译**」，选择默认翻译方式并点击安装高质量排版引擎，即可对整篇英文论文一键生成「双语对照」与「纯译文」PDF。
+4. **整篇保版面翻译（启动自动配置）**
+   - 首次打开客户端时，应用会在后台自动静默配置 BabelDOC 高质量排版引擎（无需事先手动安装 Python 或 `uv`）；准备期间可先使用内置基础全文翻译，就绪后即可在阅读器一键生成「双语对照」与「纯译文」PDF（也可在「**设置 → 翻译**」查看实时安装进度或切换翻译通道）。
 
 <a id="features"></a>
 ## 🎯 核心功能全景
@@ -113,7 +113,7 @@ swift run PaperReader
 
 ### 2. 划词即译 & 整篇保版面翻译
 - **多通道划词翻译**：支持谷歌翻译、微软翻译（默认免密钥直连，也支持自配 Azure 密钥）与本地已配置的 LLM 翻译。
-- **BabelDOC 整篇无损排版**：通过独立子进程协议适配器对接 `BabelDOC（PDFMathTranslate-next 内核）`，在保留双栏结构、数学公式、表格与图片的前提下，一次性生成「**双语对照**」与「**纯译文**」两份附属 PDF；支持自定义术语表与 Vision OCR 兜底，原始 PDF 始终保持只读不破坏（技术架构详见 [docs/pdf-translation-engine.md](docs/pdf-translation-engine.md)）。
+- **BabelDOC 整篇无损排版（启动后自动静默配置）**：首次启动自动在后台引导 `uv` 与独立 Python 3.12 环境并就绪 `BabelDOC（PDFMathTranslate-next 内核）`（支持国内镜像自动回退）；在保留双栏结构、数学公式、表格与图片的前提下，一次性生成「**双语对照**」与「**纯译文**」两份附属 PDF，支持自定义术语表与 Vision OCR 兜底，原始 PDF 始终保持只读不破坏（技术架构详见 [docs/pdf-translation-engine.md](docs/pdf-translation-engine.md)）。
 
 ### 3. 多模型 AI 对话、混合 RAG 与 Agent 扩展
 - **真正读过全文的回答**：基于本地章节解析与混合检索（FTS5 全文关键词 + 向量语义检索 + 邻域分块扩展），附带可追溯的上下文引用来源。
@@ -197,9 +197,9 @@ xattr -dr com.apple.quarantine "/Applications/不读论文.app"
 </details>
 
 <details>
-<summary><strong>3. 整篇保版面翻译引擎如何工作？会不会让安装包变得很大？</strong></summary>
+<summary><strong>3. 下载软件后是否自带整篇保版面翻译功能？首次启动为什么会在后台下载依赖？</strong></summary>
 
-不会。为了保持客户端轻量化并遵守上游协议边界，安装包本身**不内置** Python 运行时或 BabelDOC 代码；当你确实需要整篇保版面翻译时，可在「设置 → 翻译」内按需一键初始化独立的本地虚拟环境（优先使用 `uv` 或 `python3.12` 安装至 `Application Support/PaperReader/Engines/pdf2zh-venv`）。详细原理与排障见 [docs/pdf-translation-engine.md](docs/pdf-translation-engine.md)。
+软件自带完整的全文翻译功能与自动引导能力：安装后即可使用内置的基础全文翻译；同时，客户端在**首次启动时会自动在后台静默安装 BabelDOC 高质量排版引擎**（内置免装 Python / `uv` 的自动引导与国内镜像回退，通常联网 2–5 分钟即可就绪，进度可在「设置 → 翻译」查看）。把数百 MB 的模型与运行时改为首次启动后台落盘至 `Application Support/PaperReader/Engines/pdf2zh-venv`，既能让 `.dmg` 安装包保持轻量，也能严格遵守上游 AGPL-3.0 协议边界。详细原理与排障见 [docs/pdf-translation-engine.md](docs/pdf-translation-engine.md)。
 
 </details>
 
@@ -267,6 +267,6 @@ swift run PaperReaderSmokeTests
 ## 📄 开源协议与贡献
 
 - 本项目源码采用 **[GNU General Public License v3.0 (GPL-3.0)](LICENSE)** 开源协议发布。
-- 全文保版面翻译功能对接的第三方上游引擎 **BabelDOC / PDFMathTranslate-next** 采用 **AGPL-3.0** 协议；本仓库与分发包仅包含协议适配脚本，不内置或直接分发上游源码与二进制，由用户在本地按需安装至 `Application Support`。
+- 全文保版面翻译功能对接的第三方上游引擎 **BabelDOC / PDFMathTranslate-next** 采用 **AGPL-3.0** 协议；本仓库与 `.dmg` 分发包仅包含协议适配脚本，不内置或直接分发上游源码与二进制，客户端会在首次启动时自动引导环境并在用户本机 `Application Support` 中拉取安装。
 
 如果「不读论文」对你的日常科研读文献有所帮助，欢迎点一个 **Star** ⭐，也欢迎通过 **Issue** 反馈体验问题或提交 **Pull Request** 一起完善它！

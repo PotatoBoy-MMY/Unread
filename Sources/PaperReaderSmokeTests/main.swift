@@ -73,6 +73,11 @@ struct PaperReaderSmokeTests {
             print("PaperReader project-fixes smoke test passed.")
             return
         }
+        if ProcessInfo.processInfo.environment["PAPERREADER_SMOKE_ONLY"] == "engine-autoinstall" {
+            try await testUVBootstrapAndEngineAutoInstallManager()
+            print("PaperReader engine-autoinstall smoke test passed.")
+            return
+        }
         try await testAppContainerDefaultsToLocalOpenSourceRuntime()
         try testMonochromeThemeTokens()
         try testAppAppearanceModePersistence()
@@ -142,6 +147,7 @@ struct PaperReaderSmokeTests {
         try await testAppUpdateFeedVersionComparisonAssetSelectionAndViewModel()
         try testAppBrandIconResourceLoading()
         try await testProjectBugFixesAndLifecycleRegressions()
+        try await testUVBootstrapAndEngineAutoInstallManager()
         print("PaperReader smoke tests passed.")
     }
 
@@ -7232,5 +7238,204 @@ extension PaperReaderSmokeTests {
         try expect(libraryVM.statusNoticeMessage == "已在「次项目」中", "Should report duplicate membership cleanly")
 
         print("· 项目功能数据完整性、索引重建与视图模型回归冒烟检查通过")
+    }
+
+    @MainActor
+    private static func testUVBootstrapAndEngineAutoInstallManager() async throws {
+        // 1. uv SHA-256 文本解析、Simple 索引解析与文件摘要校验
+        let validHex = String(repeating: "a1b2c3d4", count: 8)
+        try expect(
+            UVBootstrapSupport.parseSHA256Text("\(validHex.uppercased())  uv-aarch64-apple-darwin.tar.gz\n") == validHex,
+            "parseSHA256Text should parse sha256 manifest line"
+        )
+        try expect(
+            UVBootstrapSupport.parseSHA256Text("invalid-hash uv.tar.gz") == nil,
+            "parseSHA256Text should reject invalid hash"
+        )
+
+        let arm64OldSHA = String(repeating: "1", count: 64)
+        let arm64NewSHA = String(repeating: "2", count: 64)
+        let universalSHA = String(repeating: "3", count: 64)
+        let preReleaseSHA = String(repeating: "4", count: 64)
+        let html = """
+        <!DOCTYPE html><html><body>
+          <a href="../../packages/uv-0.5.31-py3-none-macosx_11_0_arm64.whl#sha256=\(arm64OldSHA)">old</a>
+          <a href="../../packages/uv-0.6.14-py3-none-macosx_11_0_universal2.whl#sha256=\(universalSHA)">univ</a>
+          <a href="../../packages/uv-0.6.14-py3-none-macosx_11_0_arm64.whl#sha256=\(arm64NewSHA)">new</a>
+          <a href="../../packages/uv-0.7.0a1-py3-none-macosx_11_0_arm64.whl#sha256=\(preReleaseSHA)">alpha</a>
+        </body></html>
+        """
+        let baseURL = URL(string: "https://pypi.tuna.tsinghua.edu.cn/simple/uv/")!
+        let picked = UVBootstrapSupport.parseLatestUVWheelFromSimpleIndex(html: html, baseURL: baseURL, arch: "arm64")
+        try expect(
+            picked?.url.absoluteString == "https://pypi.tuna.tsinghua.edu.cn/packages/uv-0.6.14-py3-none-macosx_11_0_arm64.whl",
+            "parseLatestUVWheelFromSimpleIndex should select highest stable arch-specific wheel"
+        )
+        try expect(picked?.sha256 == arm64NewSHA, "parseLatestUVWheelFromSimpleIndex should preserve sha256")
+
+        let payload = Data("paperreader-uv-bootstrap-payload".utf8)
+        let expectedHash = SHA256.hash(data: payload).map { String(format: "%02x", $0) }.joined()
+        let tempFile = temporaryDirectory().appendingPathComponent("uv-verify-\(UUID().uuidString).bin")
+        try payload.write(to: tempFile)
+        let matchedDigest = try UVBootstrapSupport.verifySHA256(fileURL: tempFile, expectedHex: expectedHash.uppercased())
+        try expect(
+            matchedDigest,
+            "verifySHA256 should accept matching digest regardless of case"
+        )
+        let mismatchedDigest = try UVBootstrapSupport.verifySHA256(fileURL: tempFile, expectedHex: String(repeating: "0", count: 64))
+        try expect(
+            !mismatchedDigest,
+            "verifySHA256 should reject mismatched digest"
+        )
+
+        // 2. 启动自动安装：仅未就绪时自动触发一次、重复/并发单飞去重、失败静默记录、可取消
+        let engine1 = SmokeAutoInstallPDFTranslationEngine(
+            initialStatus: PDFTranslationEngineStatus(state: .notInstalled, detail: "未安装")
+        )
+        let manager1 = PDFTranslationEngineManager(
+            loadStatusUseCase: LoadPDFTranslationEngineStatusUseCase(engine: engine1),
+            prepareUseCase: PreparePDFTranslationEngineUseCase(engine: engine1),
+            autoInstallEnabled: true
+        )
+        await manager1.ensureInstalledOnLaunchIfNeeded()
+        await manager1.waitForCurrentPreparation()
+        try expect(engine1.prepareCallCount == 1, "Launch should auto-install engine once")
+        try expect(manager1.status?.state == .ready, "Engine status should become ready")
+        await manager1.ensureInstalledOnLaunchIfNeeded()
+        try expect(engine1.prepareCallCount == 1, "Subsequent launch checks must not re-install ready engine")
+
+        let engine2 = SmokeAutoInstallPDFTranslationEngine(
+            initialStatus: PDFTranslationEngineStatus(state: .notInstalled, detail: "未安装"),
+            blockUntilResumed: true
+        )
+        let manager2 = PDFTranslationEngineManager(
+            loadStatusUseCase: LoadPDFTranslationEngineStatusUseCase(engine: engine2),
+            prepareUseCase: PreparePDFTranslationEngineUseCase(engine: engine2),
+            autoInstallEnabled: true
+        )
+        await manager2.ensureInstalledOnLaunchIfNeeded()
+        for _ in 0..<100 where !engine2.hasWaiter {
+            try await Task.sleep(nanoseconds: 5_000_000)
+        }
+        try expect(manager2.isPreparing && manager2.isAutomaticPreparation, "Auto-install should run in background")
+        manager2.startPreparation(userInitiated: true)
+        try expect(!manager2.isAutomaticPreparation && engine2.prepareCallCount == 1, "Manual trigger must join single-flight task")
+        engine2.resumeWaiter()
+        await manager2.waitForCurrentPreparation()
+        try expect(engine2.prepareCallCount == 1 && manager2.status?.state == .ready, "Single-flight preparation should finish ready")
+
+        let engine3 = SmokeAutoInstallPDFTranslationEngine(
+            initialStatus: PDFTranslationEngineStatus(state: .notInstalled, detail: "未安装"),
+            failMessage: "网络不可达"
+        )
+        let manager3 = PDFTranslationEngineManager(
+            loadStatusUseCase: LoadPDFTranslationEngineStatusUseCase(engine: engine3),
+            prepareUseCase: PreparePDFTranslationEngineUseCase(engine: engine3),
+            autoInstallEnabled: true
+        )
+        await manager3.ensureInstalledOnLaunchIfNeeded()
+        await manager3.waitForCurrentPreparation()
+        try expect(!manager3.isPreparing && manager3.lastErrorMessage == "网络不可达", "Background failure should record message silently")
+
+        let engine4 = SmokeAutoInstallPDFTranslationEngine(
+            initialStatus: PDFTranslationEngineStatus(state: .notInstalled, detail: "未安装"),
+            blockUntilResumed: true
+        )
+        let manager4 = PDFTranslationEngineManager(
+            loadStatusUseCase: LoadPDFTranslationEngineStatusUseCase(engine: engine4),
+            prepareUseCase: PreparePDFTranslationEngineUseCase(engine: engine4),
+            autoInstallEnabled: true
+        )
+        manager4.startPreparation(userInitiated: true)
+        for _ in 0..<100 where !engine4.hasWaiter {
+            try await Task.sleep(nanoseconds: 5_000_000)
+        }
+        manager4.cancelPreparation()
+        await manager4.waitForCurrentPreparation()
+        try expect(!manager4.isPreparing && manager4.status?.state == .notInstalled, "Cancel should reset preparing state cleanly")
+
+        print("· uv 自动引导与全文翻译引擎首次启动后台静默安装冒烟检查通过")
+    }
+}
+
+private final class SmokeAutoInstallPDFTranslationEngine: PDFFullTextTranslationEngineProviding, @unchecked Sendable {
+    private let lock = NSLock()
+    private var currentStatus: PDFTranslationEngineStatus
+    private let blockUntilResumed: Bool
+    private let failMessage: String?
+    private var waitContinuation: CheckedContinuation<Void, Error>?
+    private var calls = 0
+
+    init(
+        initialStatus: PDFTranslationEngineStatus,
+        blockUntilResumed: Bool = false,
+        failMessage: String? = nil
+    ) {
+        self.currentStatus = initialStatus
+        self.blockUntilResumed = blockUntilResumed
+        self.failMessage = failMessage
+    }
+
+    var prepareCallCount: Int {
+        lock.withLock { calls }
+    }
+
+    var hasWaiter: Bool {
+        lock.withLock { waitContinuation != nil }
+    }
+
+    func status() async -> PDFTranslationEngineStatus {
+        lock.withLock { currentStatus }
+    }
+
+    func prepare(progress: @escaping @Sendable (Double, String) async -> Void) async throws {
+        lock.withLock { calls += 1 }
+        await progress(0.25, "准备运行时…")
+        if blockUntilResumed {
+            try await withTaskCancellationHandler {
+                try await withCheckedThrowingContinuation { continuation in
+                    let shouldCancelImmediately = lock.withLock { () -> Bool in
+                        if Task.isCancelled {
+                            return true
+                        }
+                        waitContinuation = continuation
+                        return false
+                    }
+                    if shouldCancelImmediately {
+                        continuation.resume(throwing: CancellationError())
+                    }
+                }
+            } onCancel: {
+                let continuation = lock.withLock { () -> CheckedContinuation<Void, Error>? in
+                    let pending = waitContinuation
+                    waitContinuation = nil
+                    return pending
+                }
+                continuation?.resume(throwing: CancellationError())
+            }
+        }
+        if let failMessage {
+            throw AppError.validation(failMessage)
+        }
+        lock.withLock {
+            currentStatus = PDFTranslationEngineStatus(state: .ready, version: "2.8.2", detail: "已就绪")
+        }
+        await progress(1.0, "高质量排版引擎已就绪。")
+    }
+
+    func resumeWaiter() {
+        let continuation = lock.withLock { () -> CheckedContinuation<Void, Error>? in
+            let pending = waitContinuation
+            waitContinuation = nil
+            return pending
+        }
+        continuation?.resume()
+    }
+
+    func translate(
+        _ request: PDFFullTextTranslationRequest,
+        progress: @escaping @Sendable (PDFTranslationProgress) async -> Void
+    ) async throws -> PDFFullTextTranslationArtifacts {
+        throw AppError.validation("not used")
     }
 }

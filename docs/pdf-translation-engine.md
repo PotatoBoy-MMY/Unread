@@ -55,10 +55,11 @@ DocLayout-YOLO 版面分析 + 段落重排 + 字体嵌入
 
 引擎安装在 `~/Library/Application Support/PaperReader/Engines/pdf2zh-venv`，不进入仓库：
 
-1. 优先用 `uv`（`brew install uv`）创建 Python 3.12 虚拟环境，否则退化到系统 `python3.12` + `pip`。
-2. 安装 `requirements.txt`（`pdf2zh-next==2.8.2`、`bitstring<5`）。
-3. 下载版面模型与字体：ModelScope → HF-Mirror → HuggingFace 依次回退，并用 SHA3-256 校验。
-4. 写 `.paperreader-engine-ready` 标记文件，`status()` 据此秒级返回「已就绪」。
+1. **首次启动自动后台静默安装**：主窗口加载后，`PDFTranslationEngineManager` 会检查引擎状态；若尚未就绪且未设置 `PAPERREADER_DISABLE_AUTO_ENGINE_INSTALL=1`，自动在后台静默安装（单飞去重，关闭设置页不中断，安装期间全文翻译自动回退基础排版路径，失败不弹窗打扰用户，在「设置 → 翻译」可查看进度或手动重试）。
+2. **免装 Python / uv 自动引导**：优先复用托管目录 `Engines/bin/uv` 或本机已安装的 `uv` / `python3.12`；若系统完全无 Python/uv，客户端自动下载独立 `uv` 二进制至 `Engines/bin/uv`（主通道 GitHub Releases 附 `.sha256` 校验，失败自动回退清华/阿里云 PyPI Simple 镜像 wheel + `#sha256` 校验），随后通过 `uv venv --python 3.12` 创建虚拟环境（必要时回退 `UV_PYTHON_INSTALL_MIRROR=https://registry.npmmirror.com/-/binary/python-build-standalone`）。
+3. **安装依赖与国内镜像回退**：安装 `requirements.txt`（`pdf2zh-next==2.8.2`、`bitstring<5`），默认源失败时自动依次回退清华与阿里云 PyPI 镜像。
+4. **下载版面模型与字体**：ModelScope → HF-Mirror → HuggingFace 依次回退，并用 SHA3-256 校验。
+5. **写入就绪标记**：全部自检完成后写入 `.paperreader-engine-ready` 标记文件，`status()` 据此秒级返回「已就绪」。
 
 已知上游坑：`bitstring 5.x` 移除了 `BitStream`，不锁版本会在新环境直接 `ImportError`。
 
@@ -94,13 +95,14 @@ DocLayout-YOLO 版面分析 + 段落重排 + 字体嵌入
 
 BabelDOC 与 PDFMathTranslate-next 均为 **AGPL-3.0**。
 
-本仓库与发布产物仅包含协议适配脚本，**不内置、不复制也不分发上游 BabelDOC 二进制或源码**；高质量排版虚拟环境与依赖由用户在应用内按需在本地安装至 `~/Library/Application Support/PaperReader/Engines/pdf2zh-venv`。
+本仓库与发布产物仅包含协议适配脚本，**不内置、不复制也不分发上游 BabelDOC 二进制或源码**；客户端首次启动后会在后台自动引导并在用户本机安装至 `~/Library/Application Support/PaperReader/Engines/pdf2zh-venv`。
 
 ## 9. 排障
 
 | 现象 | 排查 |
 | --- | --- |
-| 设置页显示「未安装」 | 点「安装高质量排版引擎」，确认本机有 `uv` 或 `python3.12` |
+| 设置页显示「未安装」或「安装失败」 | 首次启动自动安装可能因离线中断；联网后在「设置 → 翻译」点「重试安装」或「安装高质量排版引擎」即可（无需手动装 Python / uv） |
+| 希望禁用启动自动安装 | 启动前设置环境变量 `PAPERREADER_DISABLE_AUTO_ENGINE_INSTALL=1` |
 | 显示「需要修复」 | 运行时存在但缺标记文件，重新安装即可 |
 | 翻译报 429 | 谷歌接口限流，改用 LLM 或稍后重试 |
 | 翻译报 401 | Keychain 中的 Key 与「本地 API 与模型」不一致 |

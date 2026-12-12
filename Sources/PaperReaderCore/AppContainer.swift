@@ -118,6 +118,7 @@ public final class AppContainer {
     let toggleMCPServerUseCase: ToggleMCPServerUseCase
     let checkForAppUpdateUseCase: CheckForAppUpdateUseCase
     let performAppUpdateUseCase: PerformAppUpdateUseCase
+    let pdfTranslationEngineManager: PDFTranslationEngineManager
 
     private init(
         runtimeConfiguration: AppRuntimeConfiguration,
@@ -222,7 +223,8 @@ public final class AppContainer {
         deleteMCPServerUseCase: DeleteMCPServerUseCase,
         toggleMCPServerUseCase: ToggleMCPServerUseCase,
         checkForAppUpdateUseCase: CheckForAppUpdateUseCase,
-        performAppUpdateUseCase: PerformAppUpdateUseCase
+        performAppUpdateUseCase: PerformAppUpdateUseCase,
+        pdfTranslationEngineManager: PDFTranslationEngineManager
     ) {
         self.runtimeConfiguration = runtimeConfiguration
         self.themeManager = themeManager
@@ -327,6 +329,7 @@ public final class AppContainer {
         self.toggleMCPServerUseCase = toggleMCPServerUseCase
         self.checkForAppUpdateUseCase = checkForAppUpdateUseCase
         self.performAppUpdateUseCase = performAppUpdateUseCase
+        self.pdfTranslationEngineManager = pdfTranslationEngineManager
     }
 
     public static func makeLive() throws -> AppContainer {
@@ -551,6 +554,10 @@ public final class AppContainer {
         )
         let loadPDFTranslationEngineStatusUseCase = LoadPDFTranslationEngineStatusUseCase(engine: babeldocEngine)
         let preparePDFTranslationEngineUseCase = PreparePDFTranslationEngineUseCase(engine: babeldocEngine)
+        let pdfTranslationEngineManager = PDFTranslationEngineManager(
+            loadStatusUseCase: loadPDFTranslationEngineStatusUseCase,
+            prepareUseCase: preparePDFTranslationEngineUseCase
+        )
         let saveTranslationSettingsUseCase = SaveTranslationSettingsUseCase(
             repository: translationSettingsRepository,
             keychainService: keychainService
@@ -801,11 +808,13 @@ public final class AppContainer {
             ),
             toggleMCPServerUseCase: ToggleMCPServerUseCase(repository: mcpServerRepository, mcpService: mcpService),
             checkForAppUpdateUseCase: checkForAppUpdateUseCase,
-            performAppUpdateUseCase: performAppUpdateUseCase
+            performAppUpdateUseCase: performAppUpdateUseCase,
+            pdfTranslationEngineManager: pdfTranslationEngineManager
         )
     }
 
     public func shutdown() {
+        pdfTranslationEngineManager.shutdown()
         browserConnectorServer?.stop()
         let mcpService = self.mcpService
         Task {

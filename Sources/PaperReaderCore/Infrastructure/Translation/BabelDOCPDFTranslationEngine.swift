@@ -6,9 +6,11 @@
 //  运行：由 TranslatePaperFullTextUseCase 与 PreparePDFTranslationEngineUseCase 调度，在独立子进程中执行 JSON Lines 协议。
 //  输入：PDFFullTextTranslationRequest（源 PDF、目标语言、可选页码范围）及 TranslationSettings（含术语表与模型配置）。
 //  输出：双语对照与纯译文 PDF 产物及实时翻译进度流。
-//  注意事项：支持 Google、Microsoft（国内免 VPN）、OpenAI 兼容接口（含本地无密钥端点）及经由 sidecar 本地协议桥接的 Anthropic / Gemini 原生接口。
+//  注意事项：支持 Google、Microsoft（国内免 VPN）、OpenAI 兼容接口（含本地无密钥端点）及经由 sidecar 本地协议桥接的 Anthropic / Gemini 原生接口；
+//            首次运行若本机缺少 Python/uv，会自动在 Application Support 下引导独立 uv 与 Python 3.12 运行时并支持国内镜像回退。
 //
 
+import CryptoKit
 import Foundation
 import PDFKit
 
@@ -16,7 +18,7 @@ import PDFKit
 ///
 /// 设计约束：
 /// - 引擎以独立 Python 子进程运行，主进程只通过 JSON Lines 协议通信，不链接任何 Python 运行时。
-/// - 运行时安装在 Application Support 下，不写入仓库，也不要求用户手工执行命令。
+/// - 运行时安装在 Application Support 下，不写入仓库，也不要求用户手工安装 Python 或执行命令。
 /// - API Key 通过 0600 权限的任务文件传入，不出现在命令行参数里（避免被 `ps` 读取）。
 public struct BabelDOCPDFTranslationEngine: PDFFullTextTranslationEngineProviding {
     private enum Layout {
@@ -28,16 +30,19 @@ public struct BabelDOCPDFTranslationEngine: PDFFullTextTranslationEngineProvidin
     private let rootDirectory: URL
     private let settingsRepository: TranslationSettingsRepository
     private let keychainService: KeychainService
+    private let urlSession: URLSession
     private var fileManager: FileManager { .default }
 
     public init(
         settingsRepository: TranslationSettingsRepository,
         keychainService: KeychainService,
-        rootDirectory: URL? = nil
+        rootDirectory: URL? = nil,
+        urlSession: URLSession = .shared
     ) {
         self.settingsRepository = settingsRepository
         self.keychainService = keychainService
         self.rootDirectory = rootDirectory ?? Self.defaultRootDirectory(fileManager: .default)
+        self.urlSession = urlSession
     }
 
     private static func defaultRootDirectory(fileManager: FileManager) -> URL {
@@ -117,22 +122,33 @@ public struct BabelDOCPDFTranslationEngine: PDFFullTextTranslationEngineProvidin
             throw AppError.validation("应用包内缺少翻译引擎资源，请重新构建应用。")
         }
         try fileManager.createDirectory(at: rootDirectory, withIntermediateDirectories: true)
+        // 重新准备前先移除旧的就绪标记，避免安装中断后误报为已就绪。
+        try? fileManager.removeItem(at: readyMarkerURL)
 
-        await progress(0.02, "查找 Python 运行时…")
-        let installer = RuntimeInstaller(fileManager: fileManager)
-        let python = try installer.resolveBasePython()
-
-        if !fileManager.isExecutableFile(atPath: pythonURL.path) {
-            await progress(0.08, "创建独立 Python 环境…")
-            try await installer.createVenv(at: venvDirectory, basePython: python)
+        let installer = RuntimeInstaller(fileManager: fileManager, urlSession: urlSession)
+        await progress(0.02, "检查本地 Python / uv 运行时…")
+        let tool = try await installer.resolveOrBootstrapTool(rootDirectory: rootDirectory) { fraction, message in
+            await progress(0.02 + fraction * 0.10, message)
         }
 
-        await progress(0.18, "安装翻译引擎依赖（首次约需数分钟）…")
+        let needsFreshVenv = !(await installer.isPythonExecutableHealthy(pythonURL))
+        if needsFreshVenv {
+            await progress(0.12, "创建独立 Python 3.12 环境…")
+            try await installer.createVenv(
+                at: venvDirectory,
+                rootDirectory: rootDirectory,
+                tool: tool
+            )
+        }
+
+        await progress(0.20, "安装翻译引擎依赖（首次约需数分钟）…")
         try await installer.installRequirements(
             requirementsURL: requirementsURL,
-            venvDirectory: venvDirectory
+            venvDirectory: venvDirectory,
+            rootDirectory: rootDirectory,
+            tool: tool
         ) { fraction, message in
-            await progress(0.18 + fraction * 0.42, message)
+            await progress(0.20 + fraction * 0.40, message)
         }
 
         await progress(0.62, "校验引擎…")
@@ -800,11 +816,215 @@ public struct SidecarEvent: Decodable, Sendable {
     public let pdf2zh_version: String?
 }
 
+// MARK: - uv 引导与校验辅助
+
+/// 独立 `uv` 运行时下载解析、PEP 503 Simple 索引匹配与 SHA-256 校验辅助工具。
+public enum UVBootstrapSupport: Sendable {
+    public struct WheelCandidate: Equatable, Sendable {
+        public let url: URL
+        public let sha256: String
+    }
+
+    public static var currentMacOSArch: String {
+        #if arch(arm64)
+        return "arm64"
+        #else
+        return "x86_64"
+        #endif
+    }
+
+    public static func githubArchiveName(forArch arch: String = currentMacOSArch) -> String {
+        let triple = arch == "arm64" ? "aarch64-apple-darwin" : "x86_64-apple-darwin"
+        return "uv-\(triple).tar.gz"
+    }
+
+    /// 从 `.sha256` 清单文本解析 64 位十六进制 SHA-256 摘要。
+    public static func parseSHA256Text(_ text: String) -> String? {
+        for rawLine in text.split(whereSeparator: \.isNewline) {
+            let trimmed = rawLine.trimmingCharacters(in: .whitespacesAndNewlines)
+            guard !trimmed.isEmpty else { continue }
+            let token = trimmed.split(whereSeparator: \.isWhitespace).first.map(String.init) ?? ""
+            if isValidSHA256Hex(token) {
+                return token.lowercased()
+            }
+        }
+        return nil
+    }
+
+    /// 从 PEP 503 Simple HTML 页面筛选指定 macOS 架构（次选 `universal2`）的最高稳定版 `uv` wheel 及 SHA-256。
+    public static func parseLatestUVWheelFromSimpleIndex(
+        html: String,
+        baseURL: URL,
+        arch: String = currentMacOSArch
+    ) -> WheelCandidate? {
+        guard let hrefRegex = try? NSRegularExpression(
+            pattern: #"href\s*=\s*["']([^"']+)["']"#,
+            options: [.caseInsensitive]
+        ) else {
+            return nil
+        }
+
+        let nsHTML = html as NSString
+        let matches = hrefRegex.matches(in: html, range: NSRange(location: 0, length: nsHTML.length))
+
+        var best: (version: [Int], archPriority: Int, candidate: WheelCandidate)?
+
+        for match in matches {
+            guard match.numberOfRanges > 1 else { continue }
+            let rawHref = nsHTML.substring(with: match.range(at: 1))
+                .replacingOccurrences(of: "&amp;", with: "&")
+            let parts = rawHref.split(separator: "#", maxSplits: 1, omittingEmptySubsequences: false)
+            let pathPart = String(parts[0])
+            guard parts.count == 2,
+                  let sha256 = extractSHA256Fragment(String(parts[1])) else {
+                continue
+            }
+
+            let fileName = URL(string: pathPart, relativeTo: baseURL)?.lastPathComponent
+                ?? (pathPart as NSString).lastPathComponent
+            guard let parsedWheel = parseWheelMeta(fileName: fileName, targetArch: arch),
+                  let resolvedURL = URL(string: pathPart, relativeTo: baseURL)?.absoluteURL else {
+                continue
+            }
+
+            let candidate = WheelCandidate(url: resolvedURL, sha256: sha256)
+            if let currentBest = best {
+                let cmp = compareVersions(parsedWheel.version, currentBest.version)
+                if cmp > 0 || (cmp == 0 && parsedWheel.archPriority > currentBest.archPriority) {
+                    best = (parsedWheel.version, parsedWheel.archPriority, candidate)
+                }
+            } else {
+                best = (parsedWheel.version, parsedWheel.archPriority, candidate)
+            }
+        }
+
+        return best?.candidate
+    }
+
+    /// 流式校验本地文件的 SHA-256 是否与期望十六进制字符串一致。
+    public static func verifySHA256(fileURL: URL, expectedHex: String) throws -> Bool {
+        let normalizedExpected = expectedHex.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        guard isValidSHA256Hex(normalizedExpected) else {
+            return false
+        }
+        let handle = try FileHandle(forReadingFrom: fileURL)
+        defer { try? handle.close() }
+
+        var hasher = SHA256()
+        while true {
+            let chunk = try handle.read(upToCount: 64 * 1024) ?? Data()
+            if chunk.isEmpty {
+                break
+            }
+            hasher.update(data: chunk)
+        }
+        let digestHex = hasher.finalize().map { String(format: "%02x", $0) }.joined()
+        return digestHex == normalizedExpected
+    }
+
+    private static func isValidSHA256Hex(_ value: String) -> Bool {
+        guard value.count == 64 else { return false }
+        return value.unicodeScalars.allSatisfy { scalar in
+            (0x30...0x39).contains(scalar.value)
+                || (0x61...0x66).contains(scalar.value)
+                || (0x41...0x46).contains(scalar.value)
+        }
+    }
+
+    private static func extractSHA256Fragment(_ fragment: String) -> String? {
+        for segment in fragment.split(separator: "&") {
+            let pair = segment.split(separator: "=", maxSplits: 1, omittingEmptySubsequences: false)
+            if pair.count == 2, pair[0].lowercased() == "sha256" {
+                let value = String(pair[1]).trimmingCharacters(in: .whitespacesAndNewlines)
+                if isValidSHA256Hex(value) {
+                    return value.lowercased()
+                }
+            }
+        }
+        return nil
+    }
+
+    private static func parseWheelMeta(
+        fileName: String,
+        targetArch: String
+    ) -> (version: [Int], archPriority: Int)? {
+        guard fileName.hasPrefix("uv-"), fileName.hasSuffix(".whl") else {
+            return nil
+        }
+        let stem = String(fileName.dropLast(4))
+        let components = stem.split(separator: "-")
+        // 标准 wheel 文件名格式: uv-<version>-py3-none-macosx_<major>_<minor>_<arch>
+        guard components.count >= 5,
+              components[2] == "py3",
+              components[3] == "none" else {
+            return nil
+        }
+
+        let platform = String(components[4])
+        guard platform.hasPrefix("macosx_") else {
+            return nil
+        }
+
+        let archPriority: Int
+        if platform.hasSuffix("_\(targetArch)") {
+            archPriority = 2
+        } else if platform.hasSuffix("_universal2") {
+            archPriority = 1
+        } else {
+            return nil
+        }
+
+        let versionText = String(components[1])
+        let versionTokens = versionText.split(separator: ".")
+        guard !versionTokens.isEmpty else { return nil }
+
+        var numericParts: [Int] = []
+        for token in versionTokens {
+            // 仅接受稳定版本数字分段，跳过 alpha/beta/rc/dev 预发布包
+            guard let num = Int(token) else {
+                return nil
+            }
+            numericParts.append(num)
+        }
+        return (numericParts, archPriority)
+    }
+
+    private static func compareVersions(_ lhs: [Int], _ rhs: [Int]) -> Int {
+        let count = max(lhs.count, rhs.count)
+        for idx in 0..<count {
+            let a = idx < lhs.count ? lhs[idx] : 0
+            let b = idx < rhs.count ? rhs[idx] : 0
+            if a != b {
+                return a < b ? -1 : 1
+            }
+        }
+        return 0
+    }
+}
+
 // MARK: - 运行时安装
 
-/// 负责创建 Python 虚拟环境并安装依赖。优先使用 uv（快），退化到系统 python3.12 + pip。
+/// 负责查找或免前置自动引导 `uv` 与 Python 3.12 运行时并安装依赖（支持国内镜像回退）。
 struct RuntimeInstaller {
+    enum ResolvedRuntimeTool: Sendable {
+        case uv(URL)
+        case python(URL)
+    }
+
     let fileManager: FileManager
+    let urlSession: URLSession
+
+    init(fileManager: FileManager, urlSession: URLSession = .shared) {
+        self.fileManager = fileManager
+        self.urlSession = urlSession
+    }
+
+    private static let maxBootstrapDownloadBytes = 100 * 1024 * 1024
+    private static let pythonInstallMirrorURL = "https://registry.npmmirror.com/-/binary/python-build-standalone"
+    private static let pypiMirrorURLs = [
+        "https://pypi.tuna.tsinghua.edu.cn/simple",
+        "https://mirrors.aliyun.com/pypi/simple"
+    ]
 
     private static let uvCandidates = [
         "/opt/homebrew/bin/uv",
@@ -816,35 +1036,117 @@ struct RuntimeInstaller {
     private static let pythonCandidates = [
         "/opt/homebrew/bin/python3.12",
         "/usr/local/bin/python3.12",
+        "\(NSHomeDirectory())/.local/bin/python3.12",
+        "/Library/Frameworks/Python.framework/Versions/3.12/bin/python3.12",
         "/opt/homebrew/bin/python3.13",
-        "/usr/local/bin/python3.13"
+        "/usr/local/bin/python3.13",
+        "/Library/Frameworks/Python.framework/Versions/3.13/bin/python3.13"
     ]
 
-    func resolveBasePython() throws -> URL {
-        if let uv = Self.uvCandidates.first(where: { fileManager.isExecutableFile(atPath: $0) }) {
-            // uv 自带解释器管理，交给它挑选 3.12。
-            return URL(fileURLWithPath: uv)
-        }
-        if let python = Self.pythonCandidates.first(where: { fileManager.isExecutableFile(atPath: $0) }) {
-            return URL(fileURLWithPath: python)
-        }
-        throw AppError.validation(
-            "未找到可用的 Python 3.12/3.13。请先安装 uv（推荐，`brew install uv`）或 python@3.12 后重试。"
-        )
+    private static func managedUVURL(rootDirectory: URL) -> URL {
+        rootDirectory
+            .appendingPathComponent("bin", isDirectory: true)
+            .appendingPathComponent("uv", isDirectory: false)
     }
 
-    func createVenv(at directory: URL, basePython: URL) async throws {
-        if basePython.lastPathComponent == "uv" {
+    private static func managedPythonInstallDir(rootDirectory: URL) -> URL {
+        rootDirectory.appendingPathComponent("python", isDirectory: true)
+    }
+
+    private static func managedUVCacheDir(rootDirectory: URL) -> URL {
+        rootDirectory.appendingPathComponent("uv-cache", isDirectory: true)
+    }
+
+    private static func uvEnvironment(
+        rootDirectory: URL,
+        pythonInstallMirror: String? = nil
+    ) -> [String: String] {
+        var env = ProcessInfo.processInfo.environment
+        env["UV_PYTHON_INSTALL_DIR"] = managedPythonInstallDir(rootDirectory: rootDirectory).path
+        env["UV_CACHE_DIR"] = managedUVCacheDir(rootDirectory: rootDirectory).path
+        if let pythonInstallMirror {
+            env["UV_PYTHON_INSTALL_MIRROR"] = pythonInstallMirror
+        }
+        return env
+    }
+
+    func resolveOrBootstrapTool(
+        rootDirectory: URL,
+        progress: @escaping @Sendable (Double, String) async -> Void
+    ) async throws -> ResolvedRuntimeTool {
+        let managedUV = Self.managedUVURL(rootDirectory: rootDirectory)
+        if fileManager.isExecutableFile(atPath: managedUV.path) {
+            return .uv(managedUV)
+        }
+        if let systemUV = Self.uvCandidates.first(where: { fileManager.isExecutableFile(atPath: $0) }) {
+            return .uv(URL(fileURLWithPath: systemUV))
+        }
+        if let systemPython = Self.pythonCandidates.first(where: { fileManager.isExecutableFile(atPath: $0) }) {
+            return .python(URL(fileURLWithPath: systemPython))
+        }
+
+        try await bootstrapUV(into: managedUV, progress: progress)
+        return .uv(managedUV)
+    }
+
+    func isPythonExecutableHealthy(_ pythonURL: URL) async -> Bool {
+        guard fileManager.isExecutableFile(atPath: pythonURL.path) else {
+            return false
+        }
+        do {
             let result = try await runProcess(
-                executable: basePython,
-                arguments: ["venv", "--python", "3.12", directory.path]
+                executable: pythonURL,
+                arguments: ["--version"]
             )
-            guard result.exitCode == 0 else {
-                throw AppError.validation("创建 Python 环境失败：\(result.summary)")
+            return result.exitCode == 0
+        } catch {
+            return false
+        }
+    }
+
+    func createVenv(
+        at directory: URL,
+        rootDirectory: URL,
+        tool: ResolvedRuntimeTool
+    ) async throws {
+        try fileManager.createDirectory(at: Self.managedPythonInstallDir(rootDirectory: rootDirectory), withIntermediateDirectories: true)
+        try fileManager.createDirectory(at: Self.managedUVCacheDir(rootDirectory: rootDirectory), withIntermediateDirectories: true)
+
+        switch tool {
+        case .uv(let uvURL):
+            let primary = try await runProcess(
+                executable: uvURL,
+                arguments: ["venv", "--python", "3.12", "--clear", directory.path],
+                environment: Self.uvEnvironment(rootDirectory: rootDirectory)
+            )
+            if primary.exitCode == 0 {
+                return
             }
-        } else {
+
+            let envMirror = ProcessInfo.processInfo.environment["UV_PYTHON_INSTALL_MIRROR"]?
+                .trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+            if envMirror.isEmpty {
+                let fallback = try await runProcess(
+                    executable: uvURL,
+                    arguments: ["venv", "--python", "3.12", "--clear", directory.path],
+                    environment: Self.uvEnvironment(
+                        rootDirectory: rootDirectory,
+                        pythonInstallMirror: Self.pythonInstallMirrorURL
+                    )
+                )
+                if fallback.exitCode == 0 {
+                    return
+                }
+                throw AppError.validation("创建 Python 环境失败：\(fallback.summary)")
+            }
+            throw AppError.validation("创建 Python 环境失败：\(primary.summary)")
+
+        case .python(let pythonURL):
+            if fileManager.fileExists(atPath: directory.path) {
+                try? fileManager.removeItem(at: directory)
+            }
             let result = try await runProcess(
-                executable: basePython,
+                executable: pythonURL,
                 arguments: ["-m", "venv", directory.path]
             )
             guard result.exitCode == 0 else {
@@ -856,40 +1158,309 @@ struct RuntimeInstaller {
     func installRequirements(
         requirementsURL: URL,
         venvDirectory: URL,
+        rootDirectory: URL,
+        tool: ResolvedRuntimeTool,
         progress: @escaping @Sendable (Double, String) async -> Void
     ) async throws {
         let venvPython = venvDirectory.appendingPathComponent("bin/python")
-        let uv = Self.uvCandidates.first { fileManager.isExecutableFile(atPath: $0) }
-
         await progress(0.05, "准备安装依赖…")
-        let result: ProcessResult
-        if let uv {
-            result = try await runProcess(
-                executable: URL(fileURLWithPath: uv),
-                arguments: [
-                    "pip", "install",
-                    "--python", venvPython.path,
-                    "-r", requirementsURL.path
-                ]
-            )
-        } else {
-            let pip = venvDirectory.appendingPathComponent("bin/pip")
-            result = try await runProcess(
-                executable: pip,
-                arguments: ["install", "-r", requirementsURL.path]
-            )
+
+        let executable: URL
+        let environment: [String: String]?
+        let makeArguments: (_ mirror: String?) -> [String]
+
+        switch tool {
+        case .uv(let uvURL):
+            executable = uvURL
+            environment = Self.uvEnvironment(rootDirectory: rootDirectory)
+            makeArguments = { mirror in
+                var args = ["pip", "install", "--python", venvPython.path]
+                if let mirror {
+                    args.append(contentsOf: ["--default-index", mirror])
+                }
+                args.append(contentsOf: ["-r", requirementsURL.path])
+                return args
+            }
+        case .python:
+            executable = venvDirectory.appendingPathComponent("bin/pip")
+            environment = nil
+            makeArguments = { mirror in
+                var args = ["install"]
+                if let mirror {
+                    args.append(contentsOf: ["-i", mirror])
+                }
+                args.append(contentsOf: ["-r", requirementsURL.path])
+                return args
+            }
         }
-        guard result.exitCode == 0 else {
-            throw AppError.validation("安装翻译引擎依赖失败：\(result.summary)")
+
+        var lastResult = try await runProcess(
+            executable: executable,
+            arguments: makeArguments(nil),
+            environment: environment
+        )
+        if lastResult.exitCode != 0 && !hasExplicitPyPIIndexInEnvironment() {
+            for (index, mirror) in Self.pypiMirrorURLs.enumerated() {
+                try Task.checkCancellation()
+                await progress(0.25 + Double(index) * 0.25, "正在切换国内镜像安装依赖…")
+                lastResult = try await runProcess(
+                    executable: executable,
+                    arguments: makeArguments(mirror),
+                    environment: environment
+                )
+                if lastResult.exitCode == 0 {
+                    break
+                }
+            }
+        }
+
+        guard lastResult.exitCode == 0 else {
+            throw AppError.validation("安装翻译引擎依赖失败：\(lastResult.summary)")
         }
         await progress(1.0, "依赖安装完成")
     }
 
-    private func runProcess(executable: URL, arguments: [String]) async throws -> ProcessResult {
+    private func hasExplicitPyPIIndexInEnvironment() -> Bool {
+        let env = ProcessInfo.processInfo.environment
+        for key in ["UV_DEFAULT_INDEX", "UV_INDEX_URL", "PIP_INDEX_URL"] {
+            if let value = env[key]?.trimmingCharacters(in: .whitespacesAndNewlines), !value.isEmpty {
+                return true
+            }
+        }
+        return false
+    }
+
+    // MARK: - 免装 Python/uv 自动引导
+
+    private func bootstrapUV(
+        into destinationURL: URL,
+        progress: @escaping @Sendable (Double, String) async -> Void
+    ) async throws {
+        try Task.checkCancellation()
+        await progress(0.15, "正在获取独立运行时工具 uv…")
+
+        let binDirectory = destinationURL.deletingLastPathComponent()
+        try fileManager.createDirectory(at: binDirectory, withIntermediateDirectories: true)
+
+        let tempDirectory = fileManager.temporaryDirectory
+            .appendingPathComponent("paperreader-uv-bootstrap-\(UUID().uuidString)", isDirectory: true)
+        try fileManager.createDirectory(at: tempDirectory, withIntermediateDirectories: true)
+        defer { try? fileManager.removeItem(at: tempDirectory) }
+
+        if let overrideRaw = ProcessInfo.processInfo.environment["PAPERREADER_UV_DOWNLOAD_URL"]?
+            .trimmingCharacters(in: .whitespacesAndNewlines),
+           !overrideRaw.isEmpty,
+           let overrideURL = URL(string: overrideRaw) {
+            let expectedSHA = ProcessInfo.processInfo.environment["PAPERREADER_UV_DOWNLOAD_SHA256"]?
+                .trimmingCharacters(in: .whitespacesAndNewlines)
+            try await installUVFromRemoteArtifact(
+                url: overrideURL,
+                expectedSHA256: expectedSHA?.isEmpty == false ? expectedSHA : nil,
+                tempDirectory: tempDirectory,
+                destinationURL: destinationURL
+            )
+            await progress(1.0, "运行时工具 uv 就绪")
+            return
+        }
+
+        var attemptErrors: [String] = []
+
+        // 1. 主通道：官方 GitHub Releases（附带 .sha256 校验）
+        do {
+            let archiveName = UVBootstrapSupport.githubArchiveName()
+            let archiveURL = URL(string: "https://github.com/astral-sh/uv/releases/latest/download/\(archiveName)")!
+            let checksumURL = URL(string: "https://github.com/astral-sh/uv/releases/latest/download/\(archiveName).sha256")!
+            let checksumData = try await fetchData(from: checksumURL, timeout: 25)
+            guard let checksumText = String(data: checksumData, encoding: .utf8),
+                  let expectedSHA = UVBootstrapSupport.parseSHA256Text(checksumText) else {
+                throw AppError.validation("无法解析 uv 校验摘要。")
+            }
+            await progress(0.45, "正在下载独立运行时工具 uv…")
+            try await installUVFromRemoteArtifact(
+                url: archiveURL,
+                expectedSHA256: expectedSHA,
+                tempDirectory: tempDirectory,
+                destinationURL: destinationURL
+            )
+            await progress(1.0, "运行时工具 uv 就绪")
+            return
+        } catch is CancellationError {
+            throw CancellationError()
+        } catch {
+            attemptErrors.append("GitHub: \(error.localizedDescription)")
+        }
+
+        // 2. 兜底通道：国内 PyPI Simple 镜像（从 wheel 链接提取 #sha256 校验）
+        for mirrorURLString in Self.pypiMirrorURLs {
+            try Task.checkCancellation()
+            guard let indexURL = URL(string: "\(mirrorURLString)/uv/") else { continue }
+            do {
+                await progress(0.65, "正在从国内镜像获取 uv…")
+                let indexData = try await fetchData(from: indexURL, timeout: 30)
+                guard let html = String(data: indexData, encoding: .utf8),
+                      let wheel = UVBootstrapSupport.parseLatestUVWheelFromSimpleIndex(
+                        html: html,
+                        baseURL: indexURL
+                      ) else {
+                    throw AppError.validation("镜像索引中未找到适配当前 Mac 架构的 uv 安装包。")
+                }
+                try await installUVFromRemoteArtifact(
+                    url: wheel.url,
+                    expectedSHA256: wheel.sha256,
+                    tempDirectory: tempDirectory,
+                    destinationURL: destinationURL
+                )
+                await progress(1.0, "运行时工具 uv 就绪")
+                return
+            } catch is CancellationError {
+                throw CancellationError()
+            } catch {
+                attemptErrors.append("\(indexURL.host ?? mirrorURLString): \(error.localizedDescription)")
+            }
+        }
+
+        throw AppError.validation(
+            "无法自动获取翻译引擎引导工具 uv（\(attemptErrors.joined(separator: "；"))）。请检查网络连接后重试。"
+        )
+    }
+
+    private func installUVFromRemoteArtifact(
+        url: URL,
+        expectedSHA256: String?,
+        tempDirectory: URL,
+        destinationURL: URL
+    ) async throws {
+        let downloaded = try await downloadBootstrapArtifact(
+            from: url,
+            into: tempDirectory,
+            expectedSHA256: expectedSHA256
+        )
+        let extracted = try await extractUVBinary(from: downloaded, tempDirectory: tempDirectory)
+        try await installVerifiedUVBinary(extracted, to: destinationURL)
+    }
+
+    private func fetchData(from url: URL, timeout: TimeInterval) async throws -> Data {
+        try Task.checkCancellation()
+        var request = URLRequest(url: url)
+        request.httpMethod = "GET"
+        request.timeoutInterval = timeout
+        request.cachePolicy = .reloadIgnoringLocalCacheData
+        request.setValue(AppBranding.userAgent, forHTTPHeaderField: "User-Agent")
+
+        let (data, response) = try await urlSession.data(for: request)
+        try Task.checkCancellation()
+        guard let http = response as? HTTPURLResponse else {
+            throw AppError.validation("下载 \(url.lastPathComponent) 失败：未收到有效 HTTP 响应。")
+        }
+        guard (200..<300).contains(http.statusCode) else {
+            throw AppError.validation("下载 \(url.lastPathComponent) 失败（HTTP \(http.statusCode)）。")
+        }
+        guard data.count <= Self.maxBootstrapDownloadBytes else {
+            throw AppError.validation("下载文件 \(url.lastPathComponent) 超出体积限制。")
+        }
+        return data
+    }
+
+    private func downloadBootstrapArtifact(
+        from url: URL,
+        into tempDirectory: URL,
+        expectedSHA256: String?
+    ) async throws -> URL {
+        let data = try await fetchData(from: url, timeout: 120)
+        let fileName = url.lastPathComponent.isEmpty ? "uv-artifact" : url.lastPathComponent
+        let fileURL = tempDirectory.appendingPathComponent(fileName, isDirectory: false)
+        try data.write(to: fileURL, options: .atomic)
+
+        if let expectedSHA256 {
+            let valid = try UVBootstrapSupport.verifySHA256(fileURL: fileURL, expectedHex: expectedSHA256)
+            guard valid else {
+                throw AppError.validation("\(fileName) SHA-256 校验失败。")
+            }
+        }
+        return fileURL
+    }
+
+    private func extractUVBinary(from artifactURL: URL, tempDirectory: URL) async throws -> URL {
+        let extractDir = tempDirectory.appendingPathComponent("extract-\(UUID().uuidString)", isDirectory: true)
+        try fileManager.createDirectory(at: extractDir, withIntermediateDirectories: true)
+
+        let lowerName = artifactURL.lastPathComponent.lowercased()
+        if lowerName.hasSuffix(".tar.gz") || lowerName.hasSuffix(".tgz") {
+            let result = try await runProcess(
+                executable: URL(fileURLWithPath: "/usr/bin/tar"),
+                arguments: ["-xzf", artifactURL.path, "-C", extractDir.path]
+            )
+            guard result.exitCode == 0 else {
+                throw AppError.validation("解压 uv 归档失败：\(result.summary)")
+            }
+            return try locateUVBinary(in: extractDir)
+        } else if lowerName.hasSuffix(".whl") || lowerName.hasSuffix(".zip") {
+            let result = try await runProcess(
+                executable: URL(fileURLWithPath: "/usr/bin/unzip"),
+                arguments: ["-q", "-o", artifactURL.path, "-d", extractDir.path]
+            )
+            guard result.exitCode == 0 else {
+                throw AppError.validation("解压 uv wheel 失败：\(result.summary)")
+            }
+            return try locateUVBinary(in: extractDir)
+        } else {
+            return artifactURL
+        }
+    }
+
+    private func locateUVBinary(in directory: URL) throws -> URL {
+        guard let enumerator = fileManager.enumerator(
+            at: directory,
+            includingPropertiesForKeys: [.isRegularFileKey],
+            options: [.skipsHiddenFiles]
+        ) else {
+            throw AppError.validation("无法遍历 uv 解压目录。")
+        }
+        while let entry = enumerator.nextObject() as? URL {
+            if entry.lastPathComponent == "uv" {
+                let values = try? entry.resourceValues(forKeys: [.isRegularFileKey])
+                if values?.isRegularFile == true {
+                    return entry
+                }
+            }
+        }
+        throw AppError.validation("下载的归档中未找到 uv 可执行文件。")
+    }
+
+    private func installVerifiedUVBinary(_ sourceURL: URL, to destinationURL: URL) async throws {
+        let stagingURL = destinationURL
+            .deletingLastPathComponent()
+            .appendingPathComponent(".uv.tmp-\(UUID().uuidString)", isDirectory: false)
+        try? fileManager.removeItem(at: stagingURL)
+        try fileManager.copyItem(at: sourceURL, to: stagingURL)
+        try fileManager.setAttributes([.posixPermissions: 0o755], ofItemAtPath: stagingURL.path)
+
+        let check = try await runProcess(executable: stagingURL, arguments: ["--version"])
+        guard check.exitCode == 0 else {
+            try? fileManager.removeItem(at: stagingURL)
+            throw AppError.validation("uv 自检失败：\(check.summary)")
+        }
+
+        if fileManager.fileExists(atPath: destinationURL.path) {
+            _ = try fileManager.replaceItemAt(destinationURL, withItemAt: stagingURL)
+        } else {
+            try fileManager.moveItem(at: stagingURL, to: destinationURL)
+        }
+        try fileManager.setAttributes([.posixPermissions: 0o755], ofItemAtPath: destinationURL.path)
+    }
+
+    private func runProcess(
+        executable: URL,
+        arguments: [String],
+        environment: [String: String]? = nil
+    ) async throws -> ProcessResult {
         try Task.checkCancellation()
         let process = Process()
         process.executableURL = executable
         process.arguments = arguments
+        if let environment {
+            process.environment = environment
+        }
         let stdout = Pipe()
         let stderr = Pipe()
         process.standardOutput = stdout

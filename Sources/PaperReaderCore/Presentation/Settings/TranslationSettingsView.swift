@@ -28,7 +28,8 @@ struct TranslationSettingsView: View {
             testModelConnectionUseCase: container.testModelConnectionUseCase,
             testMicrosoftTranslationUseCase: container.testMicrosoftTranslationUseCase,
             translateSelectionUseCase: container.translateSelectionUseCase,
-            testGoogleTranslationUseCase: container.testGoogleTranslationUseCase
+            testGoogleTranslationUseCase: container.testGoogleTranslationUseCase,
+            engineManager: container.pdfTranslationEngineManager
         ))
     }
 
@@ -403,7 +404,11 @@ struct TranslationSettingsView: View {
                         }
                         .buttonStyle(PaperGlassButtonStyle(.ghost, compact: true))
                     } else {
-                        Button(viewModel.engineStatus?.isReady == true ? "重新安装引擎" : "安装高质量排版引擎") {
+                        Button(
+                            viewModel.engineStatus?.isReady == true
+                                ? "重新安装引擎"
+                                : (viewModel.engineLastErrorMessage != nil ? "重试安装" : "安装高质量排版引擎")
+                        ) {
                             viewModel.prepareEngine()
                         }
                         .buttonStyle(PaperGlassButtonStyle(.secondary, compact: true))
@@ -420,6 +425,14 @@ struct TranslationSettingsView: View {
                             .font(.caption.monospacedDigit())
                             .foregroundStyle(tokens.textSecondary)
                     }
+                } else if viewModel.engineStatus?.isReady != true,
+                          let errorDetail = viewModel.engineLastErrorMessage {
+                    PaperDivider(tokens: tokens, strength: .subtle)
+
+                    Label(errorDetail, systemImage: "exclamationmark.triangle")
+                        .font(.caption)
+                        .foregroundStyle(tokens.warning)
+                        .textSelection(.enabled)
                 }
             }
         }
@@ -428,12 +441,18 @@ struct TranslationSettingsView: View {
     private func engineBadge(tokens: ThemeTokens) -> some View {
         let status = viewModel.engineStatus
         let display: (text: String, tint: Color?) = {
+            if viewModel.isPreparingEngine {
+                return ("安装中", tokens.accent)
+            }
             switch status?.state {
             case .ready:
                 return (status?.version.map { "已就绪 · \($0)" } ?? "已就绪", tokens.success)
             case .broken:
                 return ("需要修复", tokens.warning)
             case .notInstalled, .none:
+                if viewModel.engineLastErrorMessage != nil {
+                    return ("安装失败", tokens.warning)
+                }
                 return ("未安装", nil)
             }
         }()

@@ -9,6 +9,7 @@
 //  注意事项：翻译 API 密钥与聊天模型密钥分槽存储，测试连接优先读取当前未保存输入。
 //
 
+import Combine
 import Foundation
 
 @MainActor
@@ -47,6 +48,7 @@ final class TranslationSettingsViewModel: ObservableObject {
     @Published private(set) var isPreparingEngine = false
     @Published private(set) var enginePreparationProgress: Double = 0
     @Published private(set) var enginePreparationMessage: String?
+    @Published private(set) var engineLastErrorMessage: String?
 
     private let loadTranslationSettingsUseCase: LoadTranslationSettingsUseCase
     private let saveTranslationSettingsUseCase: SaveTranslationSettingsUseCase
@@ -57,6 +59,8 @@ final class TranslationSettingsViewModel: ObservableObject {
     private let testMicrosoftTranslationUseCase: TestMicrosoftTranslationUseCase?
     private let testGoogleTranslationUseCase: TestGoogleTranslationUseCase?
     private let translateSelectionUseCase: TranslateSelectionUseCase?
+    private let engineManager: PDFTranslationEngineManager?
+    private var cancellables: Set<AnyCancellable> = []
     private var prepareTask: Task<Void, Never>?
     private var activePrepareToken: UUID?
 
@@ -69,7 +73,8 @@ final class TranslationSettingsViewModel: ObservableObject {
         testModelConnectionUseCase: TestModelConnectionUseCase? = nil,
         testMicrosoftTranslationUseCase: TestMicrosoftTranslationUseCase? = nil,
         translateSelectionUseCase: TranslateSelectionUseCase? = nil,
-        testGoogleTranslationUseCase: TestGoogleTranslationUseCase? = nil
+        testGoogleTranslationUseCase: TestGoogleTranslationUseCase? = nil,
+        engineManager: PDFTranslationEngineManager? = nil
     ) {
         self.loadTranslationSettingsUseCase = loadTranslationSettingsUseCase
         self.saveTranslationSettingsUseCase = saveTranslationSettingsUseCase
@@ -80,6 +85,45 @@ final class TranslationSettingsViewModel: ObservableObject {
         self.testMicrosoftTranslationUseCase = testMicrosoftTranslationUseCase
         self.translateSelectionUseCase = translateSelectionUseCase
         self.testGoogleTranslationUseCase = testGoogleTranslationUseCase
+        self.engineManager = engineManager
+
+        if let engineManager {
+            self.engineStatus = engineManager.status
+            self.isPreparingEngine = engineManager.isPreparing
+            self.enginePreparationProgress = engineManager.preparationProgress
+            self.enginePreparationMessage = engineManager.preparationMessage
+            self.engineLastErrorMessage = engineManager.lastErrorMessage
+            bindEngineManager(engineManager)
+        }
+    }
+
+    private func bindEngineManager(_ manager: PDFTranslationEngineManager) {
+        manager.$status
+            .dropFirst()
+            .sink { [weak self] in self?.engineStatus = $0 }
+            .store(in: &cancellables)
+        manager.$isPreparing
+            .dropFirst()
+            .sink { [weak self] in self?.isPreparingEngine = $0 }
+            .store(in: &cancellables)
+        manager.$preparationProgress
+            .dropFirst()
+            .sink { [weak self] in self?.enginePreparationProgress = $0 }
+            .store(in: &cancellables)
+        manager.$preparationMessage
+            .dropFirst()
+            .sink { [weak self] in self?.enginePreparationMessage = $0 }
+            .store(in: &cancellables)
+        manager.$lastErrorMessage
+            .dropFirst()
+            .sink { [weak self] message in
+                guard let self else { return }
+                self.engineLastErrorMessage = message
+                if let message, !manager.isAutomaticPreparation {
+                    self.errorMessage = message
+                }
+            }
+            .store(in: &cancellables)
     }
 
     deinit {
@@ -110,7 +154,12 @@ final class TranslationSettingsViewModel: ObservableObject {
             errorMessage = error.localizedDescription
         }
 
-        engineStatus = await loadEngineStatusUseCase.execute()
+        if let engineManager {
+            await engineManager.refreshStatus()
+            engineStatus = engineManager.status
+        } else {
+            engineStatus = await loadEngineStatusUseCase.execute()
+        }
         await loadModelProfileCandidates()
     }
 
@@ -144,10 +193,15 @@ final class TranslationSettingsViewModel: ObservableObject {
     }
 
     func prepareEngine() {
+        if let engineManager {
+            engineManager.startPreparation(userInitiated: true)
+            return
+        }
         guard !isPreparingEngine else { return }
         let token = UUID()
         activePrepareToken = token
         isPreparingEngine = true
+        engineLastErrorMessage = nil
         enginePreparationProgress = 0
         enginePreparationMessage = "准备中…"
         prepareTask = Task { [weak self, prepareEngineUseCase, loadEngineStatusUseCase] in
@@ -195,6 +249,10 @@ final class TranslationSettingsViewModel: ObservableObject {
     }
 
     func cancelEnginePreparation() {
+        if let engineManager {
+            engineManager.cancelPreparation()
+            return
+        }
         activePrepareToken = nil
         prepareTask?.cancel()
         prepareTask = nil

@@ -108,6 +108,9 @@ public struct RootView: View {
                 }
             }
             await folderTreeViewModel.load()
+            Task {
+                await container.pdfTranslationEngineManager.ensureInstalledOnLaunchIfNeeded()
+            }
             await updateViewModel.checkForUpdates(userInitiated: false)
         }
         .alert(
