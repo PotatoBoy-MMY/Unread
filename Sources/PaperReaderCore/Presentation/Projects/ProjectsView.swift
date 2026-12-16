@@ -50,15 +50,9 @@ struct ProjectsView: View {
                 await viewModel.load()
             }
         }
-        .alert("操作失败", isPresented: errorBinding) {
-            Button("确定", role: .cancel) {}
-        } message: {
-            Text(viewModel.errorMessage ?? "")
-        }
+        .paperErrorAlert("操作失败", message: viewModel.errorMessage ?? "", isPresented: errorBinding)
         .sheet(isPresented: editingBinding) {
             editProjectSheet(tokens: tokens)
-                .frame(width: 460)
-                .padding(20)
         }
         .destructiveConfirm(
             "删除项目",
@@ -254,20 +248,65 @@ struct ProjectsView: View {
     }
 
     private func editProjectSheet(tokens: ThemeTokens) -> some View {
-        VStack(alignment: .leading, spacing: 14) {
-            Text("编辑项目")
-                .font(.headline)
-                .foregroundStyle(tokens.textPrimary)
-            TextField("项目名称", text: $viewModel.editingProjectName)
-                .textFieldStyle(.roundedBorder)
-            TextField("描述", text: $viewModel.editingProjectDescription, axis: .vertical)
-                .textFieldStyle(.roundedBorder)
-                .lineLimit(3...5)
-            HStack {
+        VStack(alignment: .leading, spacing: PaperSpacing.lg) {
+            HStack(spacing: PaperSpacing.md) {
+                Image(systemName: "square.and.pencil")
+                    .font(.system(size: 14, weight: .semibold))
+                    .foregroundStyle(tokens.textPrimary)
+                    .frame(width: 32, height: 32)
+                    .background(tokens.accentSoft.opacity(0.48), in: Circle())
+                    .overlay {
+                        LiquidGlassRimStroke(shape: Circle(), base: tokens.borderDefault)
+                    }
+                    .accessibilityHidden(true)
+
+                Text("编辑项目")
+                    .font(.headline)
+                    .foregroundStyle(tokens.textPrimary)
+
+                Spacer()
+            }
+
+            PaperCard(tokens: tokens, padding: PaperSpacing.md) {
+                VStack(alignment: .leading, spacing: PaperSpacing.md) {
+                    VStack(alignment: .leading, spacing: 6) {
+                        Text("项目名称")
+                            .font(.caption.weight(.medium))
+                            .foregroundStyle(tokens.textSecondary)
+                        PaperTextFieldSurface(tokens: tokens) {
+                            PaperPasteableTextField("项目名称", text: $viewModel.editingProjectName, autoFocus: true)
+                        }
+                    }
+
+                    VStack(alignment: .leading, spacing: 6) {
+                        Text("描述")
+                            .font(.caption.weight(.medium))
+                            .foregroundStyle(tokens.textSecondary)
+                        TextEditor(text: $viewModel.editingProjectDescription)
+                            .font(.body)
+                            .scrollContentBackground(.hidden)
+                            .padding(6)
+                            .frame(height: 88)
+                            .background(
+                                tokens.backgroundSecondary.opacity(0.6),
+                                in: RoundedRectangle(cornerRadius: PaperRadius.sm, style: .continuous)
+                            )
+                            .overlay {
+                                RoundedRectangle(cornerRadius: PaperRadius.sm, style: .continuous)
+                                    .strokeBorder(tokens.borderDefault, lineWidth: 1)
+                            }
+                    }
+                }
+            }
+
+            HStack(spacing: PaperSpacing.sm) {
                 Spacer()
                 Button("取消") {
                     viewModel.cancelEditing()
                 }
+                .buttonStyle(PaperGlassButtonStyle(.secondary))
+                .keyboardShortcut(.cancelAction)
+
                 Button("保存") {
                     Task {
                         await viewModel.saveEditing()
@@ -277,9 +316,12 @@ struct ProjectsView: View {
                     viewModel.isSavingEdit
                         || viewModel.editingProjectName.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
                 )
-                .buttonStyle(PaperGlassButtonStyle(.primary, compact: true))
+                .buttonStyle(PaperGlassButtonStyle(.primary))
             }
         }
+        .padding(22)
+        .frame(width: 460)
+        .background(tokens.backgroundPrimary)
     }
 
     private var errorBinding: Binding<Bool> {

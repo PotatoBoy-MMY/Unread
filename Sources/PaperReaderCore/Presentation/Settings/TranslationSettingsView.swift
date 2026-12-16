@@ -60,11 +60,7 @@ struct TranslationSettingsView: View {
         .task {
             await viewModel.load()
         }
-        .alert("操作失败", isPresented: errorBinding) {
-            Button("确定", role: .cancel) {}
-        } message: {
-            Text(viewModel.errorMessage ?? "")
-        }
+        .paperErrorAlert("操作失败", message: viewModel.errorMessage ?? "", isPresented: errorBinding)
     }
 
     private func content(tokens: ThemeTokens) -> some View {
@@ -239,6 +235,31 @@ struct TranslationSettingsView: View {
                                             Label(kind.displayName, systemImage: "checkmark")
                                         } else {
                                             Text(kind.displayName)
+                                        }
+                                    }
+                                }
+                            }
+                        }
+
+                        if viewModel.llmProviderKind.supportsCustomAPIProtocol {
+                            PaperSettingsRowDivider(tokens: tokens, labelWidth: 156)
+
+                            PaperSettingsRow(tokens: tokens, title: "接口协议", labelWidth: 156) {
+                                PaperMenuButton(
+                                    tokens: tokens,
+                                    title: viewModel.llmAPIProtocol.displayName,
+                                    prominence: .secondary,
+                                    size: .compact
+                                ) {
+                                    ForEach(LLMAPIProtocol.allCases, id: \.self) { proto in
+                                        Button {
+                                            viewModel.llmAPIProtocol = proto
+                                        } label: {
+                                            if viewModel.llmAPIProtocol == proto {
+                                                Label(proto.displayName, systemImage: "checkmark")
+                                            } else {
+                                                Text(proto.displayName)
+                                            }
                                         }
                                     }
                                 }

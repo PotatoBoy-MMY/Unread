@@ -20,15 +20,52 @@ public struct LoadEmbeddingSettingsUseCase: Sendable {
         self.keychainService = keychainService
     }
 
+    public static func accountSlot(for providerKind: EmbeddingProviderKind) -> String {
+        "embedding-provider-\(providerKind.rawValue)"
+    }
+
     public func execute() async throws -> (settings: EmbeddingSettings, hasSavedAPIKey: Bool) {
         let settings = try await repository.load()
-        let hasKey: Bool
-        if let ref = settings.apiKeyRef {
-            hasKey = (try? keychainService.secretExists(service: KeychainConstants.embeddingService, account: ref)) ?? false
-        } else {
-            hasKey = false
+        let resolvedRef = resolvedAPIKeyRef(
+            for: settings.providerKind,
+            fallbackRef: settings.apiKeyRef,
+            storedProviderKind: settings.providerKind
+        )
+        var effectiveSettings = settings
+        effectiveSettings.apiKeyRef = resolvedRef
+        return (effectiveSettings, resolvedRef != nil)
+    }
+
+    public func apiKeyExists(
+        for providerKind: EmbeddingProviderKind,
+        fallbackRef: String?,
+        storedProviderKind: EmbeddingProviderKind
+    ) -> Bool {
+        resolvedAPIKeyRef(
+            for: providerKind,
+            fallbackRef: fallbackRef,
+            storedProviderKind: storedProviderKind
+        ) != nil
+    }
+
+    public func resolvedAPIKeyRef(
+        for providerKind: EmbeddingProviderKind,
+        fallbackRef: String?,
+        storedProviderKind: EmbeddingProviderKind
+    ) -> String? {
+        guard providerKind != .localHashing else {
+            return nil
         }
-        return (settings, hasKey)
+        let slot = Self.accountSlot(for: providerKind)
+        if (try? keychainService.secretExists(service: KeychainConstants.embeddingService, account: slot)) == true {
+            return slot
+        }
+        if providerKind == storedProviderKind,
+           let fallbackRef,
+           (try? keychainService.secretExists(service: KeychainConstants.embeddingService, account: fallbackRef)) == true {
+            return fallbackRef
+        }
+        return nil
     }
 }
 
@@ -41,20 +78,39 @@ public struct SaveEmbeddingSettingsUseCase: Sendable {
         self.keychainService = keychainService
     }
 
-    public func execute(settings: EmbeddingSettings, apiKey: String?) async throws -> EmbeddingSettings {
+    public func execute(
+        settings: EmbeddingSettings,
+        apiKey: String?,
+        clearAPIKey: Bool = false
+    ) async throws -> EmbeddingSettings {
+        let existing = try await repository.load()
         var updated = settings
         updated.updatedAt = Date()
 
+        let slot = LoadEmbeddingSettingsUseCase.accountSlot(for: updated.providerKind)
         let trimmedKey = apiKey?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
         if updated.providerKind == .localHashing {
-            if let existingRef = updated.apiKeyRef {
+            if clearAPIKey, let existingRef = existing.apiKeyRef {
+                try? keychainService.deleteSecret(service: KeychainConstants.embeddingService, account: existingRef)
+            }
+            updated.apiKeyRef = nil
+        } else if clearAPIKey {
+            try? keychainService.deleteSecret(service: KeychainConstants.embeddingService, account: slot)
+            if updated.providerKind == existing.providerKind, let existingRef = existing.apiKeyRef {
                 try? keychainService.deleteSecret(service: KeychainConstants.embeddingService, account: existingRef)
             }
             updated.apiKeyRef = nil
         } else if !trimmedKey.isEmpty {
-            let ref = updated.apiKeyRef ?? "embedding-\(UUID().uuidString)"
-            try keychainService.saveSecret(trimmedKey, service: KeychainConstants.embeddingService, account: ref)
-            updated.apiKeyRef = ref
+            try keychainService.saveSecret(trimmedKey, service: KeychainConstants.embeddingService, account: slot)
+            updated.apiKeyRef = slot
+        } else if (try? keychainService.secretExists(service: KeychainConstants.embeddingService, account: slot)) == true {
+            updated.apiKeyRef = slot
+        } else if updated.providerKind == existing.providerKind,
+                  let existingRef = existing.apiKeyRef,
+                  (try? keychainService.secretExists(service: KeychainConstants.embeddingService, account: existingRef)) == true {
+            updated.apiKeyRef = existingRef
+        } else {
+            updated.apiKeyRef = nil
         }
 
         try await repository.save(updated)

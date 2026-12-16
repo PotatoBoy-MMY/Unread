@@ -106,16 +106,18 @@ struct FolderTreeView: View {
         }
         .buttonStyle(.plain)
         .accessibilityLabel("新建文件夹")
-        .alert("新建文件夹", isPresented: $isCreatingFolder) {
-            TextField("文件夹名称", text: $newFolderName)
-            Button("创建") {
-                let name = newFolderName.trimmingCharacters(in: .whitespacesAndNewlines)
-                guard !name.isEmpty else { return }
-                Task {
-                    await viewModel.createFolder(name: name, parentID: newFolderParentID)
-                }
+        .paperTextInputDialog(
+            "新建文件夹",
+            systemImage: "folder.badge.plus",
+            placeholder: "文件夹名称",
+            text: $newFolderName,
+            isPresented: $isCreatingFolder,
+            confirmTitle: "创建",
+            cancelTitle: "取消"
+        ) { name in
+            Task {
+                await viewModel.createFolder(name: name, parentID: newFolderParentID)
             }
-            Button("取消", role: .cancel) {}
         }
     }
 }
@@ -134,6 +136,7 @@ struct FolderTreeNodeView: View {
     @State private var isCreatingSubfolder = false
     @State private var newSubfolderName = ""
     @State private var isTargeted = false
+    @FocusState private var isRenameFieldFocused: Bool
 
     private var isExpanded: Bool {
         viewModel.expandedFolderIDs.contains(node.id)
@@ -180,6 +183,13 @@ struct FolderTreeNodeView: View {
                     .textFieldStyle(.plain)
                     .font(.body)
                     .frame(maxWidth: .infinity)
+                    .focused($isRenameFieldFocused)
+                    .onExitCommand { cancelRename() }
+                    .onChange(of: isRenameFieldFocused) { isFocused in
+                        if !isFocused && isRenaming {
+                            commitRename()
+                        }
+                    }
             } else {
                 Button {
                     viewModel.selectedFolderID = node.id
@@ -249,22 +259,27 @@ struct FolderTreeNodeView: View {
             Button("重命名") {
                 renameText = node.folder.name
                 isRenaming = true
+                DispatchQueue.main.async {
+                    isRenameFieldFocused = true
+                }
             }
             Divider()
             Button("删除", role: .destructive) {
                 isShowingDeleteConfirmation = true
             }
         }
-        .alert("新建子文件夹", isPresented: $isCreatingSubfolder) {
-            TextField("文件夹名称", text: $newSubfolderName)
-            Button("创建") {
-                let name = newSubfolderName.trimmingCharacters(in: .whitespacesAndNewlines)
-                guard !name.isEmpty else { return }
-                Task {
-                    await viewModel.createFolder(name: name, parentID: node.id)
-                }
+        .paperTextInputDialog(
+            "新建子文件夹",
+            systemImage: "folder.badge.plus",
+            placeholder: "文件夹名称",
+            text: $newSubfolderName,
+            isPresented: $isCreatingSubfolder,
+            confirmTitle: "创建",
+            cancelTitle: "取消"
+        ) { name in
+            Task {
+                await viewModel.createFolder(name: name, parentID: node.id)
             }
-            Button("取消", role: .cancel) {}
         }
         .destructiveConfirm(
             "确定要删除「\(node.folder.name)」吗？",
@@ -277,13 +292,19 @@ struct FolderTreeNodeView: View {
 
     private func commitRename() {
         let trimmed = renameText.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !trimmed.isEmpty else {
-            isRenaming = false
+        isRenaming = false
+        isRenameFieldFocused = false
+        guard !trimmed.isEmpty, trimmed != node.folder.name else {
             return
         }
-        isRenaming = false
         Task {
             await viewModel.renameFolder(id: node.id, newName: trimmed)
         }
+    }
+
+    private func cancelRename() {
+        renameText = node.folder.name
+        isRenaming = false
+        isRenameFieldFocused = false
     }
 }

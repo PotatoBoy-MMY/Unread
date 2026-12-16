@@ -30,8 +30,8 @@ public final class AppContainer {
     let listChatSessionsUseCase: ListChatSessionsUseCase
     let switchChatSessionUseCase: SwitchChatSessionUseCase
     let renameChatSessionUseCase: RenameChatSessionUseCase
+    let generateChatSessionTitleUseCase: GenerateChatSessionTitleUseCase
     let deleteChatSessionUseCase: DeleteChatSessionUseCase
-    let truncateChatMessagesUseCase: TruncateChatMessagesUseCase
     let listProjectsUseCase: ListProjectsUseCase
     let createProjectUseCase: CreateProjectUseCase
     let updateProjectUseCase: UpdateProjectUseCase
@@ -112,13 +112,19 @@ public final class AppContainer {
     let saveSkillUseCase: SaveSkillUseCase
     let deleteSkillUseCase: DeleteSkillUseCase
     let importSkillUseCase: ImportSkillUseCase
+    let exportSkillsUseCase: ExportSkillsUseCase
     let listMCPServersUseCase: ListMCPServersUseCase
     let saveMCPServerUseCase: SaveMCPServerUseCase
     let deleteMCPServerUseCase: DeleteMCPServerUseCase
     let toggleMCPServerUseCase: ToggleMCPServerUseCase
+    let reconnectMCPServerUseCase: ReconnectMCPServerUseCase
+    let testMCPServerUseCase: TestMCPServerUseCase
+    let importMCPServersUseCase: ImportMCPServersFromJSONUseCase
+    let loadAgentToolsStatusUseCase: LoadAgentToolsStatusUseCase
     let checkForAppUpdateUseCase: CheckForAppUpdateUseCase
     let performAppUpdateUseCase: PerformAppUpdateUseCase
     let pdfTranslationEngineManager: PDFTranslationEngineManager
+    private var beforeTerminateFlushHandlers: [UUID: @MainActor @Sendable () async -> Void] = [:]
 
     private init(
         runtimeConfiguration: AppRuntimeConfiguration,
@@ -137,8 +143,8 @@ public final class AppContainer {
         listChatSessionsUseCase: ListChatSessionsUseCase,
         switchChatSessionUseCase: SwitchChatSessionUseCase,
         renameChatSessionUseCase: RenameChatSessionUseCase,
+        generateChatSessionTitleUseCase: GenerateChatSessionTitleUseCase,
         deleteChatSessionUseCase: DeleteChatSessionUseCase,
-        truncateChatMessagesUseCase: TruncateChatMessagesUseCase,
         listProjectsUseCase: ListProjectsUseCase,
         createProjectUseCase: CreateProjectUseCase,
         updateProjectUseCase: UpdateProjectUseCase,
@@ -218,10 +224,15 @@ public final class AppContainer {
         saveSkillUseCase: SaveSkillUseCase,
         deleteSkillUseCase: DeleteSkillUseCase,
         importSkillUseCase: ImportSkillUseCase,
+        exportSkillsUseCase: ExportSkillsUseCase,
         listMCPServersUseCase: ListMCPServersUseCase,
         saveMCPServerUseCase: SaveMCPServerUseCase,
         deleteMCPServerUseCase: DeleteMCPServerUseCase,
         toggleMCPServerUseCase: ToggleMCPServerUseCase,
+        reconnectMCPServerUseCase: ReconnectMCPServerUseCase,
+        testMCPServerUseCase: TestMCPServerUseCase,
+        importMCPServersUseCase: ImportMCPServersFromJSONUseCase,
+        loadAgentToolsStatusUseCase: LoadAgentToolsStatusUseCase,
         checkForAppUpdateUseCase: CheckForAppUpdateUseCase,
         performAppUpdateUseCase: PerformAppUpdateUseCase,
         pdfTranslationEngineManager: PDFTranslationEngineManager
@@ -242,8 +253,8 @@ public final class AppContainer {
         self.listChatSessionsUseCase = listChatSessionsUseCase
         self.switchChatSessionUseCase = switchChatSessionUseCase
         self.renameChatSessionUseCase = renameChatSessionUseCase
+        self.generateChatSessionTitleUseCase = generateChatSessionTitleUseCase
         self.deleteChatSessionUseCase = deleteChatSessionUseCase
-        self.truncateChatMessagesUseCase = truncateChatMessagesUseCase
         self.listProjectsUseCase = listProjectsUseCase
         self.createProjectUseCase = createProjectUseCase
         self.updateProjectUseCase = updateProjectUseCase
@@ -323,10 +334,15 @@ public final class AppContainer {
         self.saveSkillUseCase = saveSkillUseCase
         self.deleteSkillUseCase = deleteSkillUseCase
         self.importSkillUseCase = importSkillUseCase
+        self.exportSkillsUseCase = exportSkillsUseCase
         self.listMCPServersUseCase = listMCPServersUseCase
         self.saveMCPServerUseCase = saveMCPServerUseCase
         self.deleteMCPServerUseCase = deleteMCPServerUseCase
         self.toggleMCPServerUseCase = toggleMCPServerUseCase
+        self.reconnectMCPServerUseCase = reconnectMCPServerUseCase
+        self.testMCPServerUseCase = testMCPServerUseCase
+        self.importMCPServersUseCase = importMCPServersUseCase
+        self.loadAgentToolsStatusUseCase = loadAgentToolsStatusUseCase
         self.checkForAppUpdateUseCase = checkForAppUpdateUseCase
         self.performAppUpdateUseCase = performAppUpdateUseCase
         self.pdfTranslationEngineManager = pdfTranslationEngineManager
@@ -471,7 +487,8 @@ public final class AppContainer {
             chatMemoryRepository: chatMemoryRepository,
             sourcePreferenceRepository: projectSourcePreferenceRepository,
             skillRepository: skillRepository,
-            paperAnnotationRepository: paperAnnotationRepository
+            paperAnnotationRepository: paperAnnotationRepository,
+            sourceTextExtractionService: sourceTextExtractionService
         )
         let llmGateway = DefaultLLMGateway(
             modelProfileRepository: modelProfileRepository,
@@ -484,12 +501,28 @@ public final class AppContainer {
             modelProfileRepository: modelProfileRepository,
             chatPreferencesRepository: chatPreferencesRepository
         )
+        let generateChatSessionTitleUseCase = GenerateChatSessionTitleUseCase(
+            chatRepository: chatRepository,
+            llmGateway: llmGateway,
+            modelProfileRepository: modelProfileRepository,
+            chatPreferencesRepository: chatPreferencesRepository
+        )
         let llmToolExecutor = DefaultLLMToolExecutor(
             retrievePaperTextChunksUseCase: retrievePaperTextChunksUseCase,
             buildProjectContextUseCase: buildProjectContextUseCase,
             mcpService: mcpService,
             visualContextProvider: visualContextProvider,
-            fileStorageService: storage
+            fileStorageService: storage,
+            paperRepository: paperRepository,
+            attachmentRepository: attachmentRepository,
+            paperTextIndexRepository: paperTextIndexRepository,
+            pdfTextExtractionService: textExtractionService,
+            paperAnnotationRepository: paperAnnotationRepository,
+            paperNoteRepository: paperNoteRepository,
+            paperNoteStorage: paperNoteStorage,
+            projectNoteRepository: projectNoteRepository,
+            projectNoteStorage: projectNoteStorage,
+            sourcePreferenceRepository: projectSourcePreferenceRepository
         )
         let googleTranslationProvider = GoogleTranslationProvider()
         let microsoftTranslationProvider = MicrosoftTranslationProvider(
@@ -533,12 +566,16 @@ public final class AppContainer {
             ),
             llmEngine: LLMBatchDocumentTranslationEngine(
                 settingsRepository: translationSettingsRepository,
-                keychainService: keychainService
+                keychainService: keychainService,
+                modelProfileRepository: modelProfileRepository,
+                chatPreferencesRepository: chatPreferencesRepository
             )
         )
         let babeldocEngine = BabelDOCPDFTranslationEngine(
             settingsRepository: translationSettingsRepository,
-            keychainService: keychainService
+            keychainService: keychainService,
+            modelProfileRepository: modelProfileRepository,
+            chatPreferencesRepository: chatPreferencesRepository
         )
         let translatePaperFullTextUseCase = TranslatePaperFullTextUseCase(
             paperRepository: paperRepository,
@@ -568,15 +605,39 @@ public final class AppContainer {
             saveTranslationSettingsUseCase: saveTranslationSettingsUseCase
         )
         let downloadService = URLSessionPaperAssetDownloadService()
+        let listFoldersUseCase = ListFoldersUseCase(folderRepository: folderRepository)
+        let reassignPaperFolderUseCase = ReassignPaperFolderUseCase(
+            paperRepository: paperRepository,
+            folderRepository: folderRepository
+        )
         let browserConnectorImportUseCase = ImportPaperFromBrowserConnectorUseCase(
             downloadService: downloadService,
-            importPaperUseCase: importPaperUseCase
+            importPaperUseCase: importPaperUseCase,
+            folderRepository: folderRepository
         )
         let browserConnectorServer = LocalBrowserConnectorHTTPServer(
-            port: LocalBrowserConnectorHTTPServer.loadSavedPort()
-        ) { capture in
-            try await browserConnectorImportUseCase.execute(capture: capture)
-        }
+            port: LocalBrowserConnectorHTTPServer.loadSavedPort(),
+            listFoldersHandler: {
+                try await listFoldersUseCase.execute()
+            },
+            assignFolderHandler: { paperID, previousFolderID, targetFolderID in
+                try await reassignPaperFolderUseCase.execute(
+                    paperID: paperID,
+                    previousFolderID: previousFolderID,
+                    targetFolderID: targetFolderID
+                )
+                await MainActor.run {
+                    NotificationCenter.default.post(name: .paperReaderLibraryDidChange, object: nil)
+                }
+            },
+            importHandler: { capture in
+                let paper = try await browserConnectorImportUseCase.execute(capture: capture)
+                await MainActor.run {
+                    NotificationCenter.default.post(name: .paperReaderLibraryDidChange, object: nil)
+                }
+                return paper
+            }
+        )
             do {
                 try browserConnectorServer.start()
             } catch {
@@ -605,7 +666,8 @@ public final class AppContainer {
                 paperRepository: paperRepository,
                 attachmentRepository: attachmentRepository,
                 readerStateRepository: readerStateRepository,
-                fileStorageService: storage
+                fileStorageService: storage,
+                sourceTextExtractionService: sourceTextExtractionService
             ),
             saveReaderStateUseCase: SaveReaderStateUseCase(readerStateRepository: readerStateRepository),
             loadChatUseCase: LoadChatUseCase(chatRepository: chatRepository),
@@ -621,8 +683,8 @@ public final class AppContainer {
             listChatSessionsUseCase: ListChatSessionsUseCase(chatRepository: chatRepository),
             switchChatSessionUseCase: SwitchChatSessionUseCase(chatRepository: chatRepository),
             renameChatSessionUseCase: RenameChatSessionUseCase(chatRepository: chatRepository),
+            generateChatSessionTitleUseCase: generateChatSessionTitleUseCase,
             deleteChatSessionUseCase: DeleteChatSessionUseCase(chatRepository: chatRepository),
-            truncateChatMessagesUseCase: TruncateChatMessagesUseCase(chatRepository: chatRepository),
             listProjectsUseCase: ListProjectsUseCase(projectRepository: projectRepository),
             createProjectUseCase: CreateProjectUseCase(projectRepository: projectRepository, warmIndexUseCase: warmPaperTextIndexUseCase),
             updateProjectUseCase: UpdateProjectUseCase(projectRepository: projectRepository),
@@ -764,7 +826,7 @@ public final class AppContainer {
             createFolderUseCase: CreateFolderUseCase(folderRepository: folderRepository),
             renameFolderUseCase: RenameFolderUseCase(folderRepository: folderRepository),
             deleteFolderUseCase: DeleteFolderUseCase(folderRepository: folderRepository),
-            listFoldersUseCase: ListFoldersUseCase(folderRepository: folderRepository),
+            listFoldersUseCase: listFoldersUseCase,
             movePaperToFolderUseCase: MovePaperToFolderUseCase(folderRepository: folderRepository),
             removePaperFromFolderUseCase: RemovePaperFromFolderUseCase(folderRepository: folderRepository),
             listPapersInFolderUseCase: ListPapersInFolderUseCase(
@@ -795,6 +857,7 @@ public final class AppContainer {
             saveSkillUseCase: SaveSkillUseCase(repository: skillRepository),
             deleteSkillUseCase: DeleteSkillUseCase(repository: skillRepository),
             importSkillUseCase: ImportSkillUseCase(saveSkillUseCase: SaveSkillUseCase(repository: skillRepository)),
+            exportSkillsUseCase: ExportSkillsUseCase(),
             listMCPServersUseCase: ListMCPServersUseCase(repository: mcpServerRepository),
             saveMCPServerUseCase: SaveMCPServerUseCase(
                 repository: mcpServerRepository,
@@ -807,15 +870,77 @@ public final class AppContainer {
                 keychainService: keychainService
             ),
             toggleMCPServerUseCase: ToggleMCPServerUseCase(repository: mcpServerRepository, mcpService: mcpService),
+            reconnectMCPServerUseCase: ReconnectMCPServerUseCase(mcpService: mcpService),
+            testMCPServerUseCase: TestMCPServerUseCase(mcpService: mcpService),
+            importMCPServersUseCase: ImportMCPServersFromJSONUseCase(
+                repository: mcpServerRepository,
+                mcpService: mcpService,
+                keychainService: keychainService
+            ),
+            loadAgentToolsStatusUseCase: LoadAgentToolsStatusUseCase(
+                toolExecutor: llmToolExecutor,
+                mcpService: mcpService
+            ),
             checkForAppUpdateUseCase: checkForAppUpdateUseCase,
             performAppUpdateUseCase: performAppUpdateUseCase,
             pdfTranslationEngineManager: pdfTranslationEngineManager
         )
     }
 
+    @discardableResult
+    public func registerBeforeTerminateFlush(_ handler: @escaping @MainActor @Sendable () async -> Void) -> UUID {
+        let token = UUID()
+        beforeTerminateFlushHandlers[token] = handler
+        return token
+    }
+
+    public func unregisterBeforeTerminateFlush(_ token: UUID) {
+        beforeTerminateFlushHandlers.removeValue(forKey: token)
+    }
+
+    public func flushPendingStateBeforeTerminate(timeoutNanoseconds: UInt64 = 2_500_000_000) async {
+        let handlers = Array(beforeTerminateFlushHandlers.values)
+        guard !handlers.isEmpty else { return }
+        final class ResumeGate: @unchecked Sendable {
+            private let lock = NSLock()
+            private var resumed = false
+            private let continuation: CheckedContinuation<Void, Never>
+
+            init(_ continuation: CheckedContinuation<Void, Never>) {
+                self.continuation = continuation
+            }
+
+            func resumeOnce() {
+                lock.lock()
+                guard !resumed else {
+                    lock.unlock()
+                    return
+                }
+                resumed = true
+                lock.unlock()
+                continuation.resume()
+            }
+        }
+
+        await withCheckedContinuation { (continuation: CheckedContinuation<Void, Never>) in
+            let gate = ResumeGate(continuation)
+            Task { @MainActor in
+                for handler in handlers {
+                    await handler()
+                }
+                gate.resumeOnce()
+            }
+            Task {
+                try? await Task.sleep(nanoseconds: timeoutNanoseconds)
+                gate.resumeOnce()
+            }
+        }
+    }
+
     public func shutdown() {
         pdfTranslationEngineManager.shutdown()
         browserConnectorServer?.stop()
+        mcpService.terminateAllProcessesSync()
         let mcpService = self.mcpService
         Task {
             await mcpService.shutdown()

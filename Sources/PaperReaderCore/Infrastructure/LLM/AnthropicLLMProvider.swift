@@ -428,7 +428,7 @@ private struct AnthropicTool: Encodable {
     init(tool: LLMTool) {
         name = tool.name
         description = tool.description
-        inputSchema = tool.parameters
+        inputSchema = LLMToolSchemaNormalizer.normalizedObjectSchema(tool.parameters)
     }
 
     enum CodingKeys: String, CodingKey {

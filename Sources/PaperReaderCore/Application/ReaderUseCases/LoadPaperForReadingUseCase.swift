@@ -38,20 +38,33 @@ public struct LoadPaperForReadingUseCase: Sendable {
     private let attachmentRepository: AttachmentRepository
     private let readerStateRepository: ReaderStateRepository
     private let fileStorageService: FileStorageService
+    private let sourceTextExtractionService: TextExtractionService?
 
     public init(
         paperRepository: PaperRepository,
         attachmentRepository: AttachmentRepository,
         readerStateRepository: ReaderStateRepository,
-        fileStorageService: FileStorageService
+        fileStorageService: FileStorageService,
+        sourceTextExtractionService: TextExtractionService? = nil
     ) {
         self.paperRepository = paperRepository
         self.attachmentRepository = attachmentRepository
         self.readerStateRepository = readerStateRepository
         self.fileStorageService = fileStorageService
+        self.sourceTextExtractionService = sourceTextExtractionService
     }
 
-    public func execute(paperID: String, attachmentID: String? = nil) async throws -> PaperReadingBundle {
+    public func previewText(for attachment: Attachment) async throws -> String {
+        guard attachment.previewKind == .text, let sourceTextExtractionService else {
+            throw AppError.validation("无法预览该文本附件。")
+        }
+        let url = try fileStorageService.resolve(relativePath: attachment.relativePath)
+        let pages = try await sourceTextExtractionService.pages(from: url, attachment: attachment)
+        try Task.checkCancellation()
+        return pages.map(\.text).joined(separator: "\n")
+    }
+
+    public func execute(paperID: String, attachmentID: String? = nil, recordOpen: Bool = true) async throws -> PaperReadingBundle {
         guard var paper = try await paperRepository.find(id: paperID) else {
             throw AppError.notFound("未找到指定论文。")
         }
@@ -70,15 +83,11 @@ public struct LoadPaperForReadingUseCase: Sendable {
             throw AppError.missingAttachment
         }
 
-        paper.lastOpenedAt = Date()
-        if paper.readingStatus == .unread {
-            paper.readingStatus = .reading
-        }
-        try? await paperRepository.update(paper)
-
         let allAttachments = (try? await attachmentRepository.attachments(for: paper.id)) ?? [attachment]
         let fileURL = try fileStorageService.resolve(relativePath: attachment.relativePath)
         let state = try await readerStateRepository.state(paperID: paper.id, attachmentID: attachment.id)
+        try Task.checkCancellation()
+        if recordOpen { paper = try await paperRepository.recordOpen(paper: paper, at: Date()) }
         return PaperReadingBundle(
             paper: paper,
             attachment: attachment,

@@ -119,7 +119,8 @@ public struct SaveTranslationSettingsUseCase: Sendable {
         llmTemperature: Double? = nil,
         llmMaxTokens: Int? = nil,
         glossary: [TranslationGlossaryEntry]? = nil,
-        enableOCRFallback: Bool? = nil
+        enableOCRFallback: Bool? = nil,
+        llmAPIProtocol: LLMAPIProtocol? = nil
     ) async throws -> TranslationSettings {
         let targetLanguage = targetLanguage.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !targetLanguage.isEmpty else {
@@ -172,7 +173,8 @@ public struct SaveTranslationSettingsUseCase: Sendable {
             llmTemperature: llmTemperature ?? existing.llmTemperature,
             llmMaxTokens: llmMaxTokens ?? existing.llmMaxTokens,
             glossary: glossary ?? existing.glossary,
-            enableOCRFallback: enableOCRFallback ?? existing.enableOCRFallback
+            enableOCRFallback: enableOCRFallback ?? existing.enableOCRFallback,
+            llmAPIProtocol: llmAPIProtocol ?? existing.llmAPIProtocol
         )
         try await repository.save(settings)
         return settings

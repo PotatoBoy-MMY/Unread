@@ -49,7 +49,9 @@ public struct ImportPaperUseCase: Sendable {
             throw AppError.invalidPDF
         }
 
+        try Task.checkCancellation()
         let sourceChecksum = try? fileStorageService.computeSHA256(for: sourceURL)
+        try Task.checkCancellation()
         if !allowDuplicate,
            let sourceChecksum,
            let existingAttachment = try await attachmentRepository.findPrimaryAttachment(checksum: sourceChecksum),
@@ -78,7 +80,7 @@ public struct ImportPaperUseCase: Sendable {
 
         let fileStem = sourceURL.deletingPathExtension().lastPathComponent
         let fromFilename = ScholarlyIdentifier.metadata(fromFileStem: fileStem)
-        let extracted = await extractedMetadata(from: sourceURL).fillingMissingFields(from: fromFilename)
+        let extracted = try await extractedMetadata(from: sourceURL).fillingMissingFields(from: fromFilename)
         let overrides = metadataOverride ?? .empty
         let scholarly: PaperMetadata?
         if let scholarlyMetadataLookupService, !skipOnlineLookup {
@@ -154,24 +156,27 @@ public struct ImportPaperUseCase: Sendable {
             try? fileStorageService.delete(relativePath: storedFile.relativePath)
             throw error
         }
-        try await warmIndexIfPossible(paperID: paper.id)
+        await warmIndexIfPossible(paperID: paper.id)
         return paper
     }
 
-    private func warmIndexIfPossible(paperID: String) async throws {
-        do {
-            try await warmIndexUseCase?.executeBestEffort(paperIDs: [paperID])
-        } catch let error as CancellationError {
-            throw error
-        } catch {
-        }
+    private func warmIndexIfPossible(paperID: String) async {
+        // 入库已经提交。取消预热不能让调用方误以为导入失败并重复提交。
+        try? await warmIndexUseCase?.executeBestEffort(paperIDs: [paperID])
     }
 
-    private func extractedMetadata(from sourceURL: URL) async -> PaperMetadata {
-        guard let metadataExtractionService else {
+    private func extractedMetadata(from sourceURL: URL) async throws -> PaperMetadata {
+        guard let metadataExtractionService else { return .empty }
+        do {
+            return try await metadataExtractionService.metadata(from: sourceURL)
+        } catch AppError.invalidPDF {
+            throw AppError.invalidPDF
+        } catch is CancellationError {
+            throw CancellationError()
+        } catch {
+            try Task.checkCancellation()
             return .empty
         }
-        return (try? await metadataExtractionService.metadata(from: sourceURL)) ?? .empty
     }
 }
 
@@ -224,16 +229,12 @@ public struct ImportSupplementaryAttachmentUseCase: Sendable {
             try? fileStorageService.delete(relativePath: storedFile.relativePath)
             throw error
         }
-        try await warmIndexIfPossible(paperID: paperID)
+        await warmIndexIfPossible(paperID: paperID)
         return attachment
     }
 
-    private func warmIndexIfPossible(paperID: String) async throws {
-        do {
-            try await warmIndexUseCase?.executeBestEffort(paperIDs: [paperID])
-        } catch let error as CancellationError {
-            throw error
-        } catch {
-        }
+    private func warmIndexIfPossible(paperID: String) async {
+        // 入库已经提交。取消预热不能让调用方误以为导入失败并重复提交。
+        try? await warmIndexUseCase?.executeBestEffort(paperIDs: [paperID])
     }
 }

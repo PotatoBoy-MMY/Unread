@@ -371,63 +371,7 @@ private struct GeminiFunctionDeclaration: Encodable {
     init(tool: LLMTool) {
         name = tool.name
         description = tool.description
-        parameters = GeminiSchemaNormalizer.normalize(tool.parameters)
-    }
-}
-
-private enum GeminiSchemaNormalizer {
-    static func normalize(_ schema: LLMJSONValue) -> LLMJSONValue {
-        guard let object = schema.objectValue else {
-            return schema
-        }
-
-        var normalized = object
-        normalized.removeValue(forKey: "additionalProperties")
-
-        if let type = normalized["type"] {
-            normalized["type"] = normalizeType(type)
-        }
-
-        if case .array(let enumValues)? = normalized["enum"] {
-            let values = enumValues.filter { $0 != .null }
-            if values.isEmpty {
-                normalized.removeValue(forKey: "enum")
-            } else {
-                normalized["enum"] = .array(values)
-            }
-        }
-
-        if let properties = normalized["properties"]?.objectValue {
-            let normalizedProperties = properties.mapValues(normalize)
-            normalized["properties"] = .object(normalizedProperties)
-            if case .array(let requiredValues)? = normalized["required"] {
-                let required = requiredValues.compactMap(\.stringValue).filter { key in
-                    !isNullable(properties[key])
-                }
-                normalized["required"] = .array(required.map(LLMJSONValue.string))
-            }
-        }
-
-        if let items = normalized["items"] {
-            normalized["items"] = normalize(items)
-        }
-
-        return .object(normalized)
-    }
-
-    private static func normalizeType(_ value: LLMJSONValue) -> LLMJSONValue {
-        guard case .array(let values) = value else {
-            return value
-        }
-        return values.first { $0.stringValue != "null" } ?? .string("string")
-    }
-
-    private static func isNullable(_ value: LLMJSONValue?) -> Bool {
-        guard case .object(let object)? = value,
-              case .array(let types)? = object["type"] else {
-            return false
-        }
-        return types.contains(.string("null"))
+        parameters = LLMToolSchemaNormalizer.sanitizedGeminiSchema(tool.parameters)
     }
 }
 

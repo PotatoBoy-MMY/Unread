@@ -22,9 +22,17 @@ public final class ReaderViewModel: ObservableObject {
     @Published private(set) var selectedSkillID: String?
     @Published private(set) var attachment: Attachment?
     @Published private(set) var documentURL: URL?
-    @Published private(set) var messages: [ChatMessage] = []
-    @Published var currentPage = 0
-    @Published var pageCount = 0
+    @Published private var conversation = ChatTurnState()
+    private var drafts: [String: ChatDraft] = [:]
+    package var messages: [ChatMessage] { conversation.messages }
+    package var isSending: Bool { conversation.isSending }
+    var isStopping: Bool { conversation.isStopping }
+    var generationProgressText: String? { conversation.progress }
+    var activeToolSteps: [AgentToolStep] { conversation.steps }
+    var pendingContextTrace: ChatContextTrace? { conversation.trace }
+    var streamingAssistantMessageID: String? { conversation.streamingID }
+    @Published package var currentPage = 0
+    @Published package var pageCount = 0
     @Published var zoomScale = 1.0
     @Published var selectedContext: PDFSelectionContext?
     @Published var selectionAnchorRect: CGRect?
@@ -33,22 +41,22 @@ public final class ReaderViewModel: ObservableObject {
     @Published public private(set) var availableChatModelProfiles: [ModelProfile] = []
     @Published public private(set) var selectedModelProfileID: String?
     @Published public private(set) var thinkingEffort: LLMThinkingEffort = .defaultEffort
-    @Published private(set) var streamingAssistantMessageID: String?
-    @Published private(set) var generationProgressText: String?
-    @Published private(set) var pendingContextTrace: ChatContextTrace?
-    @Published private(set) var isCreatingNewChat = false
+    @Published private(set) var agentToolsSummary: AgentToolsSummary = .empty
+    private var previouslyOfferedTools: Set<String> = []
+    private var toolsRefreshID = UUID()
+    @Published var allowToolCalls: Bool = true
+    @Published private(set) var isChangingChat = false
     @Published private(set) var chatSessions: [ChatSession] = []
     @Published var isShowingSessionList = false
 
-    var chatSessionID: String? {
+    package var chatSessionID: String? {
         chatSession?.id
     }
-    @Published var selectedProjectID: String?
-    @Published var chatInput = ""
+    @Published package var selectedProjectID: String?
+    @Published package var chatInput = ""
     @Published var isChatVisible = true
     @Published private(set) var isImmersiveMode = false
     @Published private(set) var isLoading = false
-    @Published private(set) var isSending = false
     @Published private(set) var isTranslatingSelection = false
     @Published private(set) var translationResult: TranslationResult?
     @Published private(set) var translationNoticeMessage: String?
@@ -58,8 +66,8 @@ public final class ReaderViewModel: ObservableObject {
 
     // MARK: - 笔记面板
     @Published private(set) var paperNotes: [PaperNote] = []
-    @Published var selectedNoteID: String?
-    @Published var noteContent: String = ""
+    @Published package private(set) var selectedNoteID: String?
+    @Published package private(set) var noteContent: String = ""
     @Published var newNoteTitle: String = ""
     @Published var activeRightPanel: RightPanel = .chat
     @Published private(set) var isGeneratingSkillNote = false
@@ -67,6 +75,9 @@ public final class ReaderViewModel: ObservableObject {
     @Published private(set) var noteActionNoticeMessage: String?
 
     // MARK: - 区域框选截图与多模态对话附件（Wave 5）
+    let snapshotScopeID = UUID().uuidString
+    var mainReaderSnapshotScopeID: String { "\(snapshotScopeID)-main" }
+    var splitScreenSnapshotScopeID: String { "\(snapshotScopeID)-split" }
     @Published var isRegionCropMode = false
     @Published var capturedRegionPNGData: Data?
     @Published var regionCaptureRequest: (rect: CGRect, fallbackNormalizedRect: NormalizedPDFRect)?
@@ -116,6 +127,9 @@ public final class ReaderViewModel: ObservableObject {
     private var noteSaveTask: Task<Void, Never>?
     private var hasUnsavedNoteChanges = false
     private var activeNoteLoadToken: UUID?
+    private var activeSkillNoteToken: UUID?
+    private let noteSaves = NoteSaveQueue()
+    private var savedNoteContent = ""
 
     /// 右侧面板标签
     enum RightPanel: String, CaseIterable {
@@ -144,6 +158,7 @@ public final class ReaderViewModel: ObservableObject {
     private let initialProjectID: String?
     private var projectContextsRefreshToken = UUID()
     private let initialPageOverride: Int?
+    private var pendingNavigationRequest: (page: Int, recordHistory: Bool)?
     private let loadPaperForReadingUseCase: LoadPaperForReadingUseCase
     private let saveReaderStateUseCase: SaveReaderStateUseCase
     private let loadChatUseCase: LoadChatUseCase
@@ -153,8 +168,8 @@ public final class ReaderViewModel: ObservableObject {
     private let listChatSessionsUseCase: ListChatSessionsUseCase
     private let switchChatSessionUseCase: SwitchChatSessionUseCase
     private let renameChatSessionUseCase: RenameChatSessionUseCase?
+    private let generateChatSessionTitleUseCase: ChatSessionTitleGenerating?
     private let deleteChatSessionUseCase: DeleteChatSessionUseCase?
-    private let truncateChatMessagesUseCase: TruncateChatMessagesUseCase?
     private let loadModelProfilesUseCase: LoadModelProfilesUseCase
     private let resolveReaderProjectContextUseCase: ResolveReaderProjectContextUseCase
     private let translateSelectionUseCase: TranslateSelectionUseCase
@@ -183,9 +198,13 @@ public final class ReaderViewModel: ObservableObject {
     private let loadChatPreferencesUseCase: LoadChatPreferencesUseCase?
     private let saveChatPreferencesUseCase: SaveChatPreferencesUseCase?
     private let listProjectSourceIndexStatusUseCase: ListProjectSourceIndexStatusUseCase?
+    private let loadAgentToolsStatusUseCase: LoadAgentToolsStatusUseCase?
     private var chatSession: ChatSession?
     private var sendTask: Task<Void, Never>?
-    private var cancellingSendTask: Task<Void, Never>?
+    private var saveConfigurationTask: Task<Void, Never>?
+    private var autoTitleTasks: [String: Task<Void, Never>] = [:]
+    private var backfillAutoTitleTask: Task<Void, Never>?
+    private var sessionListRequest = UUID()
     private var translationTask: Task<Void, Never>?
     private var fullTextTranslationTask: Task<Void, Never>?
     private var fullTextTranslationCompletionClearTask: Task<Void, Never>?
@@ -195,11 +214,8 @@ public final class ReaderViewModel: ObservableObject {
     private var noticeClearTask: Task<Void, Never>?
     private var savePreferencesTask: Task<Void, Never>?
     private var readerStateSaveGeneration = 0
-    private var activeSendRequestToken: UUID?
-    private var lastCancelledSendToken: UUID?
-    private var activeNewChatRequestToken: UUID?
-    private var activeSessionSwitchToken: UUID?
-    private var activeProjectContextToken: UUID?
+    private var attachmentSwitchToken = UUID()
+    private var attachmentRefreshToken = UUID()
     private var activeTranslationRequestToken: UUID?
     private var activeFullTextTranslationToken: UUID?
     private let fullTextTranslationCompletionDisplayNanoseconds: UInt64
@@ -218,8 +234,9 @@ public final class ReaderViewModel: ObservableObject {
         listChatSessionsUseCase: ListChatSessionsUseCase,
         switchChatSessionUseCase: SwitchChatSessionUseCase,
         renameChatSessionUseCase: RenameChatSessionUseCase? = nil,
+        generateChatSessionTitleUseCase: ChatSessionTitleGenerating? = nil,
         deleteChatSessionUseCase: DeleteChatSessionUseCase? = nil,
-        truncateChatMessagesUseCase: TruncateChatMessagesUseCase? = nil,
+        truncateChatMessagesUseCase _: TruncateChatMessagesUseCase? = nil,
         loadModelProfilesUseCase: LoadModelProfilesUseCase,
         resolveReaderProjectContextUseCase: ResolveReaderProjectContextUseCase,
         translateSelectionUseCase: TranslateSelectionUseCase,
@@ -248,6 +265,7 @@ public final class ReaderViewModel: ObservableObject {
         loadChatPreferencesUseCase: LoadChatPreferencesUseCase? = nil,
         saveChatPreferencesUseCase: SaveChatPreferencesUseCase? = nil,
         listProjectSourceIndexStatusUseCase: ListProjectSourceIndexStatusUseCase? = nil,
+        loadAgentToolsStatusUseCase: LoadAgentToolsStatusUseCase? = nil,
         fullTextTranslationCompletionDisplayNanoseconds: UInt64 = ReaderViewModel.defaultFullTextTranslationCompletionDisplayNanoseconds
     ) {
         self.paperID = paperID
@@ -263,8 +281,8 @@ public final class ReaderViewModel: ObservableObject {
         self.listChatSessionsUseCase = listChatSessionsUseCase
         self.switchChatSessionUseCase = switchChatSessionUseCase
         self.renameChatSessionUseCase = renameChatSessionUseCase
+        self.generateChatSessionTitleUseCase = generateChatSessionTitleUseCase
         self.deleteChatSessionUseCase = deleteChatSessionUseCase
-        self.truncateChatMessagesUseCase = truncateChatMessagesUseCase
         self.loadModelProfilesUseCase = loadModelProfilesUseCase
         self.resolveReaderProjectContextUseCase = resolveReaderProjectContextUseCase
         self.translateSelectionUseCase = translateSelectionUseCase
@@ -293,8 +311,24 @@ public final class ReaderViewModel: ObservableObject {
         self.loadChatPreferencesUseCase = loadChatPreferencesUseCase
         self.saveChatPreferencesUseCase = saveChatPreferencesUseCase
         self.listProjectSourceIndexStatusUseCase = listProjectSourceIndexStatusUseCase
+        self.loadAgentToolsStatusUseCase = loadAgentToolsStatusUseCase
         self.fullTextTranslationCompletionDisplayNanoseconds = fullTextTranslationCompletionDisplayNanoseconds
         self.selectedProjectID = projectID
+        if let initialPageOverride {
+            self.pendingNavigationRequest = (max(0, initialPageOverride), false)
+        }
+    }
+
+    package var noteSkillOptions: [BuiltInSkillTemplate] {
+        ListSkillsUseCase.chatTemplates(saved: availableSkills)
+    }
+
+    package func syncLiveNoteContentIfNeeded(_ liveMarkdown: String) {
+        guard selectedNoteID != nil, liveMarkdown != noteContent else {
+            return
+        }
+        noteContent = liveMarkdown
+        hasUnsavedNoteChanges = true
     }
 
     var selectedChatModelProfile: ModelProfile? {
@@ -312,18 +346,26 @@ public final class ReaderViewModel: ObservableObject {
 
     /// 加载论文笔记列表
     func loadNotes() async {
-        paperNotes = (try? await listPaperNotesUseCase.execute(paperID: paperID)) ?? []
+        do {
+            paperNotes = try await listPaperNotesUseCase.execute(paperID: paperID)
+        } catch {
+            errorMessage = error.localizedDescription
+        }
     }
 
     /// 创建新笔记
     func createNote() async {
-        await flushPendingNoteSave()
-        activeNoteLoadToken = nil
+        guard await flushPendingNoteSave() else { return }
+        let token = UUID()
+        activeNoteLoadToken = token
+        defer { if activeNoteLoadToken == token { activeNoteLoadToken = nil } }
         do {
             let note = try await createPaperNoteUseCase.execute(paperID: paperID, title: newNoteTitle.isEmpty ? nil : newNoteTitle)
             newNoteTitle = ""
             paperNotes.insert(note, at: 0)
+            guard activeNoteLoadToken == token, !hasUnsavedNoteChanges else { return }
             selectedNoteID = note.id
+            savedNoteContent = ""
             noteContent = ""
             hasUnsavedNoteChanges = false
             noteLoadRequest = NoteLoadRequest(markdown: "")
@@ -333,37 +375,39 @@ public final class ReaderViewModel: ObservableObject {
     }
 
     /// 选中笔记并加载内容
-    func selectNote(_ noteID: String) async {
+    @discardableResult
+    func selectNote(_ noteID: String) async -> Bool {
         guard selectedNoteID != noteID else {
-            return
+            return true
         }
-        await flushPendingNoteSave()
+        guard await flushPendingNoteSave() else { return false }
 
         let token = UUID()
         activeNoteLoadToken = token
+        defer { if activeNoteLoadToken == token { activeNoteLoadToken = nil } }
         do {
             let (_, content) = try await loadPaperNoteContentUseCase.execute(noteID: noteID)
-            guard activeNoteLoadToken == token else {
-                return
-            }
-            activeNoteLoadToken = nil
+            guard activeNoteLoadToken == token, !hasUnsavedNoteChanges else { return false }
+            savedNoteContent = content
             selectedNoteID = noteID
             noteContent = content
             hasUnsavedNoteChanges = false
             noteLoadRequest = NoteLoadRequest(markdown: content)
+            return true
         } catch {
             guard activeNoteLoadToken == token else {
-                return
+                return false
             }
-            activeNoteLoadToken = nil
             errorMessage = error.localizedDescription
+            return false
         }
     }
 
     /// 退出单条笔记编辑，返回笔记目录（先刷写待保存修改）
-    func closeNoteEditor() async {
-        await flushPendingNoteSave()
+    package func closeNoteEditor() async {
         activeNoteLoadToken = nil
+        guard await flushPendingNoteSave() else { return }
+        savedNoteContent = ""
         selectedNoteID = nil
         noteContent = ""
         hasUnsavedNoteChanges = false
@@ -371,32 +415,39 @@ public final class ReaderViewModel: ObservableObject {
     }
 
     /// 刷新尚未落盘的防抖笔记保存
-    func flushPendingNoteSave() async {
-        guard hasUnsavedNoteChanges || noteSaveTask != nil else {
-            return
-        }
-        await saveCurrentNote()
+    @discardableResult
+    func flushPendingNoteSave() async -> Bool {
+        guard hasUnsavedNoteChanges || noteSaveTask != nil else { return true }
+        return await saveCurrentNote() && !hasUnsavedNoteChanges
     }
 
-    /// 保存当前笔记内容
-    func saveCurrentNote() async {
+    @discardableResult
+    func saveCurrentNote() async -> Bool {
         noteSaveTask?.cancel()
         noteSaveTask = nil
-        guard let noteID = selectedNoteID else {
-            hasUnsavedNoteChanges = false
-            return
-        }
-        let contentSnapshot = noteContent
-        do {
-            let updated = try await updatePaperNoteUseCase.execute(noteID: noteID, title: nil, content: contentSnapshot)
-            if let idx = paperNotes.firstIndex(where: { $0.id == noteID }) {
-                paperNotes[idx] = updated
+        return await noteSaves.perform { [self] in
+            guard let noteID = selectedNoteID else { return false }
+            let content = noteContent
+            do {
+                let updated = try await updatePaperNoteUseCase.execute(
+                    noteID: noteID, title: nil, content: content, replacing: savedNoteContent
+                )
+                guard selectedNoteID == noteID else { return false }
+                if updated.id != noteID {
+                    paperNotes.insert(updated, at: 0)
+                    selectedNoteID = updated.id
+                    showTransientNotice("其他标签已修改原笔记，当前内容已保存到冲突副本")
+                } else if let index = paperNotes.firstIndex(where: { $0.id == noteID }) {
+                    paperNotes[index] = updated
+                }
+                savedNoteContent = content
+                hasUnsavedNoteChanges = noteContent != content
+                return true
+            } catch {
+                hasUnsavedNoteChanges = true
+                errorMessage = error.localizedDescription
+                return false
             }
-            if selectedNoteID == noteID, noteContent == contentSnapshot {
-                hasUnsavedNoteChanges = false
-            }
-        } catch {
-            errorMessage = error.localizedDescription
         }
     }
 
@@ -428,6 +479,7 @@ public final class ReaderViewModel: ObservableObject {
             do {
                 try await Task.sleep(nanoseconds: 1_000_000_000)
                 try Task.checkCancellation()
+                self?.noteSaveTask = nil
                 await self?.saveCurrentNote()
             } catch is CancellationError {
                 // 被取消说明有新的编辑，忽略
@@ -440,9 +492,7 @@ public final class ReaderViewModel: ObservableObject {
     /// 删除笔记
     func deleteNote(_ noteID: String) async {
         if selectedNoteID == noteID {
-            noteSaveTask?.cancel()
-            noteSaveTask = nil
-            hasUnsavedNoteChanges = false
+            guard await flushPendingNoteSave(), selectedNoteID == noteID else { return }
             activeNoteLoadToken = nil
         }
         do {
@@ -462,7 +512,7 @@ public final class ReaderViewModel: ObservableObject {
         guard !isGeneratingSkillNote else {
             return
         }
-        guard availableSkills.contains(where: { $0.id == skillID }) else {
+        guard noteSkillOptions.contains(where: { $0.id == skillID }) else {
             errorMessage = "未找到指定 Skill。"
             return
         }
@@ -473,6 +523,10 @@ public final class ReaderViewModel: ObservableObject {
 
         generateSkillNoteTask?.cancel()
         isGeneratingSkillNote = true
+        let token = UUID()
+        activeSkillNoteToken = token
+        let originalNoteID = selectedNoteID
+        let originalContent = noteContent
         streamingSkillNotePreview = ""
         let paperID = self.paperID
         let page = currentPage
@@ -482,8 +536,12 @@ public final class ReaderViewModel: ObservableObject {
         let contextRefs = selectedContext.map { [ContextReference(selection: $0)] } ?? []
 
         generateSkillNoteTask = Task { [weak self, generatePaperNoteWithSkillUseCase] in
+            defer {
+                if self?.activeSkillNoteToken == token { self?.finishSkillNoteGeneration() }
+            }
             do {
-                await self?.saveCurrentNote()
+                guard await self?.flushPendingNoteSave() == true else { throw CancellationError() }
+                try Task.checkCancellation()
                 let generated = try await generatePaperNoteWithSkillUseCase.executeStreaming(
                     paperID: paperID,
                     skillID: skillID,
@@ -495,45 +553,45 @@ public final class ReaderViewModel: ObservableObject {
                     contextRefs: contextRefs,
                     onChunk: { [weak self] accumulated in
                         await MainActor.run {
+                            guard self?.activeSkillNoteToken == token else { return }
                             self?.streamingSkillNotePreview = accumulated
                         }
                     }
                 )
                 try Task.checkCancellation()
-                await MainActor.run {
-                    self?.paperNotes.removeAll { $0.id == generated.note.id }
-                    self?.paperNotes.insert(generated.note, at: 0)
-                    self?.selectedNoteID = generated.note.id
-                    self?.noteContent = generated.content
-                    self?.hasUnsavedNoteChanges = false
-                    self?.noteLoadRequest = NoteLoadRequest(markdown: generated.content)
-                    self?.activeRightPanel = .notes
-                    self?.isGeneratingSkillNote = false
-                    self?.streamingSkillNotePreview = ""
-                    self?.generateSkillNoteTask = nil
+                guard let self, self.activeSkillNoteToken == token else { return }
+                self.paperNotes.removeAll { $0.id == generated.note.id }
+                self.paperNotes.insert(generated.note, at: 0)
+                // 不抢走生成期间切换或编辑的笔记。
+                if self.selectedNoteID == originalNoteID, self.noteContent == originalContent, self.activeNoteLoadToken == nil,
+                   await self.flushPendingNoteSave(), self.activeSkillNoteToken == token,
+                   self.selectedNoteID == originalNoteID, self.noteContent == originalContent, self.activeNoteLoadToken == nil {
+                    self.selectedNoteID = generated.note.id
+                    self.savedNoteContent = generated.content
+                    self.noteContent = generated.content
+                    self.noteLoadRequest = NoteLoadRequest(markdown: generated.content)
+                    self.activeRightPanel = .notes
+                } else if self.activeSkillNoteToken == token {
+                    self.showTransientNotice("已生成笔记「\(generated.note.title)」")
                 }
             } catch is CancellationError {
-                await MainActor.run {
-                    self?.isGeneratingSkillNote = false
-                    self?.streamingSkillNotePreview = ""
-                    self?.generateSkillNoteTask = nil
-                }
+                return
             } catch {
-                await MainActor.run {
-                    self?.errorMessage = error.localizedDescription
-                    self?.isGeneratingSkillNote = false
-                    self?.streamingSkillNotePreview = ""
-                    self?.generateSkillNoteTask = nil
-                }
+                if self?.activeSkillNoteToken == token { self?.errorMessage = error.localizedDescription }
             }
         }
     }
 
-    func cancelSkillNoteGeneration() {
-        generateSkillNoteTask?.cancel()
+    private func finishSkillNoteGeneration() {
+        activeSkillNoteToken = nil
         generateSkillNoteTask = nil
         isGeneratingSkillNote = false
         streamingSkillNotePreview = ""
+    }
+
+    func cancelSkillNoteGeneration() {
+        generateSkillNoteTask?.cancel()
+        finishSkillNoteGeneration()
     }
 
     deinit {
@@ -547,12 +605,16 @@ public final class ReaderViewModel: ObservableObject {
         generateSkillNoteTask?.cancel()
         noticeClearTask?.cancel()
         savePreferencesTask?.cancel()
-        cancellingSendTask?.cancel()
+        autoTitleTasks.values.forEach { $0.cancel() }
+        backfillAutoTitleTask?.cancel()
     }
 
     public func load() async {
         isLoading = true
-        defer { isLoading = false }
+        defer {
+            isLoading = false
+            applyPendingNavigationIfReady()
+        }
 
         do {
             let bundle = try await loadPaperForReadingUseCase.execute(
@@ -563,8 +625,14 @@ public final class ReaderViewModel: ObservableObject {
             attachment = bundle.attachment
             allAttachments = bundle.attachments
             documentURL = bundle.fileURL
-            currentPage = initialPageOverride ?? bundle.readerState?.currentPage ?? 0
+            currentPage = pendingNavigationRequest?.page ?? initialPageOverride ?? bundle.readerState?.currentPage ?? 0
             zoomScale = bundle.readerState?.zoomScale ?? 1.0
+
+            await loadNotes()
+            await reloadAnnotations()
+            await reloadFallbackOutline()
+            await reloadTranslationSettings()
+            try Task.checkCancellation()
 
             let projects: [ResearchProject]
             if let initialProjectID {
@@ -578,7 +646,7 @@ public final class ReaderViewModel: ObservableObject {
                         paperID: bundle.paper.id,
                         requestedProjectID: nil
                     )
-                    if selectedProjectID == initialProjectID {
+                    if chatSession == nil, !isChangingChat, selectedProjectID == initialProjectID {
                         selectedProjectID = nil
                     }
                 }
@@ -590,61 +658,60 @@ public final class ReaderViewModel: ObservableObject {
             }
             availableProjectContexts = projects
             let mainProjects = projects.filter { $0.mainPaperID == bundle.paper.id }
-            if selectedProjectID == nil, mainProjects.count == 1 {
+            if chatSession == nil, !isChangingChat, selectedProjectID == nil, mainProjects.count == 1 {
                 selectedProjectID = mainProjects[0].id
             }
-            await reloadSkills()
-            try await reloadChat()
-            await reloadChatSessions()
-            await refreshProjectSourceExclusionStatus(projectID: selectedProjectID)
-            await loadNotes()
-            await reloadAnnotations()
-            await reloadFallbackOutline()
-            await reloadTranslationSettings()
+            if chatSession == nil, !isChangingChat {
+                isChangingChat = true
+                defer { isChangingChat = false }
+                try await reloadChat()
+                await reloadChatSessions()
+                await refreshProjectSourceExclusionStatus(projectID: selectedProjectID)
+            }
+            try Task.checkCancellation()
             warmIndexesInBackground(paperID: bundle.paper.id, projectID: selectedProjectID)
+        } catch is CancellationError {
+            return
         } catch {
             errorMessage = error.localizedDescription
         }
     }
 
     func selectProjectContext(_ projectID: String?) async {
-        guard !isCreatingNewChat else {
-            return
-        }
-        let requestToken = UUID()
-        activeProjectContextToken = requestToken
-        activeSessionSwitchToken = nil
-        activeNewChatRequestToken = nil
-        stopSending()
-        selectedProjectID = projectID
-        pendingContextRefs = []
-        pendingChatImages = []
-        hasExcludedProjectSources = false
-        await awaitPendingCancellationIfNeeded()
-        guard activeProjectContextToken == requestToken else {
-            return
-        }
-        warmIndexesInBackground(paperID: paper?.id ?? paperID, projectID: projectID)
+        guard !isChangingChat, selectedProjectID != projectID || chatSession == nil else { return }
+        isChangingChat = true
+        defer { isChangingChat = false }
+        await prepareForSessionChange()
         do {
-            try await reloadChat()
-            guard activeProjectContextToken == requestToken else {
-                return
-            }
+            guard let paper else { return }
+            let loaded = try await loadChatUseCase.execute(
+                paperID: paper.id, paperTitle: paper.title, projectID: projectID
+            )
+            try Task.checkCancellation()
+            selectedProjectID = projectID
+            hasExcludedProjectSources = false
+            backfillAutoTitleTask?.cancel()
+            backfillAutoTitleTask = nil
+            chatSessions = []
+            applyChat(loaded)
+            warmIndexesInBackground(paperID: paper.id, projectID: projectID)
+            try await reloadChatModelProfiles(for: loaded.session)
             await reloadChatSessions()
-            guard activeProjectContextToken == requestToken else {
-                return
-            }
             await refreshProjectSourceExclusionStatus(projectID: projectID)
+            await reloadSkills()
+        } catch is CancellationError {
+            return
         } catch {
-            if activeProjectContextToken == requestToken {
-                errorMessage = error.localizedDescription
-            }
+            errorMessage = error.localizedDescription
         }
     }
 
     public func syncRequestedProjectContext(_ requestedProjectID: String?) async {
         guard let requestedProjectID else {
             await refreshProjectContexts()
+            if selectedProjectID != nil {
+                await selectProjectContext(nil)
+            }
             return
         }
         let targetPaperID = paper?.id ?? paperID
@@ -706,66 +773,32 @@ public final class ReaderViewModel: ObservableObject {
     }
 
     public func startNewChatSession() async {
-        guard !isSending, !isCreatingNewChat else {
-            return
-        }
-        guard let paper else {
-            return
-        }
-
-        isCreatingNewChat = true
-        let requestToken = UUID()
-        activeNewChatRequestToken = requestToken
-        activeSessionSwitchToken = nil
-        await savePreferencesTask?.value
-        await awaitPendingCancellationIfNeeded()
-        guard activeNewChatRequestToken == requestToken, !isSending else {
-            isCreatingNewChat = false
-            return
-        }
-        let expectedProjectID = selectedProjectID
-        defer { isCreatingNewChat = false }
-
+        guard !isChangingChat, let paper else { return }
+        isChangingChat = true
+        defer { isChangingChat = false }
+        await prepareForSessionChange()
         do {
-            let loadedChat = try await createChatSessionUseCase.execute(
-                paperID: paper.id,
-                paperTitle: paper.title,
-                projectID: expectedProjectID,
-                modelProfileID: selectedModelProfileID,
-                thinkingEnabled: true,
-                thinkingEffort: thinkingEffort
+            try Task.checkCancellation()
+            let loaded = try await createChatSessionUseCase.execute(
+                paperID: paper.id, paperTitle: paper.title, projectID: selectedProjectID,
+                modelProfileID: selectedModelProfileID, thinkingEnabled: true, thinkingEffort: thinkingEffort
             )
-            guard activeNewChatRequestToken == requestToken,
-                  selectedProjectID == expectedProjectID else {
-                if activeNewChatRequestToken == requestToken {
-                    activeNewChatRequestToken = nil
-                    try await reloadChat()
-                }
-                return
-            }
-            activeNewChatRequestToken = nil
-            chatSession = loadedChat.session
-            messages = loadedChat.messages
-            chatInput = ""
-            pendingContextRefs = []
-            pendingChatImages = []
-            streamingAssistantMessageID = nil
-            generationProgressText = nil
-            pendingContextTrace = nil
+            applyChat(loaded)
             isChatVisible = true
-            try await reloadChatModelProfiles(for: loadedChat.session)
+            try await reloadChatModelProfiles(for: loaded.session)
             await reloadChatSessions()
+        } catch is CancellationError {
+            return
         } catch {
-            if activeNewChatRequestToken == requestToken {
-                activeNewChatRequestToken = nil
-            }
             errorMessage = error.localizedDescription
         }
     }
 
-    func flushReaderStateForClose() async {
-        await flushPendingNoteSave()
+    @discardableResult
+    func flushReaderStateForClose() async -> Bool {
+        let saved = await flushPendingNoteSave()
         await saveReaderState()
+        return saved && !hasUnsavedNoteChanges
     }
 
     func saveReaderState() async {
@@ -828,219 +861,100 @@ public final class ReaderViewModel: ObservableObject {
     }
 
     public func sendMessage() {
-        guard !isSending else {
-            stopSending()
+        guard !isSending, !isChangingChat else { return }
+        guard let chatSession, chatSession.projectID == selectedProjectID else {
+            errorMessage = "对话尚未就绪，请稍后重试。"
             return
         }
-
-        guard !isCreatingNewChat else {
-            return
-        }
-
-        guard let chatSession else {
-            return
-        }
-
-        guard chatSession.projectID == selectedProjectID else {
-            errorMessage = "项目上下文正在切换，请稍后再发送。"
-            return
-        }
-
         let trimmed = chatInput.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !trimmed.isEmpty || !pendingChatImages.isEmpty else {
-            return
-        }
-
-        let currentContextRefs = pendingContextRefs
-        let currentAttachments = pendingChatImages
-        let messageContent = trimmed.isEmpty ? "请结合附带的论文截图回答或解释关键信息。" : trimmed
-        let userMessage = ChatMessage(
-            id: UUID().uuidString,
-            sessionID: chatSession.id,
-            role: .user,
-            content: messageContent,
-            contextRefs: currentContextRefs,
-            attachments: currentAttachments,
-            createdAt: Date()
+        guard !trimmed.isEmpty || !pendingChatImages.isEmpty else { return }
+        let message = ChatMessage(
+            id: UUID().uuidString, sessionID: chatSession.id, role: .user,
+            content: trimmed.isEmpty ? "请结合附带的论文截图回答或解释关键信息。" : trimmed,
+            contextRefs: pendingContextRefs, attachments: pendingChatImages, createdAt: Date()
         )
-        chatInput = ""
-        pendingContextRefs = []
-        pendingChatImages = []
-        pendingContextTrace = nil
-        startStreamingSend(
-            chatSession: chatSession,
-            userMessage: userMessage,
-            priorMessages: messages
-        )
+        startStreamingSend(ChatTurn(user: message, prior: messages))
     }
 
-    private func startStreamingSend(
-        chatSession: ChatSession,
-        userMessage: ChatMessage,
-        priorMessages: [ChatMessage]
-    ) {
-        let modelProfileIDForRequest = selectedModelProfileID
-        let thinkingEffortForRequest = thinkingEffort
-        var configuredSession = chatSession
-        configuredSession.modelProfileID = modelProfileIDForRequest
-        configuredSession.thinkingEnabled = true
-        configuredSession.thinkingEffort = thinkingEffortForRequest
-        self.chatSession = configuredSession
-
+    private func startStreamingSend(_ turn: ChatTurn) {
+        guard !isChangingChat, var session = chatSession, session.projectID == selectedProjectID,
+              conversation.begin(turn, sessionID: session.id) else { return }
+        if turn.replaced.isEmpty { currentDraft = ChatDraft(text: "") }
+        session.modelProfileID = selectedModelProfileID
+        session.thinkingEnabled = true
+        session.thinkingEffort = thinkingEffort
+        session.selectedSkillID = selectedSkillID
+        chatSession = session
         persistLastChatPreferences(
-            modelProfileID: modelProfileIDForRequest,
-            updateModelProfileID: modelProfileIDForRequest != nil,
-            thinkingEffort: thinkingEffortForRequest
+            modelProfileID: selectedModelProfileID,
+            updateModelProfileID: selectedModelProfileID != nil, thinkingEffort: thinkingEffort
         )
-
-        let requestToken = UUID()
-        let priorCancellation = cancellingSendTask
-        cancellingSendTask = nil
-        activeSendRequestToken = requestToken
-        lastCancelledSendToken = nil
-        let expectedSessionID = chatSession.id
-        let pageForRequest = currentPage
-        let attachmentIDForRequest = attachment?.id ?? attachmentID
-        let projectIDForRequest = configuredSession.projectID
-
-        messages.append(userMessage)
-        isSending = true
-        generationProgressText = SendChatMessageProgress.preparingContext.readerProgressText
-
-        sendTask = Task { [weak self, sendChatMessageUseCase] in
-            do {
-                await priorCancellation?.value
-                try Task.checkCancellation()
-                try await sendChatMessageUseCase.executeStreaming(
-                    session: configuredSession,
-                    currentMessages: priorMessages,
-                    userMessage: userMessage,
-                    currentPage: pageForRequest,
-                    currentAttachmentID: attachmentIDForRequest,
-                    projectID: projectIDForRequest,
-                    modelProfileID: modelProfileIDForRequest,
-                    thinkingEnabled: true,
-                    thinkingEffort: thinkingEffortForRequest,
-                    onEvent: { [weak self] event in
-                        await MainActor.run {
-                            self?.handleChatStreamEvent(
-                                event,
-                                requestToken: requestToken,
-                                expectedSessionID: expectedSessionID
-                            )
+        sendTask = turn.send(
+            using: sendChatMessageUseCase, session: session, currentPage: currentPage,
+            attachmentID: attachment?.id ?? attachmentID, allowToolCalls: allowToolCalls,
+            previouslyOfferedTools: previouslyOfferedTools,
+            receive: { [weak self] event in
+                guard let self, self.chatSession?.id == turn.user.sessionID else { return }
+                self.conversation.receive(event, for: turn)
+            },
+            finish: { [weak self] error in
+                guard let self, self.conversation.isCurrent(turn) else { return }
+                var draft = self.currentDraft
+                self.conversation.finish(turn, draft: &draft)
+                self.currentDraft = draft
+                self.sendTask = nil
+                if let error { self.errorMessage = error }
+                if let currentSession = self.chatSession, currentSession.id == turn.user.sessionID {
+                    if self.messages.count > turn.prior.count {
+                        let now = Date()
+                        self.chatSession?.updatedAt = now
+                        if let index = self.chatSessions.firstIndex(where: { $0.id == currentSession.id }) {
+                            self.chatSessions[index].updatedAt = now
                         }
                     }
-                )
-                try Task.checkCancellation()
-                await MainActor.run {
-                    self?.pruneUnpersistedStreamingAssistantIfEmpty(requestToken: requestToken)
-                    self?.finishSending(requestToken: requestToken)
-                }
-            } catch is CancellationError {
-                await MainActor.run {
-                    self?.pruneUnpersistedStreamingAssistantIfEmpty(requestToken: requestToken)
-                    self?.finishSending(requestToken: requestToken)
-                }
-            } catch {
-                await MainActor.run {
-                    self?.pruneUnpersistedStreamingAssistantIfEmpty(requestToken: requestToken)
-                    self?.errorMessage = error.localizedDescription
-                    self?.finishSending(requestToken: requestToken)
+                    self.scheduleAutoTitleIfNeeded(for: currentSession, messages: self.messages)
                 }
             }
-        }
+        )
     }
 
-    func regenerateAssistantMessage(_ messageID: String) async {
-        guard !isSending, !isCreatingNewChat, let truncateChatMessagesUseCase else {
-            return
-        }
-        await awaitPendingCancellationIfNeeded()
-        guard !isSending, !isCreatingNewChat, let chatSession else {
-            return
-        }
-        guard let assistantIndex = messages.firstIndex(where: { $0.id == messageID && $0.role == .assistant }) else {
-            return
-        }
-        guard let userIndex = messages[..<assistantIndex].lastIndex(where: { $0.role == .user }) else {
-            return
-        }
-        let targetUser = messages[userIndex]
-        let priorMessages = Array(messages[..<userIndex])
-        do {
-            try await truncateChatMessagesUseCase.execute(sessionID: chatSession.id, fromMessageIDInclusive: targetUser.id)
-            messages.removeSubrange(userIndex...)
-            let resentUser = ChatMessage(
-                id: UUID().uuidString,
-                sessionID: chatSession.id,
-                role: .user,
-                content: targetUser.content,
-                contextRefs: targetUser.contextRefs,
-                attachments: targetUser.attachments,
-                createdAt: Date()
-            )
-            startStreamingSend(chatSession: chatSession, userMessage: resentUser, priorMessages: priorMessages)
-        } catch {
-            errorMessage = error.localizedDescription
-        }
+    package func regenerateAssistantMessage(_ messageID: String) async {
+        guard !isSending, let turn = ChatTurn(retrying: messageID, in: messages) else { return }
+        startStreamingSend(turn)
     }
 
-    func editAndResendUserMessage(_ messageID: String, newContent: String) async {
-        guard !isSending, !isCreatingNewChat, let truncateChatMessagesUseCase else {
-            return
-        }
-        await awaitPendingCancellationIfNeeded()
-        guard !isSending, !isCreatingNewChat, let chatSession else {
-            return
-        }
-        let trimmed = newContent.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !trimmed.isEmpty,
-              let userIndex = messages.firstIndex(where: { $0.id == messageID && $0.role == .user }) else {
-            return
-        }
-        let originalUser = messages[userIndex]
-        let priorMessages = Array(messages[..<userIndex])
-        do {
-            try await truncateChatMessagesUseCase.execute(sessionID: chatSession.id, fromMessageIDInclusive: originalUser.id)
-            messages.removeSubrange(userIndex...)
-            let editedUser = ChatMessage(
-                id: UUID().uuidString,
-                sessionID: chatSession.id,
-                role: .user,
-                content: trimmed,
-                contextRefs: originalUser.contextRefs,
-                attachments: originalUser.attachments,
-                createdAt: Date()
-            )
-            startStreamingSend(chatSession: chatSession, userMessage: editedUser, priorMessages: priorMessages)
-        } catch {
-            errorMessage = error.localizedDescription
-        }
+    package func editAndResendUserMessage(_ messageID: String, newContent: String) async {
+        guard !isSending,
+              let turn = ChatTurn(retrying: messageID, in: messages, editedContent: newContent) else { return }
+        startStreamingSend(turn)
     }
 
     func renameChatSession(_ sessionID: String, title: String) async {
         guard let renameChatSessionUseCase else { return }
+        autoTitleTasks.removeValue(forKey: sessionID)?.cancel()
         do {
             let updatedTitle = try await renameChatSessionUseCase.execute(sessionID: sessionID, title: title)
-            if let index = chatSessions.firstIndex(where: { $0.id == sessionID }) {
-                chatSessions[index].title = updatedTitle
-            }
-            if chatSession?.id == sessionID {
-                chatSession?.title = updatedTitle
-            }
+            applyGeneratedChatTitle(updatedTitle, for: sessionID)
         } catch {
             errorMessage = error.localizedDescription
         }
     }
 
     func deleteChatSession(_ sessionID: String) async {
-        guard !isSending, !isCreatingNewChat, let deleteChatSessionUseCase else { return }
-        await awaitPendingCancellationIfNeeded()
-        guard !isSending, !isCreatingNewChat else { return }
+        guard !isSending, !isChangingChat, let deleteChatSessionUseCase,
+              chatSessions.contains(where: { $0.id == sessionID }) else { return }
+        autoTitleTasks.removeValue(forKey: sessionID)?.cancel()
+        isChangingChat = true
+        defer { isChangingChat = false }
+        await prepareForSessionChange()
         do {
             try await deleteChatSessionUseCase.execute(sessionID: sessionID)
             chatSessions.removeAll { $0.id == sessionID }
+            drafts[sessionID] = nil
             if chatSession?.id == sessionID {
+                chatSession = nil
+                conversation = ChatTurnState()
+                currentDraft = ChatDraft(text: "")
                 try await reloadChat()
                 await reloadChatSessions()
             }
@@ -1049,11 +963,12 @@ public final class ReaderViewModel: ObservableObject {
         }
     }
 
-    func saveMessageToCurrentNote(_ content: String) async {
+    @discardableResult
+    package func saveMessageToCurrentNote(_ content: String) async -> Bool {
         let trimmed = content.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !trimmed.isEmpty else { return }
+        guard !trimmed.isEmpty else { return false }
         let block = "### AI 回答摘录\n\n\(trimmed)"
-        await appendMarkdownToCurrentNote(titleSuggestion: "阅读摘录与对话", markdown: block, switchToNotesPanel: false)
+        return await appendMarkdownToCurrentNote(titleSuggestion: "阅读摘录与对话", markdown: block, switchToNotesPanel: false)
     }
 
     func clipSelectionToCurrentNote() async {
@@ -1073,19 +988,23 @@ public final class ReaderViewModel: ObservableObject {
         await appendMarkdownToCurrentNote(titleSuggestion: "论文划词摘录", markdown: lines, switchToNotesPanel: false)
     }
 
+    @discardableResult
     private func appendMarkdownToCurrentNote(
         titleSuggestion: String,
         markdown: String,
         switchToNotesPanel: Bool
-    ) async {
+    ) async -> Bool {
         do {
             if selectedNoteID == nil {
                 if let firstNote = paperNotes.first {
-                    await selectNote(firstNote.id)
+                    guard await selectNote(firstNote.id) else {
+                        return false
+                    }
                 } else {
                     let note = try await createPaperNoteUseCase.execute(paperID: paperID, title: titleSuggestion)
                     paperNotes.insert(note, at: 0)
                     selectedNoteID = note.id
+                    savedNoteContent = ""
                     noteContent = ""
                 }
             }
@@ -1093,94 +1012,19 @@ public final class ReaderViewModel: ObservableObject {
             noteContent += separator + markdown
             noteLoadRequest = NoteLoadRequest(markdown: noteContent)
             hasUnsavedNoteChanges = true
-            await saveCurrentNote()
+            guard await saveCurrentNote() else {
+                return false
+            }
             if switchToNotesPanel {
                 activeRightPanel = .notes
                 isChatVisible = true
             }
             let noteTitle = paperNotes.first(where: { $0.id == selectedNoteID })?.title ?? "当前笔记"
             showTransientNotice("已保存到「\(noteTitle)」")
+            return true
         } catch {
             errorMessage = error.localizedDescription
-        }
-    }
-
-    private func handleChatStreamEvent(
-        _ event: SendChatMessageStreamEvent,
-        requestToken: UUID,
-        expectedSessionID: String
-    ) {
-        let isActiveRequest = activeSendRequestToken == requestToken
-        let isCancelledCompletion: Bool
-        if case .assistantCompleted = event, lastCancelledSendToken == requestToken {
-            isCancelledCompletion = true
-        } else {
-            isCancelledCompletion = false
-        }
-        guard (isActiveRequest || isCancelledCompletion),
-              chatSession?.id == expectedSessionID else {
-            return
-        }
-
-        switch event {
-        case .progress(let progress):
-            if progress == .thinking, isShowingStreamingReasoningCard {
-                generationProgressText = nil
-            } else {
-                generationProgressText = progress.readerProgressText
-            }
-
-        case .assistantStarted(let message):
-            guard message.sessionID == expectedSessionID else {
-                return
-            }
-            streamingAssistantMessageID = message.id
-            if !messages.contains(where: { $0.id == message.id }) {
-                messages.append(message)
-            }
-
-        case .contextPrepared(let trace):
-            pendingContextTrace = trace
-
-        case .assistantReasoningDelta(let messageID, let delta):
-            guard streamingAssistantMessageID == messageID,
-                  let index = messages.firstIndex(where: { $0.id == messageID }),
-                  messages[index].sessionID == expectedSessionID else {
-                return
-            }
-            let updatedReasoning = (messages[index].reasoningContent ?? "") + delta
-            messages[index].reasoningContent = updatedReasoning
-            if !updatedReasoning.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
-                generationProgressText = nil
-            }
-
-        case .assistantDelta(let messageID, let delta):
-            guard streamingAssistantMessageID == messageID,
-                  let index = messages.firstIndex(where: { $0.id == messageID }),
-                  messages[index].sessionID == expectedSessionID else {
-                return
-            }
-            messages[index].content += delta
-            generationProgressText = nil
-
-        case .assistantCompleted(let message):
-            guard message.sessionID == expectedSessionID else {
-                return
-            }
-            if let index = messages.firstIndex(where: { $0.id == message.id }) {
-                messages[index] = message
-            } else if !message.content.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
-                        || !(message.reasoningContent ?? "").trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
-                messages.append(message)
-            }
-            if streamingAssistantMessageID == message.id {
-                streamingAssistantMessageID = nil
-            }
-            if lastCancelledSendToken == requestToken {
-                lastCancelledSendToken = nil
-            }
-            generationProgressText = nil
-            pendingContextTrace = nil
+            return false
         }
     }
 
@@ -1210,17 +1054,10 @@ public final class ReaderViewModel: ObservableObject {
         )
     }
 
-    func stopSending() {
-        let runningTask = sendTask
-        if let activeToken = activeSendRequestToken {
-            lastCancelledSendToken = activeToken
-        }
-        pruneUnpersistedStreamingAssistantIfEmpty()
-        runningTask?.cancel()
-        if let runningTask {
-            cancellingSendTask = runningTask
-        }
-        finishSending()
+    package func stopSending() {
+        guard isSending, !isStopping else { return }
+        conversation.stop()
+        sendTask?.cancel()
     }
 
     func translateSelection() {
@@ -1363,7 +1200,7 @@ public final class ReaderViewModel: ObservableObject {
                 )
                 let currentAttachmentID = await MainActor.run { self?.attachment?.id }
                 let refreshedAttachments = try? await loadPaperForReadingUseCase
-                    .execute(paperID: currentPaperID, attachmentID: currentAttachmentID)
+                    .execute(paperID: currentPaperID, attachmentID: currentAttachmentID, recordOpen: false)
                     .attachments
                 await MainActor.run {
                     guard let self, self.activeFullTextTranslationToken == requestToken else {
@@ -1374,6 +1211,9 @@ public final class ReaderViewModel: ObservableObject {
                     }
                     self.finishFullTextTranslation { $0 = .completed(outcome) }
                     self.scheduleFullTextTranslationCompletionDismiss(for: outcome)
+                    NotificationCenter.default.post(name: .paperReaderAttachmentsDidChange, object: nil,
+                                                    userInfo: ["paperID": currentPaperID])
+                    NotificationCenter.default.post(name: .paperReaderLibraryDidChange, object: nil)
                 }
             } catch is CancellationError {
                 await MainActor.run {
@@ -1529,10 +1369,19 @@ public final class ReaderViewModel: ObservableObject {
     }
 
     func jumpToPage(_ pageIndex: Int) {
-        navigateToPage(pageIndex, recordHistory: true)
+        if contentKind != .pdf, let primary = allAttachments.first(where: { $0.role == .paper }) {
+            Task { await switchAttachment(primary.id, targetPage: pageIndex) }
+        } else {
+            navigateToPage(pageIndex, recordHistory: true)
+        }
     }
 
-    func navigateToPage(_ pageIndex: Int, recordHistory: Bool = true) {
+    package func navigateToPage(_ pageIndex: Int, recordHistory: Bool = true) {
+        guard pageCount > 0, documentURL != nil, !isLoading else {
+            pendingNavigationRequest = (max(0, pageIndex), recordHistory)
+            return
+        }
+        pendingNavigationRequest = nil
         let upperBound = max(pageCount - 1, 0)
         let clamped = min(max(0, pageIndex), upperBound)
         if recordHistory && clamped != currentPage {
@@ -1543,6 +1392,17 @@ public final class ReaderViewModel: ObservableObject {
             navForwardStack.removeAll()
         }
         currentPage = clamped
+    }
+
+    package func applyPendingNavigationIfReady() {
+        guard let request = pendingNavigationRequest,
+              pageCount > 0,
+              documentURL != nil,
+              !isLoading else {
+            return
+        }
+        pendingNavigationRequest = nil
+        navigateToPage(request.page, recordHistory: request.recordHistory)
     }
 
     func navigateBack() {
@@ -1558,8 +1418,26 @@ public final class ReaderViewModel: ObservableObject {
     }
 
     func openCitation(_ entry: ChatContextTraceEntry) {
-        if entry.paperID == paper?.id, let pageStart = entry.pageStart {
-            navigateToPage(pageStart, recordHistory: true)
+        if entry.paperID == nil, let page = entry.pageStart {
+            jumpToPage(page)
+            return
+        }
+        if entry.paperID == paper?.id {
+            if let targetAttachmentID = entry.attachmentID, targetAttachmentID != attachment?.id {
+                let targetPage = entry.pageStart
+                Task { @MainActor [weak self] in
+                    await self?.switchAttachment(targetAttachmentID, targetPage: targetPage)
+                }
+                return
+            }
+            if let pageStart = entry.pageStart {
+                jumpToPage(pageStart)
+            } else if entry.sourceType == .paperAnnotations {
+                isLeftDrawerVisible = true
+                leftDrawerTab = .annotations
+            } else {
+                showTransientNotice("当前来源已打开")
+            }
             return
         }
         if let targetPaperID = entry.paperID {
@@ -1569,20 +1447,37 @@ public final class ReaderViewModel: ObservableObject {
 
     // MARK: - 附件切换、标注、书签、查找与对照分屏
 
-    func switchAttachment(_ newAttachmentID: String) async {
-        guard attachment?.id != newAttachmentID else { return }
+    func switchAttachment(_ newAttachmentID: String, targetPage: Int? = nil) async {
+        let token = UUID()
+        attachmentSwitchToken = token
+        if attachment?.id == newAttachmentID {
+            if let targetPage {
+                navigateToPage(targetPage, recordHistory: true)
+            }
+            return
+        }
         await saveReaderState()
-        closeFindBar()
+        guard token == attachmentSwitchToken, !Task.isCancelled else { return }
         do {
             let bundle = try await loadPaperForReadingUseCase.execute(
                 paperID: paperID,
                 attachmentID: newAttachmentID
             )
+            guard token == attachmentSwitchToken, !Task.isCancelled else { return }
+            closeFindBar()
             attachmentID = bundle.attachment.id
             attachment = bundle.attachment
             allAttachments = bundle.attachments
+            pageCount = 0
             documentURL = bundle.fileURL
-            currentPage = bundle.readerState?.currentPage ?? 0
+            if let targetPage, bundle.attachment.previewKind == .pdf {
+                let normalized = max(0, targetPage)
+                pendingNavigationRequest = (normalized, false)
+                currentPage = normalized
+            } else {
+                pendingNavigationRequest = nil
+                currentPage = bundle.readerState?.currentPage ?? 0
+            }
             zoomScale = bundle.readerState?.zoomScale ?? 1.0
             outlineItems = []
             navBackStack = []
@@ -1594,8 +1489,60 @@ public final class ReaderViewModel: ObservableObject {
             }
             await reloadAnnotations()
             await reloadFallbackOutline()
+            applyPendingNavigationIfReady()
         } catch {
+            guard token == attachmentSwitchToken, !Task.isCancelled else { return }
             errorMessage = error.localizedDescription
+        }
+    }
+
+    func applyExternalPaperTitle(_ newTitle: String) {
+        let trimmed = newTitle.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty, var currentPaper = paper, currentPaper.title != trimmed else {
+            return
+        }
+        currentPaper.title = trimmed
+        paper = currentPaper
+    }
+
+    func refreshAttachmentsAfterExternalChange(deletedAttachmentID: String?) async {
+        let token = UUID()
+        attachmentRefreshToken = token
+        let originalID = attachment?.id
+        do {
+            let requestedAttachmentID = (deletedAttachmentID != nil && attachment?.id == deletedAttachmentID)
+                ? nil
+                : attachment?.id
+            let bundle = try await loadPaperForReadingUseCase.execute(
+                paperID: paperID,
+                attachmentID: requestedAttachmentID, recordOpen: false
+            )
+            guard token == attachmentRefreshToken, attachment?.id == originalID, !Task.isCancelled else { return }
+            paper = bundle.paper
+            allAttachments = bundle.attachments
+            if attachment?.id != bundle.attachment.id || documentURL != bundle.fileURL {
+                closeFindBar()
+                attachmentID = bundle.attachment.id
+                attachment = bundle.attachment
+                pageCount = 0
+                documentURL = bundle.fileURL
+                pendingNavigationRequest = nil
+                currentPage = bundle.readerState?.currentPage ?? 0
+                zoomScale = bundle.readerState?.zoomScale ?? 1.0
+                outlineItems = []
+                navBackStack = []
+                navForwardStack = []
+                clearSelection()
+                dismissAnnotationPopover()
+                if bundle.attachment.previewKind != .pdf {
+                    exitImmersiveMode()
+                }
+                await reloadAnnotations()
+                await reloadFallbackOutline()
+                applyPendingNavigationIfReady()
+            }
+        } catch {
+            // 外部同步失败时不打断当前阅读会话
         }
     }
 
@@ -1622,10 +1569,13 @@ public final class ReaderViewModel: ObservableObject {
     func reloadAnnotations() async {
         guard let listPaperAnnotationsUseCase else { return }
         do {
-            annotations = try await listPaperAnnotationsUseCase.execute(
+            let requestedID = attachment?.id
+            let loaded = try await listPaperAnnotationsUseCase.execute(
                 paperID: paperID,
-                attachmentID: attachment?.id
+                attachmentID: requestedID
             )
+            guard attachment?.id == requestedID else { return }
+            annotations = loaded
         } catch {
             // 静默失败
         }
@@ -1636,7 +1586,9 @@ public final class ReaderViewModel: ObservableObject {
               let attID = attachment?.id else {
             return
         }
-        fallbackOutlineItems = await loadPaperSectionsUseCase.execute(paperID: paperID, attachmentID: attID)
+        let items = await loadPaperSectionsUseCase.execute(paperID: paperID, attachmentID: attID)
+        guard attachment?.id == attID else { return }
+        fallbackOutlineItems = items
     }
 
     var activeClickedAnnotation: PaperAnnotation? {
@@ -1699,6 +1651,7 @@ public final class ReaderViewModel: ObservableObject {
     }
 
     func dismissAnnotationPopover() {
+        guard activeAnnotationPopoverID != nil || activeAnnotationPopoverAnchorRect != nil else { return }
         activeAnnotationPopoverID = nil
         activeAnnotationPopoverAnchorRect = nil
     }
@@ -1883,7 +1836,7 @@ public final class ReaderViewModel: ObservableObject {
         }
         let targetAnnotations = annotations.filter { attachment == nil || $0.attachmentID == attachment?.id }
         guard !targetAnnotations.isEmpty else {
-            noteActionNoticeMessage = "当前暂无可汇总的标注或书签"
+            showTransientNotice("当前暂无可汇总的标注或书签")
             return
         }
         let markdown = formatAnnotationsAsMarkdownUseCase.execute(
@@ -1944,8 +1897,11 @@ public final class ReaderViewModel: ObservableObject {
     }
 
     func updateFindMatchState(current: Int, total: Int) {
-        searchState.currentMatchIndex = current
-        searchState.totalMatches = total
+        guard searchState.isVisible, !searchState.query.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty,
+              searchState.isSearching || current != searchState.currentMatchIndex || total != searchState.totalMatches else { return }
+        searchState = PDFSearchState(
+            query: searchState.query, currentMatchIndex: current, totalMatches: total, isVisible: true
+        )
     }
 
     func resolveChatImageURL(relativePath: String) -> URL? {
@@ -2103,73 +2059,148 @@ public final class ReaderViewModel: ObservableObject {
         }
     }
 
-    private func reloadChat() async throws {
-        guard let paper else {
-            return
+    private var currentDraft: ChatDraft {
+        get { ChatDraft(text: chatInput, references: pendingContextRefs, images: pendingChatImages) }
+        set {
+            chatInput = newValue.text
+            pendingContextRefs = newValue.references
+            pendingChatImages = newValue.images
         }
-        streamingAssistantMessageID = nil
-        activeSendRequestToken = nil
-        let loadedChat = try await loadChatUseCase.execute(
-            paperID: paper.id,
-            paperTitle: paper.title,
-            projectID: selectedProjectID
+    }
+
+    private func prepareForSessionChange() async {
+        isShowingSessionList = false
+        sessionListRequest = UUID()
+        stopSending()
+        await sendTask?.value
+        await saveConfigurationTask?.value
+        await savePreferencesTask?.value
+    }
+
+    private func applyChat(_ loaded: LoadedChat) {
+        if let previous = chatSession?.id, previous != loaded.session.id {
+            drafts[previous] = currentDraft.isEmpty ? nil : currentDraft
+        }
+        if chatSession?.id != loaded.session.id {
+            currentDraft = drafts.removeValue(forKey: loaded.session.id) ?? ChatDraft(text: "")
+        }
+        chatSession = loaded.session
+        conversation = ChatTurnState(messages: loaded.messages)
+        selectedModelProfileID = loaded.session.modelProfileID
+        thinkingEffort = loaded.session.thinkingEffort
+        selectedSkillID = loaded.session.selectedSkillID
+    }
+
+    private func reloadChat() async throws {
+        guard let paper else { return }
+        let loaded = try await loadChatUseCase.execute(
+            paperID: paper.id, paperTitle: paper.title, projectID: selectedProjectID
         )
-        chatSession = loadedChat.session
-        messages = loadedChat.messages
+        applyChat(loaded)
+        try await reloadChatModelProfiles(for: loaded.session)
         await reloadSkills()
-        try await reloadChatModelProfiles(for: loadedChat.session)
     }
 
     private func reloadChatSessions() async {
         guard let paper else { return }
+        let request = UUID()
+        sessionListRequest = request
+        let projectID = selectedProjectID
         do {
-            chatSessions = try await listChatSessionsUseCase.execute(
-                paperID: paper.id,
-                projectID: selectedProjectID
-            )
+            let sessions = try await listChatSessionsUseCase.execute(paperID: paper.id, projectID: projectID)
+            guard sessionListRequest == request, selectedProjectID == projectID else { return }
+            chatSessions = sessions
+            scheduleAutoTitleBackfillIfNeeded(for: sessions)
         } catch {
-            // 静默失败，会话列表只是辅助功能
+            if sessionListRequest == request, isShowingSessionList { errorMessage = error.localizedDescription }
+        }
+    }
+
+    private func applyGeneratedChatTitle(_ title: String, for sessionID: String) {
+        if let index = chatSessions.firstIndex(where: { $0.id == sessionID }) {
+            chatSessions[index].title = title
+        }
+        if chatSession?.id == sessionID {
+            chatSession?.title = title
+        }
+    }
+
+    private func scheduleAutoTitleIfNeeded(for session: ChatSession, messages: [ChatMessage]) {
+        guard let generateChatSessionTitleUseCase else { return }
+        guard ChatSessionTitlePolicy.isDefaultTitle(session.title) else { return }
+        guard messages.contains(where: {
+            $0.role == .assistant && !$0.content.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+        }) else {
+            return
+        }
+        guard autoTitleTasks[session.id] == nil else { return }
+        let preferredModelProfileID = selectedModelProfileID ?? session.modelProfileID
+        autoTitleTasks[session.id] = Task { [weak self] in
+            defer { self?.autoTitleTasks[session.id] = nil }
+            let updatedTitle = await generateChatSessionTitleUseCase.executeIfNeeded(
+                session: session,
+                messages: messages,
+                preferredModelProfileID: preferredModelProfileID
+            )
+            guard !Task.isCancelled, let updatedTitle else { return }
+            self?.applyGeneratedChatTitle(updatedTitle, for: session.id)
+        }
+    }
+
+    private func scheduleAutoTitleBackfillIfNeeded(for sessions: [ChatSession]) {
+        guard let generateChatSessionTitleUseCase else { return }
+        let activeStreamingSessionID = isSending ? chatSession?.id : nil
+        let candidates = sessions.filter { session in
+            ChatSessionTitlePolicy.isDefaultTitle(session.title)
+                && autoTitleTasks[session.id] == nil
+                && session.id != activeStreamingSessionID
+        }
+        guard !candidates.isEmpty else { return }
+        backfillAutoTitleTask?.cancel()
+        let preferredModelProfileID = selectedModelProfileID
+        backfillAutoTitleTask = Task { [weak self] in
+            let applyTitle: @MainActor @Sendable (String, String) -> Void = { [weak self] sessionID, title in
+                self?.applyGeneratedChatTitle(title, for: sessionID)
+            }
+            _ = await generateChatSessionTitleUseCase.backfillDefaultTitlesIfNeeded(
+                sessions: candidates,
+                preferredModelProfileID: preferredModelProfileID,
+                maxCount: 8,
+                onTitleUpdated: { sessionID, title in
+                    await applyTitle(sessionID, title)
+                }
+            )
+            guard !Task.isCancelled else { return }
+            self?.backfillAutoTitleTask = nil
         }
     }
 
     func toggleChatHistoryList() async {
-        guard !isCreatingNewChat else {
-            return
-        }
-
-        if isShowingSessionList {
-            isShowingSessionList = false
-            return
-        }
-
-        await reloadChatSessions()
-        isShowingSessionList = true
+        guard !isChangingChat else { return }
+        isShowingSessionList.toggle()
+        if isShowingSessionList { await reloadChatSessions() }
     }
 
     public func switchToSession(_ sessionID: String) async {
-        guard !isSending, !isCreatingNewChat else { return }
+        guard !isChangingChat else { return }
         isShowingSessionList = false
-        let requestToken = UUID()
-        activeSessionSwitchToken = requestToken
-        activeNewChatRequestToken = nil
-        await awaitPendingCancellationIfNeeded()
-        guard activeSessionSwitchToken == requestToken, !isSending, !isCreatingNewChat else { return }
+        guard sessionID != chatSession?.id else { return }
+        isChangingChat = true
+        defer { isChangingChat = false }
+        await prepareForSessionChange()
         do {
-            let loadedChat = try await switchChatSessionUseCase.execute(sessionID: sessionID)
-            guard activeSessionSwitchToken == requestToken, !isSending, !isCreatingNewChat else { return }
-            chatSession = loadedChat.session
-            messages = loadedChat.messages
-            chatInput = ""
-            pendingContextRefs = []
-            pendingChatImages = []
-            streamingAssistantMessageID = nil
-            generationProgressText = nil
-            pendingContextTrace = nil
-            try await reloadChatModelProfiles(for: loadedChat.session)
+            try Task.checkCancellation()
+            let loaded = try await switchChatSessionUseCase.execute(
+                sessionID: sessionID, scope: .paper, paperID: paperID, projectID: selectedProjectID
+            )
+            try Task.checkCancellation()
+            applyChat(loaded)
+            try await reloadChatModelProfiles(for: loaded.session)
+            await reloadSkills()
+        } catch is CancellationError {
+            return
         } catch {
-            if activeSessionSwitchToken == requestToken {
-                errorMessage = error.localizedDescription
-            }
+            errorMessage = error.localizedDescription
         }
     }
 
@@ -2252,7 +2283,9 @@ public final class ReaderViewModel: ObservableObject {
         self.chatSession?.thinkingEffort = effort
         self.chatSession?.selectedSkillID = selectedSkillID
 
-        Task { [weak self, saveChatSessionConfigurationUseCase] in
+        let previous = saveConfigurationTask
+        saveConfigurationTask = Task { [weak self, saveChatSessionConfigurationUseCase] in
+            await previous?.value
             do {
                 try await saveChatSessionConfigurationUseCase.execute(
                     sessionID: chatSession.id,
@@ -2262,9 +2295,8 @@ public final class ReaderViewModel: ObservableObject {
                     selectedSkillID: selectedSkillID
                 )
             } catch {
-                await MainActor.run {
-                    self?.errorMessage = error.localizedDescription
-                }
+                guard self?.chatSession?.id == chatSession.id else { return }
+                self?.errorMessage = error.localizedDescription
             }
         }
     }
@@ -2296,12 +2328,47 @@ public final class ReaderViewModel: ObservableObject {
         persistChatConfiguration()
     }
 
-    func reloadSkills() async {
+    func reloadSkills(allowClearingSelection: Bool = true) async {
         do {
             availableSkills = try await listSkillsUseCase.execute()
+            if allowClearingSelection,
+               let currentSkillID = selectedSkillID,
+               !availableSkills.contains(where: { $0.id == currentSkillID }) {
+                selectedSkillID = nil
+                persistChatConfiguration()
+            }
         } catch {
             // ignore
         }
+        await refreshAgentToolsStatus()
+    }
+
+    func refreshAgentToolsStatus() async {
+        guard let loadAgentToolsStatusUseCase else {
+            return
+        }
+        let sessionForContext = chatSession ?? ChatSession(
+            id: "preview-\(paperID)",
+            paperID: paper?.id ?? paperID,
+            projectID: selectedProjectID,
+            sessionScope: .paper,
+            title: paper?.title ?? "",
+            createdAt: Date(),
+            updatedAt: Date()
+        )
+        let context = LLMToolExecutionContext(
+            session: sessionForContext,
+            currentPage: currentPage,
+            currentAttachmentID: attachment?.id ?? attachmentID,
+            projectID: selectedProjectID ?? chatSession?.projectID,
+            contextRefs: pendingContextRefs
+        )
+        let refreshID = UUID()
+        toolsRefreshID = refreshID
+        let summary = await loadAgentToolsStatusUseCase.execute(context: context)
+        guard !Task.isCancelled, refreshID == toolsRefreshID, selectedProjectID == context.projectID else { return }
+        previouslyOfferedTools.formUnion(summary.availableTools.map(\.name))
+        agentToolsSummary = summary
     }
 
     private func warmIndexesInBackground(paperID: String, projectID: String?) {
@@ -2319,36 +2386,6 @@ public final class ReaderViewModel: ObservableObject {
         }
     }
 
-    private var isShowingStreamingReasoningCard: Bool {
-        guard let streamingID = streamingAssistantMessageID,
-              let message = messages.first(where: { $0.id == streamingID }) else {
-            return false
-        }
-        return !(message.reasoningContent ?? "").trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
-    }
-
-    private func awaitPendingCancellationIfNeeded() async {
-        guard let pending = cancellingSendTask else {
-            return
-        }
-        await pending.value
-        if cancellingSendTask == pending {
-            cancellingSendTask = nil
-        }
-    }
-
-    private func pruneUnpersistedStreamingAssistantIfEmpty(requestToken: UUID? = nil) {
-        if let requestToken, activeSendRequestToken != requestToken {
-            return
-        }
-        guard let streamingID = streamingAssistantMessageID,
-              let index = messages.firstIndex(where: { $0.id == streamingID }),
-              messages[index].content.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else {
-            return
-        }
-        messages.remove(at: index)
-    }
-
     private func refreshProjectSourceExclusionStatus(projectID: String?) async {
         guard let projectID, let listProjectSourceIndexStatusUseCase else {
             if selectedProjectID == projectID {
@@ -2361,18 +2398,6 @@ public final class ReaderViewModel: ObservableObject {
             return
         }
         hasExcludedProjectSources = statuses.contains(where: \.isExcluded)
-    }
-
-    private func finishSending(requestToken: UUID? = nil) {
-        if let requestToken, activeSendRequestToken != requestToken {
-            return
-        }
-        sendTask = nil
-        isSending = false
-        streamingAssistantMessageID = nil
-        generationProgressText = nil
-        pendingContextTrace = nil
-        activeSendRequestToken = nil
     }
 
     private func resetSelectionTranslationState() {
@@ -2404,7 +2429,7 @@ extension SendChatMessageProgress {
         case .thinking:
             return "正在思考"
         case .readingContext:
-            return "正在构建论文知识库"
+            return "正在调用工具检索"
         case .organizingAnswer:
             return "正在组织回答"
         }

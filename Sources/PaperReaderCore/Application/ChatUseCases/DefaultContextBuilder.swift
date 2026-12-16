@@ -16,6 +16,7 @@ public struct DefaultContextBuilder: ContextBuilder {
     private let attachmentRepository: AttachmentRepository
     private let fileStorageService: FileStorageService
     private let textExtractionService: PDFTextExtractionService
+    private let sourceTextExtractionService: TextExtractionService?
     private let buildProjectContextUseCase: BuildProjectContextUseCase
     private let retrievePaperTextChunksUseCase: RetrievePaperTextChunksUseCase?
     private let modelProfileRepository: ModelProfileRepository?
@@ -40,6 +41,7 @@ public struct DefaultContextBuilder: ContextBuilder {
         sourcePreferenceRepository: ProjectSourcePreferenceRepository? = nil,
         skillRepository: SkillRepository? = nil,
         paperAnnotationRepository: PaperAnnotationRepository? = nil,
+        sourceTextExtractionService: TextExtractionService? = nil,
         contextComposer: ContextComposer = ContextComposer(),
         contextRetrievalPolicy: ContextRetrievalPolicy = .balanced
     ) {
@@ -47,6 +49,7 @@ public struct DefaultContextBuilder: ContextBuilder {
         self.attachmentRepository = attachmentRepository
         self.fileStorageService = fileStorageService
         self.textExtractionService = textExtractionService
+        self.sourceTextExtractionService = sourceTextExtractionService
         self.buildProjectContextUseCase = buildProjectContextUseCase
         self.retrievePaperTextChunksUseCase = retrievePaperTextChunksUseCase
         self.modelProfileRepository = modelProfileRepository
@@ -74,12 +77,15 @@ public struct DefaultContextBuilder: ContextBuilder {
         let modelProfile = try await resolvedModelProfile(for: request)
         let budget = ContextBudget.default(modelProfile: modelProfile, userMessage: request.userMessage.content)
         let effectiveProjectID = request.projectID ?? request.session.projectID
-        let exclusionPolicy = try await sourceExclusionPolicy(projectID: effectiveProjectID)
+        let exclusionPolicy = try await ProjectSourceExclusionPolicy.load(
+            projectID: effectiveProjectID,
+            from: sourcePreferenceRepository
+        )
         let allowAutomaticContext = request.automaticContextEnabled
         let allowConversationCarryover = allowAutomaticContext && !exclusionPolicy.hasExclusions
         var sources: [ContextSource] = []
         var order = 0
-        let sessionSummary = allowConversationCarryover
+        let sessionSummary = allowConversationCarryover && request.includeStoredSummaries
             ? await storedSessionSummary(sessionID: request.session.id)
             : nil
         func appendSource(_ source: ContextSource) {
@@ -99,22 +105,27 @@ public struct DefaultContextBuilder: ContextBuilder {
             order += 1
         }
 
-        let baseSystemPrompt = "你是一个严谨的论文阅读助手。请优先依据提供的论文来源、项目来源、标注、选区和页面上下文回答；如果上下文不足、需要定位论文证据或需要跨项目对比，请先调用本地检索工具再回答；如果用户询问某一章/节但只找到 roadmap、摘要或未来工作中的间接描述，必须说明尚未找到该章/节正文证据；如果仍缺少证据，请明确说明缺少哪些信息，不要编造。"
+        let baseSystemPrompt = """
+        你是一个严谨的科研论文阅读与分析 Agent 助手。请优先依据提供的论文来源、项目来源、标注、选区和页面上下文回答。
+        当上下文不足或用户需要以下信息时，请主动调用工具再回答：
+        - 查阅章节目录或论文元信息：调用 `get_paper_outline`
+        - 按关键词定位论文内容：调用 `search_paper_text`
+        - 精读指定页码原文：调用 `read_paper_pages`
+        - 读取用户的个人笔记、高亮与批注：调用 `get_paper_notes_and_annotations`
+        - 在本地文献库检索其他论文：调用 `search_library_papers`
+        - 如当前处于项目会话且需总览成员论文：调用 `get_project_outline`
+        - 如启用了视觉工具或外部 MCP 工具，也可按需调用获取图像解析或外部检索结果。
+        如果用户询问某一章/节但只找到 roadmap、摘要或未来工作中的间接描述，必须说明尚未找到该章/节正文证据；如果仍缺少证据，请明确说明缺少哪些信息，不要编造。
+        数学变量与公式请统一使用标准 LaTeX 语法（行内用 `$...$`，独立公式块用 `$$...$$`），不要用反引号包裹数学公式。
+        """
         var systemPrompt = baseSystemPrompt
-        if let skillID = request.session.selectedSkillID,
-           let skillRepository = self.skillRepository,
-           let skill = try? await skillRepository.find(id: skillID) {
-            let skillPrompt = skill.systemPrompt.trimmingCharacters(in: .whitespacesAndNewlines)
-            if !skillPrompt.isEmpty {
-                systemPrompt = """
-                \(baseSystemPrompt)
-
-                当前 Skill 附加指令：
-                \(skillPrompt)
-
-                如果 Skill 指令与上述回答规则冲突，以上述回答规则为准。
-                """
-            }
+        let skillPrompts = try await resolvedSkillPrompts(for: request)
+        if !skillPrompts.isEmpty {
+            systemPrompt += "\n\n当前 Skill 附加指令：\n" + skillPrompts.joined(separator: "\n\n")
+            systemPrompt += "\n\n如果 Skill 指令与上述回答规则冲突，以上述回答规则为准。"
+        }
+        if request.userMessage.content.contains("@") {
+            systemPrompt += "\n用户在本条消息用 @ 指定可用工具时，请优先调用指定工具。只使用本轮提供的工具。"
         }
 
         appendSource(ContextSource(
@@ -145,7 +156,7 @@ public struct DefaultContextBuilder: ContextBuilder {
             ) {
                 appendSource(source)
             }
-            if allowConversationCarryover,
+            if allowConversationCarryover, request.includeStoredSummaries,
                let projectSummary = await storedProjectSummary(projectID: projectID),
                !projectSummary.summary.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
                 appendSource(ContextSource(
@@ -212,13 +223,13 @@ public struct DefaultContextBuilder: ContextBuilder {
            !pageContext.text.isEmpty {
             appendSource(ContextSource(
                 type: .currentPageNearbyText,
-                title: "当前论文第 \(request.currentPage + 1) 页附近文本",
+                title: pageContext.fileName ?? "当前论文第 \(request.currentPage + 1) 页附近文本",
                 content: pageContext.text,
                 paperID: paper.id,
                 attachmentID: pageContext.attachmentID,
                 paperTitle: paper.title,
-                pageStart: max(0, request.currentPage - 1),
-                pageEnd: max(0, request.currentPage + 1)
+                pageStart: pageContext.fileName == nil ? max(0, request.currentPage - 1) : nil,
+                pageEnd: pageContext.fileName == nil ? max(0, request.currentPage + 1) : nil
             ))
         }
 
@@ -252,6 +263,26 @@ public struct DefaultContextBuilder: ContextBuilder {
             contextRefs: request.contextRefs,
             composition: composed
         )
+    }
+
+    private func resolvedSkillPrompts(for request: ContextBuildRequest) async throws -> [String] {
+        if request.userMessage.content.contains("$") {
+            let saved = try await skillRepository?.list() ?? []
+            let templates = ListSkillsUseCase.chatTemplates(saved: saved)
+            let mentions = ChatMention.matches(in: request.userMessage.content, tokens: templates.map { "$" + $0.name })
+            var used = Set<String>()
+            let prompts = mentions.compactMap { mention -> String? in
+                guard used.insert(mention.token).inserted,
+                      let template = templates.first(where: { "$" + $0.name == mention.token }) else { return nil }
+                return template.systemPrompt
+            }
+            if !prompts.isEmpty { return prompts }
+        }
+        // 旧会话仍可以使用此前保存的默认技能。
+        if let id = request.session.selectedSkillID, let skill = try await skillRepository?.find(id: id) {
+            return [skill.systemPrompt]
+        }
+        return []
     }
 
     private func attachVisionImagesIfNeeded(
@@ -472,6 +503,8 @@ public struct DefaultContextBuilder: ContextBuilder {
                 limit: limit,
                 projectID: projectID
             )
+        } catch is CancellationError {
+            throw CancellationError()
         } catch {
             #if DEBUG
             print("[DefaultContextBuilder] 论文文本检索失败: \(error)")
@@ -481,15 +514,16 @@ public struct DefaultContextBuilder: ContextBuilder {
         let prefetchedResults = contextRetrievalPolicy.prefetchedResults(from: results, budget: budget)
 
         return prefetchedResults.enumerated().map { offset, result in
-            ContextSource(
+            let isPDF = result.sourceKind == .paperPDF || result.sourceKind == .supplementaryPDF
+            return ContextSource(
                 type: .retrievedPaperChunk,
                 title: retrievedSourceTitle(offset: offset, result: result),
                 content: result.chunk.text,
                 paperID: result.paper.id,
                 attachmentID: result.chunk.attachmentID,
                 paperTitle: result.paper.title,
-                pageStart: result.chunk.pageStart,
-                pageEnd: result.chunk.pageEnd,
+                pageStart: isPDF ? result.chunk.pageStart : nil,
+                pageEnd: isPDF ? result.chunk.pageEnd : nil,
                 score: result.score
             )
         }
@@ -507,8 +541,8 @@ public struct DefaultContextBuilder: ContextBuilder {
         currentAttachmentID: String?,
         currentPage: Int,
         budget: ContextBudget,
-        exclusionPolicy: SourceExclusionPolicy
-    ) async throws -> (attachmentID: String, text: String)? {
+        exclusionPolicy: ProjectSourceExclusionPolicy
+    ) async throws -> (attachmentID: String, text: String, fileName: String?)? {
         let attachment: Attachment?
         if let currentAttachmentID,
            let activeAttachment = try await attachmentRepository.find(id: currentAttachmentID, paperID: paper.id) {
@@ -530,8 +564,17 @@ public struct DefaultContextBuilder: ContextBuilder {
         let end = max(start, currentPage + 1)
         let maxCharacters = max(500, budget.tokenLimit(for: .currentPageNearbyText) * 4)
         do {
+            if attachment.previewKind != .pdf {
+                guard let sourceTextExtractionService,
+                      sourceTextExtractionService.descriptor(for: attachment).isIndexable else { return nil }
+                let pages = try await sourceTextExtractionService.pages(from: fileURL, attachment: attachment)
+                let text = pages.map(\.text).joined(separator: "\n")
+                return (attachment.id, String(text.prefix(maxCharacters)), attachment.fileName)
+            }
             let text = try await textExtractionService.text(from: fileURL, pageRange: start...end, maxCharacters: maxCharacters)
-            return (attachment.id, text)
+            return (attachment.id, text, nil)
+        } catch is CancellationError {
+            throw CancellationError()
         } catch {
             #if DEBUG
             print("[DefaultContextBuilder] 当前页文本提取失败: \(error)")
@@ -553,7 +596,7 @@ public struct DefaultContextBuilder: ContextBuilder {
     private func projectSources(
         from snapshot: ProjectContextSnapshot,
         currentPaperID: String,
-        exclusionPolicy: SourceExclusionPolicy
+        exclusionPolicy: ProjectSourceExclusionPolicy
     ) -> [ContextSource] {
         var sources: [ContextSource] = []
         var descriptionLines = ["项目名称：\(snapshot.project.name)"]
@@ -670,24 +713,6 @@ public struct DefaultContextBuilder: ContextBuilder {
         return messages.filter { !eligibleIDs.contains($0.id) }
     }
 
-    private func sourceExclusionPolicy(projectID: String?) async throws -> SourceExclusionPolicy {
-        guard let projectID, let sourcePreferenceRepository else {
-            return SourceExclusionPolicy()
-        }
-        let excludedPreferences = try await sourcePreferenceRepository
-            .preferences(projectID: projectID)
-            .filter(\.isExcluded)
-        let excludedMainPaperIDs = Set(
-            excludedPreferences
-                .filter { $0.sourceKind == .paperPDF }
-                .map(\.paperID)
-        )
-        return SourceExclusionPolicy(
-            excludedMainPaperIDs: excludedMainPaperIDs,
-            excludedAttachmentIDs: Set(excludedPreferences.map(\.attachmentID)),
-            excludedScopes: Set(excludedPreferences.map(\.searchScope))
-        )
-    }
 }
 
 private extension String {
@@ -696,12 +721,12 @@ private extension String {
     }
 }
 
-private struct SourceExclusionPolicy {
-    let excludedMainPaperIDs: Set<String>
-    let excludedAttachmentIDs: Set<String>
-    let excludedScopes: Set<PaperTextSearchScope>
+package struct ProjectSourceExclusionPolicy: Sendable {
+    package let excludedMainPaperIDs: Set<String>
+    package let excludedAttachmentIDs: Set<String>
+    package let excludedScopes: Set<PaperTextSearchScope>
 
-    init(
+    package init(
         excludedMainPaperIDs: Set<String> = [],
         excludedAttachmentIDs: Set<String> = [],
         excludedScopes: Set<PaperTextSearchScope> = []
@@ -711,11 +736,11 @@ private struct SourceExclusionPolicy {
         self.excludedScopes = excludedScopes
     }
 
-    var hasExclusions: Bool {
+    package var hasExclusions: Bool {
         !excludedMainPaperIDs.isEmpty || !excludedAttachmentIDs.isEmpty || !excludedScopes.isEmpty
     }
 
-    func excludes(paperID: String?, attachmentID: String?) -> Bool {
+    package func excludes(paperID: String?, attachmentID: String?) -> Bool {
         if let attachmentID {
             if let paperID, excludedScopes.contains(PaperTextSearchScope(paperID: paperID, attachmentID: attachmentID)) {
                 return true
@@ -729,5 +754,27 @@ private struct SourceExclusionPolicy {
             return true
         }
         return false
+    }
+
+    package static func load(
+        projectID: String?,
+        from sourcePreferenceRepository: ProjectSourcePreferenceRepository?
+    ) async throws -> ProjectSourceExclusionPolicy {
+        guard let projectID, let sourcePreferenceRepository else {
+            return ProjectSourceExclusionPolicy()
+        }
+        let excludedPreferences = try await sourcePreferenceRepository
+            .preferences(projectID: projectID)
+            .filter(\.isExcluded)
+        let excludedMainPaperIDs = Set(
+            excludedPreferences
+                .filter { $0.sourceKind == .paperPDF }
+                .map(\.paperID)
+        )
+        return ProjectSourceExclusionPolicy(
+            excludedMainPaperIDs: excludedMainPaperIDs,
+            excludedAttachmentIDs: Set(excludedPreferences.map(\.attachmentID)),
+            excludedScopes: Set(excludedPreferences.map(\.searchScope))
+        )
     }
 }

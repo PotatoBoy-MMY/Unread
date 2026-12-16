@@ -57,6 +57,33 @@ public final class SQLitePaperTextIndexRepository: PaperTextIndexRepository, @un
         return try rows.map(PaperTextSection.fromRow)
     }
 
+    public func libraryMatches(scopes: [PaperTextSearchScope], terms: [String]) async throws -> [PaperTextChunk] {
+        guard !terms.isEmpty else { return [] }
+        // 使用附件顺序索引逐个定位，避免一篇长文耗尽全库名额。instr 也能处理中文子串和标点。
+        let batchSize = 64
+        var matches: [PaperTextChunk] = []
+        for offset in stride(from: 0, to: scopes.count, by: batchSize) {
+            try Task.checkCancellation()
+            let batch = scopes[offset..<min(offset + batchSize, scopes.count)]
+            let values = batch.indices.map { "(\($0), ?, ?)" }.joined(separator: ",")
+            let predicate = terms.map { _ in "instr(c.searchable_text, ?) > 0" }.joined(separator: " AND ")
+            let sql = """
+            WITH scope(position, paper, attachment) AS (VALUES \(values))
+            SELECT hit.* FROM scope
+            JOIN paper_text_chunks hit ON hit.rowid = (
+                SELECT c.rowid FROM paper_text_chunks c
+                WHERE c.attachment_id = scope.attachment AND c.paper_id = scope.paper AND \(predicate)
+                ORDER BY c.chunk_index LIMIT 1
+            )
+            ORDER BY scope.position;
+            """
+            var bindings: [SQLiteBinding] = batch.flatMap { [.text($0.paperID), .text($0.attachmentID)] }
+            bindings.append(contentsOf: terms.map(SQLiteBinding.text))
+            matches += try database.query(sql, bindings: bindings).map(PaperTextChunk.fromRow)
+        }
+        return matches
+    }
+
     public func searchChunks(scopes: [PaperTextSearchScope], query: String, terms: [String], limit: Int) async throws -> [PaperTextChunkSearchHit] {
         let uniqueScopes = uniqueSearchScopes(scopes)
         guard !uniqueScopes.isEmpty, limit > 0 else {

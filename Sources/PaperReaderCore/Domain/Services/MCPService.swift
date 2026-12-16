@@ -31,14 +31,23 @@ public protocol MCPService: Sendable {
     /// 从数据库重新加载 MCP 服务器配置，对发生改变的服务器重新建立连接。
     func reloadServers() async throws
 
+    /// 单独重连指定 ID 的 MCP 服务器，不影响其他已连接服务。
+    func reconnectServer(id: String) async throws
+
     /// 获取所有已配置 MCP 服务器的实时连接状态、错误信息与已发现工具名。
     func serverStatuses() async -> [MCPServerRuntimeStatus]
 
     /// 使用临时独立会话测试指定 MCP 服务的握手及工具列表发现，并在返回前清理会话。
     func testConnection(server: MCPServer) async throws -> [LLMTool]
 
+    /// 使用临时独立会话及未保存表单密钥覆盖项测试指定 MCP 服务连接。
+    func testConnection(server: MCPServer, environmentOverrides: [String: String]?) async throws -> [LLMTool]
+
     /// 安全关闭所有已连接的 MCP 服务器进程，释放系统资源。
     func shutdown() async
+
+    /// 在应用退出时同步终止所有活跃的 MCP 子进程，避免残留僵尸进程。
+    func terminateAllProcessesSync()
 }
 
 public extension MCPService {
@@ -50,6 +59,10 @@ public extension MCPService {
         try await executeTool(name: name, arguments: arguments, capability: nil)
     }
 
+    func reconnectServer(id: String) async throws {
+        try await reloadServers()
+    }
+
     func serverStatuses() async -> [MCPServerRuntimeStatus] {
         []
     }
@@ -57,4 +70,10 @@ public extension MCPService {
     func testConnection(server: MCPServer) async throws -> [LLMTool] {
         throw AppError.validation("当前 MCP 服务实现不支持独立连接测试。")
     }
+
+    func testConnection(server: MCPServer, environmentOverrides: [String: String]?) async throws -> [LLMTool] {
+        try await testConnection(server: server)
+    }
+
+    func terminateAllProcessesSync() {}
 }

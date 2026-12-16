@@ -43,13 +43,21 @@ final class ProjectDetailViewModel: ObservableObject {
     // MARK: - 项目多篇对话
     @Published var isChatDrawerVisible = false
     @Published private(set) var chatSession: ChatSession?
-    @Published private(set) var chatMessages: [ChatMessage] = []
+    @Published private var conversation = ChatTurnState()
+    private var drafts: [String: String] = [:]
+    var chatMessages: [ChatMessage] { conversation.messages }
+    var isSending: Bool { conversation.isSending }
+    var isStopping: Bool { conversation.isStopping }
+    var generationProgressText: String? { conversation.progress }
+    var activeToolSteps: [AgentToolStep] { conversation.steps }
     @Published private(set) var chatSessions: [ChatSession] = []
     @Published var isShowingSessionList = false
     @Published var chatInput = ""
-    @Published private(set) var isSending = false
-    @Published private(set) var isCreatingNewChat = false
-    @Published private(set) var generationProgressText: String?
+    @Published private(set) var isChangingChat = false
+    @Published private(set) var agentToolsSummary: AgentToolsSummary = .empty
+    private var previouslyOfferedTools: Set<String> = []
+    private var toolsRefreshID = UUID()
+    @Published var allowToolCalls: Bool = true
     @Published private(set) var availableChatModelProfiles: [ModelProfile] = []
     @Published private(set) var selectedModelProfileID: String?
     @Published private(set) var thinkingEffort: LLMThinkingEffort = .defaultEffort
@@ -81,27 +89,29 @@ final class ProjectDetailViewModel: ObservableObject {
     private let listChatSessionsUseCase: ListChatSessionsUseCase?
     private let switchChatSessionUseCase: SwitchChatSessionUseCase?
     private let renameChatSessionUseCase: RenameChatSessionUseCase?
+    private let generateChatSessionTitleUseCase: ChatSessionTitleGenerating?
     private let deleteChatSessionUseCase: DeleteChatSessionUseCase?
-    private let truncateChatMessagesUseCase: TruncateChatMessagesUseCase?
     private let loadModelProfilesUseCase: LoadModelProfilesUseCase?
     private let listSkillsUseCase: ListSkillsUseCase?
     private let exportLibraryUseCase: ExportLibraryUseCase?
     private let loadChatPreferencesUseCase: LoadChatPreferencesUseCase?
     private let saveChatPreferencesUseCase: SaveChatPreferencesUseCase?
+    private let loadAgentToolsStatusUseCase: LoadAgentToolsStatusUseCase?
 
     private var warmIndexTask: Task<Void, Never>?
     private var warmIndexToken: UUID?
     private var addPaperCandidatesRequestToken = UUID()
     private var sendTask: Task<Void, Never>?
-    private var cancellingSendTask: Task<Void, Never>?
-    private var activeSendToken: UUID?
-    private var lastCancelledSendToken: UUID?
-    private var activeSessionSwitchToken = UUID()
-    private var streamingAssistantMessageID: String?
+    private var saveConfigurationTask: Task<Void, Never>?
+    private var autoTitleTasks: [String: Task<Void, Never>] = [:]
+    private var backfillAutoTitleTask: Task<Void, Never>?
+    private var sessionListRequest = UUID()
     private var savePreferencesTask: Task<Void, Never>?
     private var actionNoticeTask: Task<Void, Never>?
     /// 笔记防抖保存任务
     private var noteSaveTask: Task<Void, Never>?
+    private let noteSaves = NoteSaveQueue()
+    @Published private(set) var hasLoadedNote = false
     private var hasUnsavedNoteChanges = false
 
     init(
@@ -130,13 +140,14 @@ final class ProjectDetailViewModel: ObservableObject {
         listChatSessionsUseCase: ListChatSessionsUseCase? = nil,
         switchChatSessionUseCase: SwitchChatSessionUseCase? = nil,
         renameChatSessionUseCase: RenameChatSessionUseCase? = nil,
+        generateChatSessionTitleUseCase: ChatSessionTitleGenerating? = nil,
         deleteChatSessionUseCase: DeleteChatSessionUseCase? = nil,
-        truncateChatMessagesUseCase: TruncateChatMessagesUseCase? = nil,
         loadModelProfilesUseCase: LoadModelProfilesUseCase? = nil,
         listSkillsUseCase: ListSkillsUseCase? = nil,
         exportLibraryUseCase: ExportLibraryUseCase? = nil,
         loadChatPreferencesUseCase: LoadChatPreferencesUseCase? = nil,
-        saveChatPreferencesUseCase: SaveChatPreferencesUseCase? = nil
+        saveChatPreferencesUseCase: SaveChatPreferencesUseCase? = nil,
+        loadAgentToolsStatusUseCase: LoadAgentToolsStatusUseCase? = nil
     ) {
         self.projectID = projectID
         self.loadProjectDetailUseCase = loadProjectDetailUseCase
@@ -163,22 +174,24 @@ final class ProjectDetailViewModel: ObservableObject {
         self.listChatSessionsUseCase = listChatSessionsUseCase
         self.switchChatSessionUseCase = switchChatSessionUseCase
         self.renameChatSessionUseCase = renameChatSessionUseCase
+        self.generateChatSessionTitleUseCase = generateChatSessionTitleUseCase
         self.deleteChatSessionUseCase = deleteChatSessionUseCase
-        self.truncateChatMessagesUseCase = truncateChatMessagesUseCase
         self.loadModelProfilesUseCase = loadModelProfilesUseCase
         self.listSkillsUseCase = listSkillsUseCase
         self.exportLibraryUseCase = exportLibraryUseCase
         self.loadChatPreferencesUseCase = loadChatPreferencesUseCase
         self.saveChatPreferencesUseCase = saveChatPreferencesUseCase
+        self.loadAgentToolsStatusUseCase = loadAgentToolsStatusUseCase
     }
 
     deinit {
         warmIndexTask?.cancel()
         noteSaveTask?.cancel()
         sendTask?.cancel()
-        cancellingSendTask?.cancel()
         savePreferencesTask?.cancel()
         actionNoticeTask?.cancel()
+        autoTitleTasks.values.forEach { $0.cancel() }
+        backfillAutoTitleTask?.cancel()
     }
 
     var canEditProject: Bool {
@@ -277,11 +290,16 @@ final class ProjectDetailViewModel: ObservableObject {
         defer { isLoading = false }
         do {
             try await reloadProjectMetadata()
-            let note = try await loadProjectNoteUseCase.execute(projectID: projectID)
-            noteContent = note.content
-            hasUnsavedNoteChanges = false
-            noteStatusMessage = nil
-            noteLoadRequest = NoteLoadRequest(markdown: note.content)
+            if !hasLoadedNote {
+                let note = try await loadProjectNoteUseCase.execute(projectID: projectID)
+                try Task.checkCancellation()
+                if !hasLoadedNote && !hasUnsavedNoteChanges {
+                    noteContent = note.content
+                    noteStatusMessage = nil
+                    noteLoadRequest = NoteLoadRequest(markdown: note.content)
+                }
+                hasLoadedNote = true
+            }
             await refreshSourceIndexStatusesReportingError()
             await reloadProjectChatIfAvailable()
         } catch is CancellationError {
@@ -337,7 +355,8 @@ final class ProjectDetailViewModel: ObservableObject {
         defer { isDeletingProject = false }
         warmIndexTask?.cancel()
         noteSaveTask?.cancel()
-        sendTask?.cancel()
+        stopProjectChat()
+        await sendTask?.value
         do {
             try await deleteProjectUseCase.execute(projectID: projectID)
             NotificationCenter.default.post(name: .paperReaderProjectsDidChange, object: nil)
@@ -562,7 +581,11 @@ final class ProjectDetailViewModel: ObservableObject {
             rebuildingPaperIDs.remove(paperID)
         }
         do {
-            _ = try await rebuildPaperTextIndexUseCase.execute(paperID: paperID)
+            let statuses = try await listProjectSourceIndexStatusUseCase.execute(projectID: projectID)
+            let included = statuses.filter { $0.paper.id == paperID && $0.isIndexable && !$0.isExcluded }
+            let ids = Set(included.compactMap(\.attachmentID))
+            guard !ids.isEmpty else { throw AppError.validation("这篇论文没有已纳入项目的可索引来源。") }
+            _ = try await rebuildPaperTextIndexUseCase.execute(paperID: paperID, attachmentIDs: ids)
         } catch {
             errorMessage = error.localizedDescription
         }
@@ -592,15 +615,9 @@ final class ProjectDetailViewModel: ObservableObject {
         do {
             let count = try await exportLibraryUseCase.exportObsidianVault(
                 papers: projectPapers,
-                to: directoryURL
+                to: directoryURL,
+                projectSummary: (project?.name ?? "研究项目", exportSummaryText)
             )
-            let rawProjectName = project?.name ?? "研究项目"
-            let invalid = CharacterSet(charactersIn: "/\\:*?\"<>|")
-            let cleanedProjectName = String(rawProjectName.unicodeScalars.map { invalid.contains($0) ? "_" : Character($0) })
-                .trimmingCharacters(in: .whitespacesAndNewlines)
-            let safeProjectName = cleanedProjectName.isEmpty ? "研究项目" : cleanedProjectName
-            let summaryURL = directoryURL.appendingPathComponent("项目汇总 - \(safeProjectName).md", isDirectory: false)
-            try exportSummaryText.write(to: summaryURL, atomically: true, encoding: .utf8)
             showActionNotice("已导出 \(count) 篇论文 Markdown 及项目汇总")
         } catch {
             errorMessage = error.localizedDescription
@@ -610,29 +627,57 @@ final class ProjectDetailViewModel: ObservableObject {
     // MARK: - 项目多篇对话操作
 
     func reloadProjectChatIfAvailable() async {
+        guard !isChangingChat, !isDeletingProject, chatSession == nil else { return }
+        isChangingChat = true
+        defer { isChangingChat = false }
+        await loadProjectChat()
+    }
+
+    private func loadProjectChat() async {
         guard let loadChatUseCase, let project else { return }
         do {
             let loaded = try await loadChatUseCase.executeForProject(
-                projectID: project.id,
-                projectName: project.name
+                projectID: project.id, projectName: project.name
             )
-            chatSession = loaded.session
-            chatMessages = loaded.messages
+            try Task.checkCancellation()
+            applyChat(loaded)
             await refreshChatSessionsList()
-            await refreshAvailableSkills(allowClearingSelection: false)
             if let loadModelProfilesUseCase {
                 let profiles = try await loadModelProfilesUseCase.chatEnabledProfiles()
                 availableChatModelProfiles = profiles
                 let preferences = try? await loadChatPreferencesUseCase?.execute()
                 applyResolvedSessionConfiguration(for: loaded, profiles: profiles, preferences: preferences)
-            } else {
-                selectedSkillID = loaded.session.selectedSkillID
             }
+            await refreshAvailableSkills()
+            await refreshAgentToolsStatus()
         } catch is CancellationError {
             return
         } catch {
             errorMessage = error.localizedDescription
         }
+    }
+
+    private func applyChat(_ loaded: LoadedChat) {
+        if let previous = chatSession?.id, previous != loaded.session.id {
+            drafts[previous] = chatInput.isEmpty ? nil : chatInput
+            chatInput = drafts.removeValue(forKey: loaded.session.id) ?? ""
+        } else if let draft = drafts.removeValue(forKey: loaded.session.id) {
+            chatInput = draft
+        }
+        chatSession = loaded.session
+        conversation = ChatTurnState(messages: loaded.messages)
+        selectedModelProfileID = loaded.session.modelProfileID
+        thinkingEffort = loaded.session.thinkingEffort
+        selectedSkillID = loaded.session.selectedSkillID
+    }
+
+    private func prepareForSessionChange() async {
+        isShowingSessionList = false
+        sessionListRequest = UUID()
+        stopProjectChat()
+        await sendTask?.value
+        await saveConfigurationTask?.value
+        await savePreferencesTask?.value
     }
 
     func toggleChatDrawer() {
@@ -644,6 +689,7 @@ final class ProjectDetailViewModel: ObservableObject {
                 Task {
                     await refreshAvailableChatModels()
                     await refreshAvailableSkills(allowClearingSelection: true)
+                    await refreshAgentToolsStatus()
                 }
             }
         }
@@ -686,6 +732,33 @@ final class ProjectDetailViewModel: ObservableObject {
         } catch {
             // 静默失败
         }
+    }
+
+    func refreshAgentToolsStatus() async {
+        guard let loadAgentToolsStatusUseCase else { return }
+        let fallbackPaperID = project?.mainPaperID ?? projectPapers.first?.id ?? "project-\(projectID)"
+        let sessionForContext = chatSession ?? ChatSession(
+            id: "preview-project-\(projectID)",
+            paperID: fallbackPaperID,
+            projectID: projectID,
+            sessionScope: .project,
+            title: project?.name ?? "",
+            createdAt: Date(),
+            updatedAt: Date()
+        )
+        let context = LLMToolExecutionContext(
+            session: sessionForContext,
+            currentPage: 0,
+            currentAttachmentID: nil,
+            projectID: projectID,
+            contextRefs: []
+        )
+        let refreshID = UUID()
+        toolsRefreshID = refreshID
+        let summary = await loadAgentToolsStatusUseCase.execute(context: context)
+        guard !Task.isCancelled, refreshID == toolsRefreshID else { return }
+        previouslyOfferedTools.formUnion(summary.availableTools.map(\.name))
+        agentToolsSummary = summary
     }
 
     func selectChatModelProfile(_ id: String?) {
@@ -754,7 +827,9 @@ final class ProjectDetailViewModel: ObservableObject {
         chatSession?.thinkingEnabled = true
         chatSession?.thinkingEffort = effort
         chatSession?.selectedSkillID = skillID
-        Task { @MainActor [weak self] in
+        let previous = saveConfigurationTask
+        saveConfigurationTask = Task { @MainActor [weak self] in
+            await previous?.value
             do {
                 try await saveChatSessionConfigurationUseCase.execute(
                     sessionID: session.id,
@@ -766,6 +841,7 @@ final class ProjectDetailViewModel: ObservableObject {
             } catch is CancellationError {
                 return
             } catch {
+                guard self?.chatSession?.id == session.id else { return }
                 self?.errorMessage = error.localizedDescription
             }
         }
@@ -789,77 +865,63 @@ final class ProjectDetailViewModel: ObservableObject {
     }
 
     func startNewProjectChat() async {
-        await awaitPendingCancellation()
-        guard !isSending, !isCreatingNewChat,
-              let createChatSessionUseCase, let project else { return }
-        await savePreferencesTask?.value
-        isCreatingNewChat = true
-        isShowingSessionList = false
-        defer { isCreatingNewChat = false }
+        guard !isChangingChat, !isDeletingProject, let createChatSessionUseCase, let project else { return }
+        isChangingChat = true
+        defer { isChangingChat = false }
+        await prepareForSessionChange()
         do {
+            try Task.checkCancellation()
             let loaded = try await createChatSessionUseCase.executeForProject(
-                projectID: project.id,
-                projectName: project.name,
-                modelProfileID: selectedModelProfileID,
-                thinkingEnabled: true,
-                thinkingEffort: thinkingEffort
+                projectID: project.id, projectName: project.name, modelProfileID: selectedModelProfileID,
+                thinkingEnabled: true, thinkingEffort: thinkingEffort
             )
-            chatSession = loaded.session
-            chatMessages = []
-            chatInput = ""
-            selectedSkillID = loaded.session.selectedSkillID
-            streamingAssistantMessageID = nil
-            generationProgressText = nil
+            applyChat(loaded)
             await refreshChatSessionsList()
+        } catch is CancellationError {
+            return
         } catch {
             errorMessage = error.localizedDescription
         }
     }
 
     func toggleProjectChatHistoryList() async {
-        if isShowingSessionList {
-            isShowingSessionList = false
-            return
-        }
-        await refreshChatSessionsList()
-        isShowingSessionList = true
+        guard !isChangingChat else { return }
+        isShowingSessionList.toggle()
+        if isShowingSessionList { await refreshChatSessionsList() }
     }
 
     func switchProjectChatSession(_ sessionID: String) async {
-        let switchToken = UUID()
-        activeSessionSwitchToken = switchToken
-        await awaitPendingCancellation()
-        guard activeSessionSwitchToken == switchToken,
-              !isSending, !isCreatingNewChat, let switchChatSessionUseCase else { return }
+        guard !isChangingChat, !isDeletingProject, let switchChatSessionUseCase else { return }
         isShowingSessionList = false
+        guard sessionID != chatSession?.id else { return }
+        isChangingChat = true
+        defer { isChangingChat = false }
+        await prepareForSessionChange()
         do {
-            let loaded = try await switchChatSessionUseCase.execute(sessionID: sessionID)
-            guard activeSessionSwitchToken == switchToken else { return }
-            chatSession = loaded.session
-            chatMessages = loaded.messages
-            chatInput = ""
-            streamingAssistantMessageID = nil
-            generationProgressText = nil
-            let preferences = try? await loadChatPreferencesUseCase?.execute()
-            guard activeSessionSwitchToken == switchToken else { return }
-            applyResolvedSessionConfiguration(
-                for: loaded,
-                profiles: availableChatModelProfiles,
-                preferences: preferences
+            try Task.checkCancellation()
+            let loaded = try await switchChatSessionUseCase.execute(
+                sessionID: sessionID, scope: .project, paperID: "", projectID: projectID
             )
+            let preferences = try? await loadChatPreferencesUseCase?.execute()
+            try Task.checkCancellation()
+            applyChat(loaded)
+            applyResolvedSessionConfiguration(
+                for: loaded, profiles: availableChatModelProfiles, preferences: preferences
+            )
+            await refreshAvailableSkills()
+        } catch is CancellationError {
+            return
         } catch {
-            guard activeSessionSwitchToken == switchToken else { return }
             errorMessage = error.localizedDescription
         }
     }
 
     func renameProjectChatSession(_ sessionID: String, title: String) async {
         guard let renameChatSessionUseCase else { return }
+        autoTitleTasks.removeValue(forKey: sessionID)?.cancel()
         do {
             let normalizedTitle = try await renameChatSessionUseCase.execute(sessionID: sessionID, title: title)
-            if chatSession?.id == sessionID {
-                chatSession?.title = normalizedTitle
-            }
+            applyGeneratedChatTitle(normalizedTitle, for: sessionID)
             await refreshChatSessionsList()
         } catch {
             errorMessage = error.localizedDescription
@@ -867,15 +929,21 @@ final class ProjectDetailViewModel: ObservableObject {
     }
 
     func deleteProjectChatSession(_ sessionID: String) async {
-        await awaitPendingCancellation()
-        guard !isSending, !isCreatingNewChat, let deleteChatSessionUseCase else { return }
+        guard !isSending, !isChangingChat, !isDeletingProject, let deleteChatSessionUseCase,
+              chatSessions.contains(where: { $0.id == sessionID }) else { return }
+        autoTitleTasks.removeValue(forKey: sessionID)?.cancel()
+        isChangingChat = true
+        defer { isChangingChat = false }
+        await prepareForSessionChange()
         do {
             try await deleteChatSessionUseCase.execute(sessionID: sessionID)
             chatSessions.removeAll { $0.id == sessionID }
+            drafts[sessionID] = nil
             if chatSession?.id == sessionID {
                 chatSession = nil
-                chatMessages = []
-                await reloadProjectChatIfAvailable()
+                conversation = ChatTurnState()
+                chatInput = ""
+                await loadProjectChat()
             }
         } catch {
             errorMessage = error.localizedDescription
@@ -883,98 +951,38 @@ final class ProjectDetailViewModel: ObservableObject {
     }
 
     func sendProjectChatMessage() {
-        guard !isSending else {
-            stopProjectChat()
-            return
-        }
-        guard !isCreatingNewChat else { return }
+        guard !isSending, !isChangingChat, !isDeletingProject else { return }
         let trimmed = chatInput.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !trimmed.isEmpty else { return }
         guard let chatSession else {
-            Task { @MainActor [weak self] in
-                guard let self else { return }
-                await self.reloadProjectChatIfAvailable()
-                guard self.chatSession != nil else {
-                    if self.errorMessage == nil {
-                        self.errorMessage = "项目对话会话尚未就绪，请稍后重试。"
-                    }
-                    return
-                }
-                self.sendProjectChatMessage()
-            }
+            errorMessage = "项目对话尚未就绪，请稍后重试。"
             return
         }
-
-        let userMessage = ChatMessage(
-            id: UUID().uuidString,
-            sessionID: chatSession.id,
-            role: .user,
-            content: trimmed,
-            createdAt: Date()
+        let message = ChatMessage(
+            id: UUID().uuidString, sessionID: chatSession.id, role: .user, content: trimmed, createdAt: Date()
         )
-        chatInput = ""
-        startProjectStreamingSend(session: chatSession, userMessage: userMessage, priorMessages: chatMessages)
+        startProjectStreamingSend(ChatTurn(user: message, prior: chatMessages))
     }
 
     func regenerateProjectAssistantMessage(_ messageID: String) async {
-        await awaitPendingCancellation()
-        guard !isSending, !isCreatingNewChat, let chatSession, let truncateChatMessagesUseCase else { return }
-        guard let assistantIdx = chatMessages.firstIndex(where: { $0.id == messageID && $0.role == .assistant }),
-              let userIdx = chatMessages[..<assistantIdx].lastIndex(where: { $0.role == .user }) else {
-            return
-        }
-        let targetUser = chatMessages[userIdx]
-        let prior = Array(chatMessages[..<userIdx])
-        do {
-            try await truncateChatMessagesUseCase.execute(sessionID: chatSession.id, fromMessageIDInclusive: targetUser.id)
-            chatMessages = prior
-            let retryUser = ChatMessage(
-                id: UUID().uuidString,
-                sessionID: chatSession.id,
-                role: .user,
-                content: targetUser.content,
-                contextRefs: targetUser.contextRefs,
-                attachments: targetUser.attachments,
-                createdAt: Date()
-            )
-            startProjectStreamingSend(session: chatSession, userMessage: retryUser, priorMessages: prior)
-        } catch {
-            errorMessage = error.localizedDescription
-        }
+        guard !isSending, let turn = ChatTurn(retrying: messageID, in: chatMessages) else { return }
+        startProjectStreamingSend(turn)
     }
 
     func editAndResendProjectUserMessage(_ messageID: String, newContent: String) async {
-        await awaitPendingCancellation()
-        guard !isSending, !isCreatingNewChat, let chatSession, let truncateChatMessagesUseCase else { return }
-        let trimmed = newContent.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !trimmed.isEmpty,
-              let userIdx = chatMessages.firstIndex(where: { $0.id == messageID && $0.role == .user }) else {
-            return
-        }
-        let originalUser = chatMessages[userIdx]
-        let prior = Array(chatMessages[..<userIdx])
-        do {
-            try await truncateChatMessagesUseCase.execute(sessionID: chatSession.id, fromMessageIDInclusive: messageID)
-            chatMessages = prior
-            let edited = ChatMessage(
-                id: UUID().uuidString,
-                sessionID: chatSession.id,
-                role: .user,
-                content: trimmed,
-                contextRefs: originalUser.contextRefs,
-                attachments: originalUser.attachments,
-                createdAt: Date()
-            )
-            startProjectStreamingSend(session: chatSession, userMessage: edited, priorMessages: prior)
-        } catch {
-            errorMessage = error.localizedDescription
-        }
+        guard !isSending,
+              let turn = ChatTurn(retrying: messageID, in: chatMessages, editedContent: newContent) else { return }
+        startProjectStreamingSend(turn)
     }
 
     @discardableResult
     func saveProjectChatMessageToNote(_ content: String, liveNoteContent: String? = nil) async -> Bool {
         let trimmed = content.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !trimmed.isEmpty else { return false }
+        guard hasLoadedNote else {
+            errorMessage = "项目笔记尚未加载，无法写入摘录。"
+            return false
+        }
         let baseContent = liveNoteContent ?? noteContent
         let sep = baseContent.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ? "" : "\n\n"
         let updatedContent = baseContent + "\(sep)### 项目 AI 对话摘录\n\n\(trimmed)"
@@ -989,207 +997,130 @@ final class ProjectDetailViewModel: ObservableObject {
     }
 
     func stopProjectChat() {
-        lastCancelledSendToken = activeSendToken
-        if let runningTask = sendTask {
-            runningTask.cancel()
-            cancellingSendTask = runningTask
-        }
-        sendTask = nil
-        activeSendToken = nil
-        isSending = false
-        removeEmptyStreamingPlaceholder()
-        streamingAssistantMessageID = nil
-        generationProgressText = nil
-    }
-
-    private func awaitPendingCancellation() async {
-        guard let pending = cancellingSendTask else { return }
-        await pending.value
-        if cancellingSendTask == pending {
-            cancellingSendTask = nil
-        }
-    }
-
-    private var isShowingStreamingReasoningCard: Bool {
-        guard let streamingID = streamingAssistantMessageID,
-              let message = chatMessages.first(where: { $0.id == streamingID }) else {
-            return false
-        }
-        let hasReasoning = !(message.reasoningContent?.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ?? true)
-        return hasReasoning && message.content.isEmpty
-    }
-
-    private func removeEmptyStreamingPlaceholder() {
-        guard let streamingID = streamingAssistantMessageID,
-              let idx = chatMessages.firstIndex(where: { $0.id == streamingID }),
-              chatMessages[idx].content.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else {
-            return
-        }
-        chatMessages.remove(at: idx)
+        guard isSending, !isStopping else { return }
+        conversation.stop()
+        sendTask?.cancel()
     }
 
     private func refreshChatSessionsList() async {
         guard let listChatSessionsUseCase else { return }
-        if let sessions = try? await listChatSessionsUseCase.executeForProject(projectID: projectID) {
-            chatSessions = sessions
+        let request = UUID()
+        sessionListRequest = request
+        do {
+            let sessions = try await listChatSessionsUseCase.executeForProject(projectID: projectID)
+            if sessionListRequest == request {
+                chatSessions = sessions
+                scheduleAutoTitleBackfillIfNeeded(for: sessions)
+            }
+        } catch {
+            if sessionListRequest == request, isShowingSessionList { errorMessage = error.localizedDescription }
         }
     }
 
-    private func startProjectStreamingSend(
-        session: ChatSession,
-        userMessage: ChatMessage,
-        priorMessages: [ChatMessage]
-    ) {
-        guard let sendChatMessageUseCase else { return }
-        let token = UUID()
-        let priorCancellation = cancellingSendTask
-        cancellingSendTask = nil
-        activeSendToken = token
-        lastCancelledSendToken = nil
-        streamingAssistantMessageID = nil
-        chatMessages.append(userMessage)
-        isSending = true
-        generationProgressText = SendChatMessageProgress.preparingContext.readerProgressText
+    private func applyGeneratedChatTitle(_ title: String, for sessionID: String) {
+        if let index = chatSessions.firstIndex(where: { $0.id == sessionID }) {
+            chatSessions[index].title = title
+        }
+        if chatSession?.id == sessionID {
+            chatSession?.title = title
+        }
+    }
 
-        let profileID = selectedModelProfileID
-        let effort = thinkingEffort
-        var configured = session
-        configured.modelProfileID = profileID
-        configured.thinkingEnabled = true
-        configured.thinkingEffort = effort
-        configured.selectedSkillID = selectedSkillID
-        let expectedSessionID = configured.id
+    private func scheduleAutoTitleIfNeeded(for session: ChatSession, messages: [ChatMessage]) {
+        guard let generateChatSessionTitleUseCase else { return }
+        guard ChatSessionTitlePolicy.isDefaultTitle(session.title) else { return }
+        guard messages.contains(where: {
+            $0.role == .assistant && !$0.content.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+        }) else {
+            return
+        }
+        guard autoTitleTasks[session.id] == nil else { return }
+        let preferredModelProfileID = selectedModelProfileID ?? session.modelProfileID
+        autoTitleTasks[session.id] = Task { [weak self] in
+            defer { self?.autoTitleTasks[session.id] = nil }
+            let updatedTitle = await generateChatSessionTitleUseCase.executeIfNeeded(
+                session: session,
+                messages: messages,
+                preferredModelProfileID: preferredModelProfileID
+            )
+            guard !Task.isCancelled, let updatedTitle else { return }
+            self?.applyGeneratedChatTitle(updatedTitle, for: session.id)
+        }
+    }
 
-        persistLastChatPreferences(
-            modelProfileID: profileID,
-            updateModelProfileID: profileID != nil,
-            thinkingEffort: effort
-        )
-
-        sendTask = Task { [weak self] in
-            await priorCancellation?.value
-            guard !Task.isCancelled else {
-                await MainActor.run { [weak self] in
-                    guard let self, self.activeSendToken == token else { return }
-                    self.removeEmptyStreamingPlaceholder()
-                    self.isSending = false
-                    self.sendTask = nil
-                    self.activeSendToken = nil
-                    self.streamingAssistantMessageID = nil
-                    self.generationProgressText = nil
-                }
-                return
+    private func scheduleAutoTitleBackfillIfNeeded(for sessions: [ChatSession]) {
+        guard let generateChatSessionTitleUseCase else { return }
+        let activeStreamingSessionID = isSending ? chatSession?.id : nil
+        let candidates = sessions.filter { session in
+            ChatSessionTitlePolicy.isDefaultTitle(session.title)
+                && autoTitleTasks[session.id] == nil
+                && session.id != activeStreamingSessionID
+        }
+        guard !candidates.isEmpty else { return }
+        backfillAutoTitleTask?.cancel()
+        let preferredModelProfileID = selectedModelProfileID
+        backfillAutoTitleTask = Task { [weak self] in
+            let applyTitle: @MainActor @Sendable (String, String) -> Void = { [weak self] sessionID, title in
+                self?.applyGeneratedChatTitle(title, for: sessionID)
             }
-            do {
-                try await sendChatMessageUseCase.executeStreaming(
-                    session: configured,
-                    currentMessages: priorMessages,
-                    userMessage: userMessage,
-                    currentPage: 0,
-                    currentAttachmentID: nil,
-                    projectID: configured.projectID ?? self?.projectID,
-                    modelProfileID: profileID,
-                    thinkingEnabled: true,
-                    thinkingEffort: effort,
-                    onEvent: { [weak self] event in
-                        await MainActor.run {
-                            guard let self, self.chatSession?.id == expectedSessionID else { return }
-                            if case .assistantCompleted(let msg) = event, self.lastCancelledSendToken == token {
-                                if let idx = self.chatMessages.firstIndex(where: { $0.id == msg.id }) {
-                                    self.chatMessages[idx] = msg
-                                } else {
-                                    self.chatMessages.append(msg)
-                                }
-                                self.lastCancelledSendToken = nil
-                                self.streamingAssistantMessageID = nil
-                                self.generationProgressText = nil
-                                return
-                            }
-                            guard self.activeSendToken == token else { return }
-                            switch event {
-                            case .progress(let progress):
-                                if progress == .thinking && self.isShowingStreamingReasoningCard {
-                                    self.generationProgressText = nil
-                                } else {
-                                    self.generationProgressText = progress.readerProgressText
-                                }
-                            case .assistantStarted(let msg):
-                                self.streamingAssistantMessageID = msg.id
-                                if !self.chatMessages.contains(where: { $0.id == msg.id }) {
-                                    self.chatMessages.append(msg)
-                                }
-                            case .contextPrepared:
-                                break
-                            case .assistantReasoningDelta(let id, let delta):
-                                if let idx = self.chatMessages.firstIndex(where: { $0.id == id }) {
-                                    self.chatMessages[idx].reasoningContent = (self.chatMessages[idx].reasoningContent ?? "") + delta
-                                    if self.isShowingStreamingReasoningCard && self.generationProgressText == SendChatMessageProgress.thinking.readerProgressText {
-                                        self.generationProgressText = nil
-                                    }
-                                }
-                            case .assistantDelta(let id, let delta):
-                                if let idx = self.chatMessages.firstIndex(where: { $0.id == id }) {
-                                    self.chatMessages[idx].content += delta
-                                    self.generationProgressText = nil
-                                }
-                            case .assistantCompleted(let msg):
-                                if let idx = self.chatMessages.firstIndex(where: { $0.id == msg.id }) {
-                                    self.chatMessages[idx] = msg
-                                } else {
-                                    self.chatMessages.append(msg)
-                                }
-                                self.streamingAssistantMessageID = nil
-                                self.generationProgressText = nil
-                            }
+            _ = await generateChatSessionTitleUseCase.backfillDefaultTitlesIfNeeded(
+                sessions: candidates,
+                preferredModelProfileID: preferredModelProfileID,
+                maxCount: 8,
+                onTitleUpdated: { sessionID, title in
+                    await applyTitle(sessionID, title)
+                }
+            )
+            guard !Task.isCancelled else { return }
+            self?.backfillAutoTitleTask = nil
+        }
+    }
+
+    private func startProjectStreamingSend(_ turn: ChatTurn) {
+        guard !isChangingChat, !isDeletingProject, var session = chatSession,
+              session.projectID == projectID, session.sessionScope == .project else { return }
+        guard let sendChatMessageUseCase else {
+            errorMessage = "项目对话服务不可用。"
+            return
+        }
+        guard conversation.begin(turn, sessionID: session.id) else { return }
+        if turn.replaced.isEmpty { chatInput = "" }
+        session.modelProfileID = selectedModelProfileID
+        session.thinkingEnabled = true
+        session.thinkingEffort = thinkingEffort
+        session.selectedSkillID = selectedSkillID
+        chatSession = session
+        persistLastChatPreferences(
+            modelProfileID: selectedModelProfileID,
+            updateModelProfileID: selectedModelProfileID != nil, thinkingEffort: thinkingEffort
+        )
+        sendTask = turn.send(
+            using: sendChatMessageUseCase, session: session, currentPage: 0,
+            attachmentID: nil, allowToolCalls: allowToolCalls,
+            previouslyOfferedTools: previouslyOfferedTools,
+            receive: { [weak self] event in
+                guard let self, self.chatSession?.id == turn.user.sessionID else { return }
+                self.conversation.receive(event, for: turn)
+            },
+            finish: { [weak self] error in
+                guard let self, self.conversation.isCurrent(turn) else { return }
+                var draft = ChatDraft(text: self.chatInput)
+                self.conversation.finish(turn, draft: &draft)
+                self.chatInput = draft.text
+                self.sendTask = nil
+                if let error { self.errorMessage = error }
+                if let currentSession = self.chatSession, currentSession.id == turn.user.sessionID {
+                    if self.chatMessages.count > turn.prior.count {
+                        let now = Date()
+                        self.chatSession?.updatedAt = now
+                        if let index = self.chatSessions.firstIndex(where: { $0.id == currentSession.id }) {
+                            self.chatSessions[index].updatedAt = now
                         }
                     }
-                )
-                await MainActor.run {
-                    guard let self else { return }
-                    if self.activeSendToken == token {
-                        self.removeEmptyStreamingPlaceholder()
-                        self.isSending = false
-                        self.sendTask = nil
-                        self.activeSendToken = nil
-                        self.streamingAssistantMessageID = nil
-                        self.generationProgressText = nil
-                    }
-                    if self.lastCancelledSendToken == token {
-                        self.lastCancelledSendToken = nil
-                    }
-                }
-                await self?.refreshChatSessionsList()
-            } catch is CancellationError {
-                await MainActor.run {
-                    guard let self else { return }
-                    if self.activeSendToken == token {
-                        self.removeEmptyStreamingPlaceholder()
-                        self.isSending = false
-                        self.sendTask = nil
-                        self.activeSendToken = nil
-                        self.streamingAssistantMessageID = nil
-                        self.generationProgressText = nil
-                    }
-                    if self.lastCancelledSendToken == token {
-                        self.lastCancelledSendToken = nil
-                    }
-                }
-                await self?.refreshChatSessionsList()
-            } catch {
-                await MainActor.run {
-                    guard let self else { return }
-                    if self.activeSendToken == token {
-                        self.removeEmptyStreamingPlaceholder()
-                        self.errorMessage = error.localizedDescription
-                        self.isSending = false
-                        self.sendTask = nil
-                        self.activeSendToken = nil
-                        self.streamingAssistantMessageID = nil
-                        self.generationProgressText = nil
-                    }
+                    self.scheduleAutoTitleIfNeeded(for: currentSession, messages: self.chatMessages)
                 }
             }
-        }
+        )
     }
 
     var exportSummaryText: String {
@@ -1242,20 +1173,23 @@ final class ProjectDetailViewModel: ObservableObject {
         if let overrideContent {
             noteContent = overrideContent
         }
-        isSavingNote = true
-        defer { isSavingNote = false }
-        let contentSnapshot = noteContent
-        do {
-            _ = try await saveProjectNoteUseCase.execute(projectID: projectID, content: contentSnapshot)
-            if noteContent == contentSnapshot {
-                hasUnsavedNoteChanges = false
-                noteStatusMessage = "笔记已保存"
+        hasUnsavedNoteChanges = true
+        return await noteSaves.perform { [self] in
+            isSavingNote = true
+            defer { isSavingNote = false }
+            let contentSnapshot = noteContent
+            do {
+                _ = try await saveProjectNoteUseCase.execute(projectID: projectID, content: contentSnapshot)
+                if noteContent == contentSnapshot {
+                    hasUnsavedNoteChanges = false
+                    noteStatusMessage = "笔记已保存"
+                }
+                return true
+            } catch {
+                noteStatusMessage = "保存失败"
+                errorMessage = error.localizedDescription
+                return false
             }
-            return true
-        } catch {
-            noteStatusMessage = "保存失败"
-            errorMessage = error.localizedDescription
-            return false
         }
     }
 
@@ -1268,6 +1202,7 @@ final class ProjectDetailViewModel: ObservableObject {
             do {
                 try await Task.sleep(nanoseconds: 1_000_000_000)
                 try Task.checkCancellation()
+                self?.noteSaveTask = nil
                 await self?.saveNote()
             } catch is CancellationError {
                 // 被取消说明有新的编辑，忽略
@@ -1279,15 +1214,15 @@ final class ProjectDetailViewModel: ObservableObject {
         }
     }
 
-    func flushNoteSave(liveContent: String? = nil) async {
+    @discardableResult
+    func flushNoteSave(liveContent: String? = nil) async -> Bool {
+        guard hasLoadedNote else { return !hasUnsavedNoteChanges }
         if let liveContent, liveContent != noteContent {
             noteContent = liveContent
             hasUnsavedNoteChanges = true
         }
-        guard hasUnsavedNoteChanges || noteSaveTask != nil else {
-            return
-        }
-        await saveNote()
+        guard hasUnsavedNoteChanges || noteSaveTask != nil else { return true }
+        return await saveNote() && !hasUnsavedNoteChanges
     }
 
     private func refreshSourceIndexStatuses() async throws {

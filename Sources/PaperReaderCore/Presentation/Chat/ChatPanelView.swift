@@ -6,7 +6,8 @@
 //  运行：嵌入在 ReaderView 与 ProjectDetailView 的右侧抽屉面板中，作为用户与 LLM/Agent 交互的主要入口。
 //  输入：方法参数接收历史消息、挂起上下文引用、模型配置列表、当前推理强度、可用技能列表以及各按钮交互回调。
 //  输出：展示渲染后的对话 UI，并将发送、新建会话、模型/推理强度切换、停止生成等指令回传给 ViewModel 处理。
-//  注意事项：由于此组件在侧边栏渲染，宽度较窄，模型选择器首次点击展示模型名与 4 档推理强度滑块，点击模型名再展开全部模型列表。
+//  注意事项：由于此组件在侧边栏渲染，宽度较窄，模型选择器首次点击展示模型名与 4 档推理强度滑块，点击模型名再展开全部模型列表；
+//            主框架采用 VStack 分区隔离头部、消息列表与底部输入区，消息滚动区通过单个 NSHostingController 按可视宽度测高，防止折行文本被裁切或压入输入区下方。
 //
 
 import AppKit
@@ -88,7 +89,58 @@ public enum ThinkingEffortSliderGeometry {
     }
 }
 
-struct ChatPanelView: View {
+/// 对话消息列表 AppKit 滚动容器的纯几何布局计算器，供视图布局与回归测试共用。
+package enum ChatMessageListLayoutGeometry {
+    package struct DocumentMetrics: Equatable, Sendable {
+        package let hostingFrame: CGRect
+        package let documentSize: CGSize
+    }
+
+    package static func resolveViewportProposal(
+        proposedWidth: CGFloat?,
+        proposedHeight: CGFloat?,
+        fallbackSize: CGSize
+    ) -> CGSize? {
+        guard let proposedWidth, let proposedHeight,
+              proposedWidth.isFinite, proposedHeight.isFinite else {
+            return nil
+        }
+        return CGSize(
+            width: max(0, proposedWidth),
+            height: max(0, proposedHeight)
+        )
+    }
+
+    package static func computeDocumentMetrics(
+        viewportSize: CGSize,
+        measuredContentHeight: CGFloat
+    ) -> DocumentMetrics? {
+        guard viewportSize.width.isFinite, viewportSize.width >= 1 else {
+            return nil
+        }
+        let safeViewportHeight = viewportSize.height.isFinite ? max(0, viewportSize.height) : 0
+        let safeContentHeight = measuredContentHeight.isFinite ? max(0, ceil(measuredContentHeight)) : 0
+        let documentHeight = max(safeContentHeight, safeViewportHeight)
+        return DocumentMetrics(
+            hostingFrame: CGRect(x: 0, y: 0, width: viewportSize.width, height: safeContentHeight),
+            documentSize: CGSize(width: viewportSize.width, height: documentHeight)
+        )
+    }
+
+    package static func clampedOriginY(
+        currentOriginY: CGFloat,
+        documentHeight: CGFloat,
+        viewportHeight: CGFloat
+    ) -> CGFloat {
+        let maxOriginY = max(0, documentHeight - viewportHeight)
+        guard currentOriginY.isFinite else {
+            return 0
+        }
+        return min(max(0, currentOriginY), maxOriginY)
+    }
+}
+
+package struct ChatPanelView: View {
     private static let chatPanelCoordinateSpace = "ChatPanelCoordinateSpace"
 
     let messages: [ChatMessage]
@@ -102,7 +154,8 @@ struct ChatPanelView: View {
     @Binding var inputText: String
     let isSending: Bool
     let generationProgressText: String?
-    let isCreatingNewChat: Bool
+    let isChangingChat: Bool
+    let isStopping: Bool
     let onSelectModelProfile: (String?) -> Void
     let onSelectThinkingEffort: (LLMThinkingEffort) -> Void
     let onClearPendingReference: () -> Void
@@ -119,21 +172,38 @@ struct ChatPanelView: View {
     var onDeleteSession: ((String) -> Void)? = nil
     var onRegenerateMessage: ((String) -> Void)? = nil
     var onEditUserMessage: ((String, String) -> Void)? = nil
-    var onSaveMessageToNote: ((String) -> Void)? = nil
+    var onSaveMessageToNote: ((String) async -> Bool)? = nil
     var onJumpToPage: ((Int) -> Void)? = nil
     var pendingImageAttachments: [ChatMessageAttachment] = []
     var onRemovePendingImage: ((String) -> Void)? = nil
     var resolveImageURL: ((String) -> URL?)? = nil
     var isShortcutActive: Bool = true
     var hasExcludedProjectSources: Bool = false
+    var activeToolSteps: [AgentToolStep] = []
+    var agentToolsSummary: AgentToolsSummary = .empty
+    var allowToolCalls: Bool = true
+    var onToggleAllowToolCalls: ((Bool) -> Void)? = nil
+    var onRefreshTools: (() async -> Void)? = nil
     @State private var editingSessionID: String?
     @State private var editingSessionTitle: String = ""
     @State private var pendingDeleteSession: ChatSession?
+    @State private var pendingSessionChange: SessionChange?
+    @State private var pendingResend: Resend?
+
+    private enum SessionChange {
+        case create
+        case select(String)
+    }
+
+    private struct Resend {
+        let id: String
+        let editedContent: String?
+    }
     @State private var inputHeight: CGFloat = 20
     @State private var inputHasMarkedText = false
     @State private var inputSelectionRange = NSRange(location: 0, length: 0)
-    @State private var highlightedSkillSlashOptionID: String?
-    @State private var dismissedSkillSlashQuerySignature: String?
+    @State private var highlightedMentionID: String?
+    @State private var dismissedMention: ChatMentionQuery?
     @State private var isMessageListNearBottom = true
     @State private var shouldPinMessageListToBottom = true
     @State private var didInitialMessageListScroll = false
@@ -148,7 +218,6 @@ struct ChatPanelView: View {
 
     private let fallbackSessionListDropdownTopOffset: CGFloat = 53
     private let fallbackFooterSectionHeight: CGFloat = 128
-    private let minimumMessageListHeight: CGFloat = 56
     private let sessionListDropdownMaxHeight: CGFloat = 260
     private let messageListNearBottomThreshold: CGFloat = 56
 
@@ -170,86 +239,80 @@ struct ChatPanelView: View {
         return "向模型提问"
     }
 
-    private var activeSkillSlashQuery: SkillSlashQuery? {
-        guard let query = makeSkillSlashQuery(
-            text: inputText,
-            selectionRange: inputSelectionRange
-        ) else {
-            return nil
-        }
-        guard query.signature != dismissedSkillSlashQuerySignature else {
-            return nil
-        }
+    private var mentionQuery: ChatMentionQuery? {
+        guard isShortcutActive, !isChangingChat, !isShowingSessionList, !isModelEffortPopoverPresented,
+              !inputHasMarkedText,
+              let query = ChatMentionQuery(text: inputText, selection: inputSelectionRange),
+              query != dismissedMention else { return nil }
         return query
     }
 
-    private var skillSlashOptions: [SkillSlashOption] {
-        guard let slashQuery = activeSkillSlashQuery else {
-            return []
-        }
-
-        let query = slashQuery.query.trimmingCharacters(in: .whitespacesAndNewlines)
-        let normalizedQuery = query.lowercased()
-        var options: [SkillSlashOption] = []
-        if normalizedQuery.isEmpty || "默认助手".contains(query) || "default".contains(normalizedQuery) {
-            options.append(SkillSlashOption(
-                id: SkillSlashOption.defaultID,
-                skillID: nil,
-                title: "默认助手",
-                subtitle: "",
-                isCurrent: selectedSkillID == nil
-            ))
-        }
-
-        let matchedSkills = availableSkills.filter { skill in
-            guard !normalizedQuery.isEmpty else {
-                return true
-            }
-            return skill.name.lowercased().contains(normalizedQuery)
-                || skill.description.lowercased().contains(normalizedQuery)
-        }
-
-        options.append(contentsOf: matchedSkills.map { skill in
-            SkillSlashOption(
-                id: skill.id,
-                skillID: skill.id,
-                title: skill.name,
-                subtitle: skill.description,
-                isCurrent: selectedSkillID == skill.id
-            )
-        })
-
-        return Array(options.prefix(8))
+    private var mentionOptions: [ChatMentionOption] {
+        guard let query = mentionQuery else { return [] }
+        let options = query.trigger == "$"
+            ? ChatMentionOption.skills(availableSkills)
+            : ChatMentionOption.tools(agentToolsSummary)
+        return options.filter { $0.matches(query.filter) }
     }
 
-    private var skillSlashOptionSignature: String {
-        skillSlashOptions.map(\.id).joined(separator: "|")
+    private var mentionRanges: [NSRange] {
+        guard inputText.contains("$") || inputText.contains("@") else { return [] }
+        let options = ChatMentionOption.skills(availableSkills) + ChatMentionOption.tools(agentToolsSummary)
+        return ChatMention.matches(in: inputText, tokens: options.map(\.id)).map(\.range)
     }
 
-    var body: some View {
+    package var body: some View {
         let tokens = themeManager.tokens(for: colorScheme)
 
         GeometryReader { geometry in
-            let insets = messageListInsets(in: geometry.size.height)
-
-            ZStack(alignment: .top) {
-                messageList(tokens: tokens)
-                    .padding(.top, insets.top)
-                    .padding(.bottom, insets.bottom)
-                    .frame(width: geometry.size.width, height: geometry.size.height)
-                    .clipped()
-
+            VStack(spacing: 0) {
                 headerSection(tokens: tokens)
                     .chatPanelSectionHeight(.header)
                     .frame(width: geometry.size.width, alignment: .top)
-            }
-            .overlay(alignment: .bottom) {
+
+                messageList(tokens: tokens)
+                    .simultaneousGesture(TapGesture().onEnded {
+                        dismissedMention = mentionQuery
+                        highlightedMentionID = nil
+                    })
+                    .frame(maxWidth: .infinity, maxHeight: .infinity)
+                    .clipped()
+
                 footerSection(tokens: tokens)
+                    .disabled(isChangingChat)
                     .chatPanelSectionHeight(.footer)
                     .frame(width: geometry.size.width, alignment: .bottom)
             }
+            .frame(width: geometry.size.width, height: geometry.size.height, alignment: .top)
+            .clipped()
             .overlay(alignment: .bottomLeading) {
-                if isModelEffortPopoverPresented {
+                if let query = mentionQuery {
+                    ChatMentionMenu(
+                        tokens: tokens, query: query, options: mentionOptions,
+                        maximumHeight: min(252, max(42, geometry.size.height - inputHeight - 118)),
+                        highlightedID: $highlightedMentionID,
+                        allowToolCalls: Binding(
+                            get: { allowToolCalls },
+                            set: { enabled in
+                                onToggleAllowToolCalls?(enabled)
+                                if !enabled { replaceMention(with: "") }
+                            }
+                        ),
+                        previousSkill: selectedSkillName,
+                        clearPreviousSkill: {
+                            onSelectSkill(nil)
+                            replaceMention(with: "")
+                        },
+                        choose: chooseMention
+                    )
+                    .frame(maxWidth: 360)
+                    .padding(.horizontal, PaperSpacing.md)
+                    .padding(.bottom, inputHeight + PaperSpacing.md + 24)
+                    .task(id: query.trigger) {
+                        if query.trigger == "@" { await onRefreshTools?() }
+                    }
+                    .zIndex(5)
+                } else if isModelEffortPopoverPresented {
                     modelEffortPopoverOverlay(tokens: tokens, containerSize: geometry.size)
                         .zIndex(5)
                 }
@@ -267,6 +330,13 @@ struct ChatPanelView: View {
         .frame(maxWidth: .infinity, maxHeight: .infinity)
         .onChange(of: currentSessionID) { _ in
             dismissModelEffortPopover()
+            pendingResend = nil
+            pendingSessionChange = nil
+            editingSessionID = nil
+            inputHasMarkedText = false
+            highlightedMentionID = nil
+            dismissedMention = nil
+            inputSelectionRange = NSRange(location: (inputText as NSString).length, length: 0)
         }
         .onChange(of: isSending) { sending in
             if sending {
@@ -299,6 +369,30 @@ struct ChatPanelView: View {
             }
         }
         .destructiveConfirm(
+            "停止生成并切换对话？",
+            message: "普通回复会保留已生成的正文。正在重发时会保留原对话。",
+            isPresented: Binding(
+                get: { pendingSessionChange != nil },
+                set: { if !$0 { pendingSessionChange = nil } }
+            ),
+            confirmTitle: "停止并切换"
+        ) {
+            if let change = pendingSessionChange { performSessionChange(change) }
+            pendingSessionChange = nil
+        }
+        .destructiveConfirm(
+            "从这里重新发送？",
+            message: "生成成功后，将替换这一轮及后面的所有消息。",
+            isPresented: Binding(
+                get: { pendingResend != nil },
+                set: { if !$0 { pendingResend = nil } }
+            ),
+            confirmTitle: "重新发送"
+        ) {
+            if let resend = pendingResend { performResend(resend) }
+            pendingResend = nil
+        }
+        .destructiveConfirm(
             "删除对话",
             message: "确定要删除「\(pendingDeleteSession?.title ?? "该对话")」吗？删除后聊天记录无法恢复。",
             isPresented: Binding(
@@ -312,6 +406,42 @@ struct ChatPanelView: View {
             pendingDeleteSession = nil
         }
         .background(tokens.backgroundPrimary)
+    }
+
+    private func requestSessionChange(_ change: SessionChange) {
+        if case .select(let id) = change, id == currentSessionID {
+            onToggleSessionList()
+        } else if isSending && !isStopping {
+            pendingSessionChange = change
+        } else {
+            performSessionChange(change)
+        }
+    }
+
+    private func performSessionChange(_ change: SessionChange) {
+        switch change {
+        case .create: onNewChat()
+        case .select(let id): onSelectSession(id)
+        }
+    }
+
+    private func requestResend(_ id: String, editedContent: String? = nil) {
+        guard !isSending, !isChangingChat, let index = messages.firstIndex(where: { $0.id == id }) else { return }
+        let resend = Resend(id: id, editedContent: editedContent)
+        if messages.dropFirst(index + 1).contains(where: { $0.role == .user }) {
+            pendingResend = resend
+        } else {
+            performResend(resend)
+        }
+    }
+
+    private func performResend(_ resend: Resend) {
+        guard !isSending, !isChangingChat else { return }
+        if let content = resend.editedContent {
+            onEditUserMessage?(resend.id, content)
+        } else {
+            onRegenerateMessage?(resend.id)
+        }
     }
 
     private var sessionListDropdownTopOffset: CGFloat {
@@ -335,20 +465,6 @@ struct ChatPanelView: View {
            abs(footerSectionHeight - footerHeight) > 0.5 {
             footerSectionHeight = footerHeight
         }
-    }
-
-    private func messageListInsets(in totalHeight: CGFloat) -> (top: CGFloat, bottom: CGFloat) {
-        let topInset = effectiveHeaderSectionHeight
-        let bottomInset = effectiveFooterSectionHeight
-
-        guard totalHeight.isFinite, totalHeight > minimumMessageListHeight else {
-            return (topInset, bottomInset)
-        }
-
-        let maximumCombinedInset = max(0, totalHeight - minimumMessageListHeight)
-        let cappedTopInset = min(topInset, maximumCombinedInset)
-        let cappedBottomInset = min(bottomInset, max(0, maximumCombinedInset - cappedTopInset))
-        return (cappedTopInset, cappedBottomInset)
     }
 
     private func headerSection(tokens: ThemeTokens) -> some View {
@@ -381,6 +497,7 @@ struct ChatPanelView: View {
                     .font(.headline)
                     .foregroundStyle(tokens.textPrimary)
                     .lineLimit(1)
+                    .help(currentSessionTitle)
             }
 
             Spacer()
@@ -392,17 +509,17 @@ struct ChatPanelView: View {
                     .labelStyle(.titleAndIcon)
                     .font(.caption.weight(.semibold))
             }
-            .disabled(isCreatingNewChat)
+            .disabled(isChangingChat)
             .help(isShowingSessionList ? "关闭历史对话" : "历史对话")
             .accessibilityLabel(isShowingSessionList ? "关闭历史对话" : "历史对话")
             .buttonStyle(PaperGlassButtonStyle(isShowingSessionList ? .primary : .ghost, compact: true))
 
             Button {
-                onNewChat()
+                requestSessionChange(.create)
             } label: {
                 Image(systemName: "square.and.pencil")
             }
-            .disabled(isSending || isCreatingNewChat)
+            .disabled(isChangingChat)
             .help("新建对话")
             .accessibilityLabel("新建对话")
             .buttonStyle(PaperGlassButtonStyle(.ghost, compact: true))
@@ -467,7 +584,7 @@ struct ChatPanelView: View {
                                     .foregroundStyle(tokens.textSecondary)
                                 } else {
                                     Button {
-                                        onSelectSession(session.id)
+                                        requestSessionChange(.select(session.id))
                                     } label: {
                                         HStack(spacing: PaperSpacing.sm) {
                                             VStack(alignment: .leading, spacing: 3) {
@@ -489,9 +606,8 @@ struct ChatPanelView: View {
                                         .contentShape(Rectangle())
                                     }
                                     .buttonStyle(.plain)
-                                    .disabled(isSending)
-                                    .opacity(isSending ? 0.55 : 1)
-                                    .help(isSending ? "生成中暂不可切换会话" : "")
+                                    .disabled(isChangingChat)
+                                    .help(isSending && session.id != currentSessionID ? "停止生成并切换对话" : "打开对话")
                                     .accessibilityLabel(session.title)
                                     .accessibilityValue(session.id == currentSessionID ? "当前对话" : "")
 
@@ -517,8 +633,8 @@ struct ChatPanelView: View {
                                                 .foregroundStyle(tokens.danger.opacity(0.85))
                                         }
                                         .buttonStyle(.plain)
-                                        .disabled(isSending || isCreatingNewChat)
-                                        .opacity((isSending || isCreatingNewChat) ? 0.45 : 1)
+                                        .disabled(isSending || isChangingChat)
+                                        .opacity((isSending || isChangingChat) ? 0.45 : 1)
                                         .help(isSending ? "生成中暂不可删除会话" : "删除会话")
                                     }
                                 }
@@ -638,24 +754,32 @@ struct ChatPanelView: View {
                     tokens: tokens,
                     rendersMarkdown: shouldRenderMarkdown(for: message),
                     isStreaming: isLastAssistantStreaming,
-                    isSending: isSending,
+                    isSending: isSending || isChangingChat,
                     onOpenCitation: onOpenCitation,
-                    onRegenerate: onRegenerateMessage.map { handler in
-                        { handler(message.id) }
+                    onRegenerate: onRegenerateMessage.map { _ in
+                        { requestResend(message.id) }
                     },
-                    onEditUserMessage: onEditUserMessage.map { handler in
-                        { newContent in handler(message.id, newContent) }
+                    onEditUserMessage: onEditUserMessage.map { _ in
+                        { newContent in requestResend(message.id, editedContent: newContent) }
                     },
                     onSaveToNote: onSaveMessageToNote,
                     onJumpToPage: onJumpToPage,
                     resolveImageURL: resolveImageURL
                 )
             }
-            if isSending, let selectedSkill {
-                SkillInvocationRow(
-                    skillName: selectedSkill.name,
-                    statusText: "正在调用",
-                    isRunning: true,
+            if !isSending, !isChangingChat, let last = messages.last, last.role == .user, onRegenerateMessage != nil {
+                Button {
+                    requestResend(last.id)
+                } label: {
+                    Label("重试", systemImage: "arrow.clockwise")
+                }
+                .buttonStyle(PaperGlassButtonStyle(.secondary, compact: true))
+                .accessibilityLabel("重试最后一个问题")
+            }
+            if isSending, !activeToolSteps.isEmpty {
+                AgentToolActivityCard(
+                    steps: activeToolSteps,
+                    isLive: true,
                     tokens: tokens
                 )
             }
@@ -676,11 +800,21 @@ struct ChatPanelView: View {
         onRenameSession?(sessionID, trimmed)
     }
 
-    private var activeStreamingAssistantContent: String {
+    private struct StreamingProgress: Equatable {
+        let id: String
+        let reasoningBytes: Int
+        let contentBytes: Int
+    }
+
+    private var activeStreamingAssistantContent: StreamingProgress? {
         guard isSending, let lastMessage = messages.last, lastMessage.role == .assistant else {
-            return ""
+            return nil
         }
-        return "\(lastMessage.id):\(lastMessage.reasoningContent ?? ""):\(lastMessage.content)"
+        return StreamingProgress(
+            id: lastMessage.id,
+            reasoningBytes: lastMessage.reasoningContent?.utf8.count ?? 0,
+            contentBytes: lastMessage.content.utf8.count
+        )
     }
 
     // 仅以会话 ID 作为重载标识，避免流式输出追加消息时触发 handleMessageListReloaded 强行把用户拽回底部
@@ -824,19 +958,20 @@ struct ChatPanelView: View {
                 .padding(.horizontal, PaperSpacing.md)
             }
             modelControlRow(tokens: tokens)
-            if let selectedSkill {
-                selectedSkillStatusBar(skill: selectedSkill, tokens: tokens)
-            }
             if !pendingImageAttachments.isEmpty {
                 if !selectedModelSupportsVision {
                     HStack(spacing: 6) {
-                        Image(systemName: "exclamationmark.triangle")
+                        Image(systemName: allowToolCalls && agentToolsSummary.hasActiveVisionMCP ? "eye" : "exclamationmark.triangle")
                             .font(.caption2)
-                            .foregroundStyle(Color.orange)
-                        Text("当前模型未开启“视觉看图”，图片不会直接发送给模型，请在模型设置中开启。")
-                            .font(.caption2)
-                            .foregroundStyle(tokens.textSecondary)
-                            .frame(maxWidth: .infinity, alignment: .leading)
+                            .foregroundStyle(allowToolCalls && agentToolsSummary.hasActiveVisionMCP ? tokens.accent : Color.orange)
+                        Text(
+                            allowToolCalls && agentToolsSummary.hasActiveVisionMCP
+                                ? "将通过视觉 MCP 分析附带图片"
+                                : "当前模型未开启“视觉看图”，图片不会直接发送给模型，请在模型设置中开启。"
+                        )
+                        .font(.caption2)
+                        .foregroundStyle(tokens.textSecondary)
+                        .frame(maxWidth: .infinity, alignment: .leading)
                     }
                     .padding(.horizontal, PaperSpacing.md)
                 }
@@ -849,7 +984,7 @@ struct ChatPanelView: View {
                     if isSending {
                         onStop()
                     } else {
-                        onSend()
+                        submitPrompt()
                     }
                 } label: {
                     if isSending {
@@ -858,8 +993,11 @@ struct ChatPanelView: View {
                         Image(systemName: "paperplane.fill")
                     }
                 }
-                .modifier(ConditionalCommandReturnShortcut(isActive: isShortcutActive))
-                .disabled(!isSending && (isCreatingNewChat || (inputText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty && pendingImageAttachments.isEmpty)))
+                .modifier(ConditionalCommandReturnShortcut(
+                    isActive: isShortcutActive && !isSending && !inputHasMarkedText && !isShowingSessionList
+                ))
+                .disabled(isStopping || isChangingChat || (!isSending && (inputHasMarkedText || currentSessionID == nil ||
+                    (inputText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty && pendingImageAttachments.isEmpty))))
                 .help(isSending ? "停止生成" : "发送")
                 .accessibilityLabel(isSending ? "停止生成" : "发送")
                 .buttonStyle(PaperGlassButtonStyle(.primary, compact: true))
@@ -868,10 +1006,12 @@ struct ChatPanelView: View {
         }
         .background(tokens.backgroundPrimary)
         .onChange(of: inputText) { _ in
-            dismissedSkillSlashQuerySignature = nil
+            dismissedMention = nil
+            highlightedMentionID = nil
         }
-        .onChange(of: skillSlashOptionSignature) { _ in
-            syncHighlightedSkillSlashOption()
+        .onChange(of: inputSelectionRange) { _ in
+            dismissedMention = nil
+            highlightedMentionID = nil
         }
     }
 
@@ -880,24 +1020,15 @@ struct ChatPanelView: View {
             HStack(spacing: 8) {
                 ForEach(pendingImageAttachments) { att in
                     ZStack(alignment: .topTrailing) {
-                        Group {
-                            if let url = resolveImageURL?(att.relativePath),
-                               let nsImage = ChatImageThumbnailCache.image(for: url) {
-                                Image(nsImage: nsImage)
-                                    .resizable()
-                                    .aspectRatio(contentMode: .fill)
-                            } else {
-                                Image(systemName: "photo")
-                                    .foregroundStyle(tokens.textSecondary)
+                        ChatImageThumbnail(relativePath: att.relativePath, resolveURL: resolveImageURL, mode: .fill)
+                            .foregroundStyle(tokens.textSecondary)
+                            .frame(width: 56, height: 56)
+                            .background(tokens.backgroundSecondary)
+                            .clipShape(RoundedRectangle(cornerRadius: PaperRadius.sm, style: .continuous))
+                            .overlay {
+                                RoundedRectangle(cornerRadius: PaperRadius.sm, style: .continuous)
+                                    .strokeBorder(tokens.borderDefault, lineWidth: 1)
                             }
-                        }
-                        .frame(width: 56, height: 56)
-                        .background(tokens.backgroundSecondary)
-                        .clipShape(RoundedRectangle(cornerRadius: PaperRadius.sm, style: .continuous))
-                        .overlay {
-                            RoundedRectangle(cornerRadius: PaperRadius.sm, style: .continuous)
-                                .strokeBorder(tokens.borderDefault, lineWidth: 1)
-                        }
 
                         Button {
                             onRemovePendingImage?(att.id)
@@ -918,7 +1049,7 @@ struct ChatPanelView: View {
     }
 
     private func modelControlRow(tokens: ThemeTokens) -> some View {
-        HStack(spacing: PaperSpacing.sm) {
+        HStack(spacing: PaperSpacing.xs) {
             modelEffortTriggerButton(tokens: tokens)
             Spacer(minLength: 0)
         }
@@ -926,9 +1057,20 @@ struct ChatPanelView: View {
         .padding(.top, 10)
     }
 
+    private func submitPrompt() {
+        guard !inputText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty || !pendingImageAttachments.isEmpty else { return }
+        if modelProfiles.isEmpty {
+            NotificationCenter.default.post(name: .paperReaderConfigureModel, object: nil)
+        } else {
+            onSend()
+        }
+    }
+
     private func modelEffortTriggerButton(tokens: ThemeTokens) -> some View {
         Button {
-            if isModelEffortPopoverPresented {
+            if modelProfiles.isEmpty {
+                NotificationCenter.default.post(name: .paperReaderConfigureModel, object: nil)
+            } else if isModelEffortPopoverPresented {
                 dismissModelEffortPopover()
             } else {
                 isShowingAllModelsInPicker = false
@@ -977,7 +1119,6 @@ struct ChatPanelView: View {
             .contentShape(Capsule(style: .continuous))
         }
         .buttonStyle(.plain)
-        .disabled(modelProfiles.isEmpty)
         .background {
             GeometryReader { proxy in
                 Color.clear.preference(
@@ -986,7 +1127,7 @@ struct ChatPanelView: View {
                 )
             }
         }
-        .help(modelProfiles.isEmpty ? "请先在「设置 → 本地 API 与模型」添加模型" : "选择模型或调整推理强度")
+        .help(modelProfiles.isEmpty ? "配置本地 API 与模型" : "选择模型或调整推理强度")
         .accessibilityLabel("模型与推理强度")
         .accessibilityValue(modelProfiles.isEmpty ? "未配置模型" : "\(selectedModelShortName) \(thinkingEffort.displayName)")
     }
@@ -1144,7 +1285,7 @@ struct ChatPanelView: View {
     private var selectedModelShortName: String {
         guard let selectedModelProfileID,
               let profile = modelProfiles.first(where: { $0.id == selectedModelProfileID }) else {
-            return modelProfiles.isEmpty ? "未配置模型" : "选择模型"
+            return modelProfiles.isEmpty ? "配置模型" : "选择模型"
         }
         return profile.modelName
     }
@@ -1160,276 +1301,80 @@ struct ChatPanelView: View {
         return true
     }
 
-    private func selectedSkillStatusBar(skill: Skill, tokens: ThemeTokens) -> some View {
-        HStack(spacing: PaperSpacing.sm) {
-            Image(systemName: "cube")
-                .font(.system(size: 12, weight: .semibold))
-                .foregroundStyle(tokens.accent)
-                .frame(width: 16)
-            Text(skill.name)
-                .font(.caption.weight(.semibold))
-                .foregroundStyle(tokens.accent)
-                .lineLimit(1)
-            Text(isSending ? "正在调用" : "已选择")
-                .font(.caption.weight(.medium))
-                .foregroundStyle(tokens.textPrimary)
-                .lineLimit(1)
-            Spacer(minLength: PaperSpacing.sm)
-            Button {
-                onSelectSkill(nil)
-            } label: {
-                Image(systemName: "xmark")
-                    .font(.system(size: 10, weight: .bold))
+    private func promptInput(tokens: ThemeTokens) -> some View {
+        ZStack(alignment: .topLeading) {
+            ChatPromptTextView(
+                text: $inputText,
+                height: $inputHeight,
+                hasMarkedText: $inputHasMarkedText,
+                selectionRange: $inputSelectionRange,
+                mentionRanges: mentionRanges,
+                onSubmit: {
+                    if isShortcutActive && !isSending && !isChangingChat && !isShowingSessionList && currentSessionID != nil {
+                        submitPrompt()
+                    }
+                },
+                onKeyDown: handlePromptKeyDown
+            )
+            .id(currentSessionID)
+            .frame(height: inputHeight)
+
+            if inputText.isEmpty && !inputHasMarkedText {
+                Text(inputPlaceholder)
+                    .font(.body)
+                    .foregroundStyle(tokens.textSecondary.opacity(0.72))
+                    .allowsHitTesting(false)
             }
-            .disabled(isSending)
-            .help("取消 Skill")
-            .accessibilityLabel("取消 Skill")
-            .buttonStyle(PaperGlassButtonStyle(.ghost, compact: true))
-        }
-        .padding(.leading, PaperSpacing.md)
-        .padding(.trailing, PaperSpacing.xs)
-        .frame(height: 34)
-        .background {
-            RoundedRectangle(cornerRadius: PaperRadius.md, style: .continuous)
-                .fill(.ultraThinMaterial)
-            RoundedRectangle(cornerRadius: PaperRadius.md, style: .continuous)
-                .fill(tokens.accentSoft.opacity(colorScheme == .dark ? 0.22 : 0.42))
-        }
-        .overlay {
-            RoundedRectangle(cornerRadius: PaperRadius.md, style: .continuous)
-                .strokeBorder(tokens.borderDefault, lineWidth: 1)
         }
         .padding(.horizontal, PaperSpacing.md)
-    }
-
-    private func promptInput(tokens: ThemeTokens) -> some View {
-        ZStack(alignment: .bottomLeading) {
-            ZStack(alignment: .topLeading) {
-                ChatPromptTextView(
-                    text: $inputText,
-                    height: $inputHeight,
-                    hasMarkedText: $inputHasMarkedText,
-                    selectionRange: $inputSelectionRange,
-                    onSubmit: {
-                        if !isSending && !isCreatingNewChat {
-                            onSend()
-                        }
-                    },
-                    onKeyDown: handlePromptKeyDown
-                )
-                .frame(height: inputHeight)
-
-                if inputText.isEmpty && !inputHasMarkedText {
-                    Text(inputPlaceholder)
-                        .font(.body)
-                        .foregroundStyle(tokens.textSecondary.opacity(0.72))
-                        .allowsHitTesting(false)
-                }
-            }
-            .padding(.horizontal, PaperSpacing.md)
-            .padding(.vertical, 9)
-            .background(.ultraThinMaterial, in: RoundedRectangle(cornerRadius: PaperRadius.lg, style: .continuous))
-            .overlay {
-                RoundedRectangle(cornerRadius: PaperRadius.lg, style: .continuous)
-                    .strokeBorder(tokens.borderDefault, lineWidth: 1)
-            }
-
-            if activeSkillSlashQuery != nil {
-                skillSlashMenu(tokens: tokens)
-                    .frame(maxWidth: 280, alignment: .leading)
-                    .offset(y: -inputHeight - 36)
-                    .transition(.opacity.combined(with: .move(edge: .bottom)))
-                    .zIndex(4)
-            }
+        .padding(.vertical, 9)
+        .background(.ultraThinMaterial, in: RoundedRectangle(cornerRadius: PaperRadius.lg, style: .continuous))
+        .overlay {
+            RoundedRectangle(cornerRadius: PaperRadius.lg, style: .continuous)
+                .strokeBorder(tokens.borderDefault, lineWidth: 1)
         }
         .frame(maxWidth: .infinity)
     }
 
-    private func skillSlashMenu(tokens: ThemeTokens) -> some View {
-        VStack(alignment: .leading, spacing: PaperSpacing.xs) {
-            if skillSlashOptions.isEmpty {
-                HStack(spacing: PaperSpacing.sm) {
-                    Image(systemName: "magnifyingglass")
-                        .font(.caption.weight(.semibold))
-                    Text("没有匹配的 Skill")
-                        .font(.caption)
-                }
-                .foregroundStyle(tokens.textSecondary)
-                .padding(.horizontal, 10)
-                .padding(.vertical, 9)
-            } else {
-                ForEach(skillSlashOptions) { option in
-                    skillSlashMenuRow(option: option, tokens: tokens)
-                }
-            }
-        }
-        .padding(6)
-        .background(tokens.backgroundElevated, in: RoundedRectangle(cornerRadius: PaperRadius.md, style: .continuous))
-        .overlay {
-            RoundedRectangle(cornerRadius: PaperRadius.md, style: .continuous)
-                .strokeBorder(tokens.borderDefault, lineWidth: 1)
-        }
-        .shadow(color: Color.black.opacity(colorScheme == .dark ? 0.34 : 0.16), radius: 16, x: 0, y: 10)
-        .onAppear {
-            syncHighlightedSkillSlashOption()
-        }
+    private func chooseMention(_ option: ChatMentionOption) {
+        guard let query = mentionQuery, query.trigger != "@" || allowToolCalls else { return }
+        replaceMention(with: option.id)
     }
 
-    private func skillSlashMenuRow(option: SkillSlashOption, tokens: ThemeTokens) -> some View {
-        let isHighlighted = highlightedSkillSlashOptionID == option.id
-        return Button {
-            chooseSkillSlashOption(option)
-        } label: {
-            HStack(spacing: PaperSpacing.sm) {
-                Image(systemName: option.skillID == nil ? "sparkles" : "wand.and.stars")
-                    .font(.system(size: 12, weight: .semibold))
-                    .foregroundStyle(isHighlighted ? tokens.accent : tokens.textSecondary)
-                    .frame(width: 16)
-                VStack(alignment: .leading, spacing: 2) {
-                    Text(option.title)
-                        .font(.caption.weight(.semibold))
-                        .foregroundStyle(tokens.textPrimary)
-                        .lineLimit(1)
-                    if !option.subtitle.isEmpty {
-                        Text(option.subtitle)
-                            .font(.caption2)
-                            .foregroundStyle(tokens.textSecondary)
-                            .lineLimit(1)
-                    }
-                }
-                Spacer(minLength: PaperSpacing.sm)
-                if option.isCurrent {
-                    Image(systemName: "checkmark")
-                        .font(.caption.weight(.bold))
-                        .foregroundStyle(tokens.accent)
-                }
-            }
-            .padding(.horizontal, PaperSpacing.sm)
-            .padding(.vertical, 7)
-            .contentShape(Rectangle())
-            .background(
-                tokens.accentSoft.opacity(isHighlighted ? (colorScheme == .dark ? 0.30 : 0.46) : 0),
-                in: RoundedRectangle(cornerRadius: PaperRadius.sm, style: .continuous)
-            )
-        }
-        .buttonStyle(.plain)
-        .onHover { isHovering in
-            if isHovering {
-                highlightedSkillSlashOptionID = option.id
-            }
-        }
+    private func replaceMention(with token: String) {
+        guard let change = mentionQuery?.inserting(token, in: inputText) else { return }
+        inputText = change.text
+        inputSelectionRange = change.selection
+        highlightedMentionID = nil
     }
 
     private func handlePromptKeyDown(_ event: NSEvent) -> Bool {
-        guard let slashQuery = activeSkillSlashQuery else {
-            return false
-        }
-
+        guard let query = mentionQuery else { return false }
         let flags = event.modifierFlags.intersection(.deviceIndependentFlagsMask)
-        let isReturnKey = event.keyCode == 36 || event.keyCode == 76
-        if isReturnKey && flags.contains(.shift) {
+        guard flags.isDisjoint(with: [.shift, .control, .option, .command]) else { return false }
+        if event.keyCode == 53 {
+            dismissedMention = query
+            highlightedMentionID = nil
+            return true
+        }
+        guard [48, 36, 76, 125, 126].contains(event.keyCode) else { return false }
+        let options = mentionOptions
+        guard !options.isEmpty, query.trigger != "@" || allowToolCalls else {
+            if event.keyCode == 36 || event.keyCode == 76 {
+                dismissedMention = query
+                return true
+            }
             return false
         }
-
+        let current = options.firstIndex { $0.id == highlightedMentionID } ?? 0
         switch event.keyCode {
         case 48, 36, 76:
-            guard let option = highlightedSkillSlashOption() ?? skillSlashOptions.first else {
-                return false
-            }
-            chooseSkillSlashOption(option)
-            return true
-        case 53:
-            dismissedSkillSlashQuerySignature = slashQuery.signature
-            return true
-        case 125:
-            moveSkillSlashHighlight(by: 1)
-            return true
-        case 126:
-            moveSkillSlashHighlight(by: -1)
-            return true
+            chooseMention(options[current])
         default:
-            return false
+            let offset = event.keyCode == 125 ? 1 : -1
+            highlightedMentionID = options[(current + offset + options.count) % options.count].id
         }
-    }
-
-    private func highlightedSkillSlashOption() -> SkillSlashOption? {
-        guard let highlightedSkillSlashOptionID else {
-            return nil
-        }
-        return skillSlashOptions.first { $0.id == highlightedSkillSlashOptionID }
-    }
-
-    private func moveSkillSlashHighlight(by offset: Int) {
-        let options = skillSlashOptions
-        guard !options.isEmpty else {
-            highlightedSkillSlashOptionID = nil
-            return
-        }
-
-        let currentIndex = highlightedSkillSlashOptionID.flatMap { id in
-            options.firstIndex { $0.id == id }
-        } ?? 0
-        let nextIndex = (currentIndex + offset + options.count) % options.count
-        highlightedSkillSlashOptionID = options[nextIndex].id
-    }
-
-    private func syncHighlightedSkillSlashOption() {
-        let options = skillSlashOptions
-        guard let firstOption = options.first else {
-            highlightedSkillSlashOptionID = nil
-            return
-        }
-
-        if let highlightedSkillSlashOptionID,
-           options.contains(where: { $0.id == highlightedSkillSlashOptionID }) {
-            return
-        }
-        highlightedSkillSlashOptionID = firstOption.id
-    }
-
-    private func chooseSkillSlashOption(_ option: SkillSlashOption) {
-        if let slashQuery = activeSkillSlashQuery {
-            let nextCursorLocation = inputText[..<slashQuery.range.lowerBound].utf16.count
-            inputText.removeSubrange(slashQuery.range)
-            inputSelectionRange = NSRange(location: nextCursorLocation, length: 0)
-        }
-        dismissedSkillSlashQuerySignature = nil
-        onSelectSkill(option.skillID)
-    }
-
-    private func makeSkillSlashQuery(text: String, selectionRange: NSRange) -> SkillSlashQuery? {
-        guard selectionRange.length == 0,
-              selectionRange.location <= text.utf16.count else {
-            return nil
-        }
-
-        let cursor = String.Index(utf16Offset: selectionRange.location, in: text)
-        let prefix = text[..<cursor]
-        let tokenStart = prefix.lastIndex(where: isSlashTokenBoundary).map {
-            text.index(after: $0)
-        } ?? text.startIndex
-
-        guard tokenStart < text.endIndex,
-              text[tokenStart] == "/" else {
-            return nil
-        }
-
-        let queryStart = text.index(after: tokenStart)
-        guard queryStart <= cursor else {
-            return nil
-        }
-
-        let query = String(text[queryStart..<cursor])
-        let lowerOffset = text[..<tokenStart].utf16.count
-        return SkillSlashQuery(
-            range: tokenStart..<cursor,
-            query: query,
-            signature: "\(lowerOffset):\(selectionRange.location):\(query)"
-        )
-    }
-
-    private func isSlashTokenBoundary(_ character: Character) -> Bool {
-        String(character).rangeOfCharacter(from: .whitespacesAndNewlines) != nil
+        return true
     }
 }
 
@@ -1438,6 +1383,7 @@ private struct ChatPromptTextView: NSViewRepresentable {
     @Binding var height: CGFloat
     @Binding var hasMarkedText: Bool
     @Binding var selectionRange: NSRange
+    let mentionRanges: [NSRange]
     let onSubmit: () -> Void
     let onKeyDown: (NSEvent) -> Bool
 
@@ -1481,6 +1427,7 @@ private struct ChatPromptTextView: NSViewRepresentable {
         textView.maxSize = NSSize(width: CGFloat.greatestFiniteMagnitude, height: CGFloat.greatestFiniteMagnitude)
 
         scrollView.documentView = textView
+        highlightMentions(in: textView)
         textView.setSelectedRange(clampedSelectionRange(selectionRange, in: textView.string))
         context.coordinator.updateHeight(for: textView)
         return scrollView
@@ -1527,7 +1474,19 @@ private struct ChatPromptTextView: NSViewRepresentable {
             textView.setSelectedRange(nextSelectionRange)
         }
         textView.font = .systemFont(ofSize: NSFont.systemFontSize)
+        highlightMentions(in: textView)
         context.coordinator.updateHeight(for: textView)
+    }
+
+    private func highlightMentions(in textView: PromptNSTextView) {
+        textView.mentionText = textView.string
+        textView.mentionRanges = mentionRanges
+        guard let layout = textView.layoutManager else { return }
+        let length = textView.string.utf16.count
+        layout.removeTemporaryAttribute(.foregroundColor, forCharacterRange: NSRange(location: 0, length: length))
+        for range in mentionRanges where NSMaxRange(range) <= length {
+            layout.addTemporaryAttribute(.foregroundColor, value: NSColor.controlAccentColor, forCharacterRange: range)
+        }
     }
 
     private func markedTextChangeHandler(
@@ -1646,6 +1605,8 @@ private struct ChatPromptTextView: NSViewRepresentable {
     }
 
     final class PromptNSTextView: NSTextView {
+        var mentionText = ""
+        var mentionRanges: [NSRange] = []
         var onSubmit: (() -> Void)?
         var onKeyDown: ((NSEvent) -> Bool)?
         var onMarkedTextChanged: ((Bool) -> Void)?
@@ -1657,6 +1618,12 @@ private struct ChatPromptTextView: NSViewRepresentable {
                 return
             }
 
+            if event.keyCode == 51, !mentionRanges.isEmpty, mentionText == string,
+               event.modifierFlags.isDisjoint(with: [.command, .control, .option, .shift]),
+               let range = ChatMentionQuery.deletionRange(in: string, selection: selectedRange(), mentions: mentionRanges) {
+                insertText("", replacementRange: range)
+                return
+            }
             if onKeyDown?(event) == true {
                 return
             }
@@ -1687,53 +1654,159 @@ private struct ChatPromptTextView: NSViewRepresentable {
     }
 }
 
-private struct SkillSlashQuery: Equatable {
-    let range: Range<String.Index>
-    let query: String
-    let signature: String
-}
-
-private struct SkillSlashOption: Identifiable, Equatable {
-    static let defaultID = "__default_skill_option__"
-
-    let id: String
-    let skillID: String?
-    let title: String
-    let subtitle: String
-    let isCurrent: Bool
-}
-
-private struct SkillInvocationRow: View {
-    let skillName: String
-    let statusText: String
-    let isRunning: Bool
+private struct AgentToolActivityCard: View {
+    let steps: [AgentToolStep]
+    let isLive: Bool
     let tokens: ThemeTokens
+    @Environment(\.colorScheme) private var colorScheme
+    @State private var userExpanded: Bool?
+
+    private var isExpanded: Bool {
+        userExpanded ?? isLive
+    }
+
+    private var failedCount: Int {
+        steps.filter { $0.status == .failed }.count
+    }
+
+    private var hasRunningStep: Bool {
+        steps.contains { $0.status == .running }
+    }
 
     var body: some View {
-        HStack(spacing: 9) {
-            ZStack {
-                RoundedRectangle(cornerRadius: PaperRadius.sm, style: .continuous)
-                    .strokeBorder(tokens.accent.opacity(0.86), lineWidth: 1.4)
-                    .frame(width: 17, height: 17)
-                Image(systemName: "cube")
-                    .font(.system(size: 10, weight: .semibold))
-                    .foregroundStyle(tokens.accent)
+        VStack(alignment: .leading, spacing: 6) {
+            Button {
+                userExpanded = !isExpanded
+            } label: {
+                HStack(spacing: 6) {
+                    if isLive && hasRunningStep {
+                        ProgressView()
+                            .controlSize(.mini)
+                    } else {
+                        Image(systemName: "wrench.and.screwdriver")
+                            .font(.system(size: 11, weight: .semibold))
+                            .foregroundStyle(failedCount > 0 ? Color.orange : tokens.accent)
+                    }
+                    Text(isLive && hasRunningStep ? "正在调用工具" : "工具调用")
+                        .font(.caption.weight(.semibold))
+                        .foregroundStyle(tokens.textSecondary)
+                    Text("· \(steps.count) 步")
+                        .font(.caption2.monospacedDigit())
+                        .foregroundStyle(tokens.textTertiary)
+                    if failedCount > 0 {
+                        Text("· \(failedCount) 失败")
+                            .font(.caption2.monospacedDigit())
+                            .foregroundStyle(Color.orange)
+                    }
+                    Spacer()
+                    Image(systemName: isExpanded ? "chevron.up" : "chevron.down")
+                        .font(.system(size: 10, weight: .semibold))
+                        .foregroundStyle(tokens.textTertiary)
+                }
+                .contentShape(Rectangle())
             }
-            Text(skillName)
-                .font(.body.weight(.semibold))
-                .foregroundStyle(tokens.accent)
-                .lineLimit(1)
-            Text(statusText)
-                .font(.body.weight(.medium))
-                .foregroundStyle(tokens.textPrimary)
-                .lineLimit(1)
-            if isRunning {
-                ProgressView()
-                    .controlSize(.small)
+            .buttonStyle(.plain)
+
+            if isExpanded {
+                VStack(alignment: .leading, spacing: 6) {
+                    ForEach(steps) { step in
+                        VStack(alignment: .leading, spacing: 2) {
+                            HStack(spacing: 6) {
+                                stepStatusIcon(for: step.status)
+                                Text(step.displayTitle)
+                                    .font(.caption.weight(.medium))
+                                    .foregroundStyle(tokens.textPrimary)
+                                    .lineLimit(1)
+                                if step.isExternalMCP {
+                                    Text("MCP")
+                                        .font(.system(size: 9, weight: .semibold))
+                                        .foregroundStyle(tokens.textSecondary)
+                                        .padding(.horizontal, 4)
+                                        .padding(.vertical, 1)
+                                        .background(tokens.backgroundPrimary.opacity(0.6), in: RoundedRectangle(cornerRadius: 4, style: .continuous))
+                                }
+                                Spacer(minLength: 4)
+                                if let ms = step.durationMilliseconds {
+                                    Text(formatDuration(ms))
+                                        .font(.caption2.monospacedDigit())
+                                        .foregroundStyle(tokens.textTertiary)
+                                }
+                            }
+
+                            if !step.argumentsSummary.isEmpty {
+                                Text(step.argumentsSummary)
+                                    .font(.caption2)
+                                    .foregroundStyle(tokens.textSecondary)
+                                    .lineLimit(1)
+                                    .truncationMode(.tail)
+                                    .padding(.leading, 18)
+                            }
+
+                            if step.status == .failed,
+                               let err = step.errorMessage?.trimmingCharacters(in: .whitespacesAndNewlines),
+                               !err.isEmpty {
+                                Text(err)
+                                    .font(.caption2)
+                                    .foregroundStyle(Color.orange)
+                                    .lineLimit(2)
+                                    .padding(.leading, 18)
+                            } else if let preview = step.resultPreview?.trimmingCharacters(in: .whitespacesAndNewlines),
+                                      !preview.isEmpty,
+                                      step.status == .succeeded {
+                                Text(preview)
+                                    .font(.caption2)
+                                    .foregroundStyle(tokens.textTertiary)
+                                    .lineLimit(2)
+                                    .padding(.leading, 18)
+                            }
+                        }
+                    }
+                }
+                .padding(.leading, 8)
+                .overlay(alignment: .leading) {
+                    Rectangle()
+                        .fill(tokens.borderStrong)
+                        .frame(width: 2)
+                }
             }
-            Spacer(minLength: 20)
         }
-        .padding(.vertical, 6)
+        .padding(.horizontal, 10)
+        .padding(.vertical, 8)
+        .background(
+            tokens.backgroundSecondary.opacity(colorScheme == .dark ? 0.36 : 0.58),
+            in: RoundedRectangle(cornerRadius: PaperRadius.sm, style: .continuous)
+        )
+        .overlay {
+            RoundedRectangle(cornerRadius: PaperRadius.sm, style: .continuous)
+                .strokeBorder(tokens.borderSubtle, lineWidth: 1)
+        }
+    }
+
+    @ViewBuilder
+    private func stepStatusIcon(for status: AgentToolStepStatus) -> some View {
+        switch status {
+        case .running:
+            ProgressView()
+                .controlSize(.mini)
+                .frame(width: 12, height: 12)
+        case .succeeded:
+            Image(systemName: "checkmark.circle.fill")
+                .font(.system(size: 11))
+                .foregroundStyle(tokens.success)
+                .frame(width: 12, height: 12)
+        case .failed:
+            Image(systemName: "exclamationmark.triangle.fill")
+                .font(.system(size: 11))
+                .foregroundStyle(Color.orange)
+                .frame(width: 12, height: 12)
+        }
+    }
+
+    private func formatDuration(_ ms: Int) -> String {
+        if ms >= 1_000 {
+            return String(format: "%.1fs", Double(ms) / 1_000.0)
+        }
+        return "\(ms)ms"
     }
 }
 
@@ -1766,13 +1839,15 @@ private struct MessageBubble: View {
     let onOpenCitation: (ChatContextTraceEntry) -> Void
     let onRegenerate: (() -> Void)?
     let onEditUserMessage: ((String) -> Void)?
-    let onSaveToNote: ((String) -> Void)?
+    let onSaveToNote: ((String) async -> Bool)?
     let onJumpToPage: ((Int) -> Void)?
     var resolveImageURL: ((String) -> URL?)? = nil
     @Environment(\.colorScheme) private var colorScheme
     @State private var isHovering = false
     @State private var didCopyRecently = false
     @State private var didSaveToNoteRecently = false
+    @State private var isSavingToNote = false
+    @State private var saveToNoteFeedbackToken = 0
     @State private var copyFeedbackToken = 0
     @State private var userExpandedThinking: Bool?
     @State private var isEditingUserDraft = false
@@ -1813,7 +1888,7 @@ private struct MessageBubble: View {
                                     onEditUserMessage?(trimmed)
                                 }
                                 .buttonStyle(PaperGlassButtonStyle(.primary, compact: true))
-                                .disabled(editedUserContent.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
+                                .disabled(isSending || editedUserContent.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
                             }
                         }
                         .frame(minWidth: 220)
@@ -1870,15 +1945,19 @@ private struct MessageBubble: View {
                 thinkingDisclosureCard(reasoning: reasoning)
             }
 
+            if message.role == .assistant,
+               let steps = message.contextTrace?.toolSteps,
+               !steps.isEmpty {
+                AgentToolActivityCard(steps: steps, isLive: false, tokens: tokens)
+            }
+
             if !message.attachments.isEmpty {
                 HStack(spacing: 8) {
                     ForEach(message.attachments.filter { $0.kind == .image }) { att in
-                        if let url = resolveImageURL?(att.relativePath),
-                           let nsImage = ChatImageThumbnailCache.image(for: url) {
-                            Image(nsImage: nsImage)
-                                .resizable()
-                                .aspectRatio(contentMode: .fit)
-                                .frame(maxWidth: 220, maxHeight: 160)
+                        if let resolveImageURL {
+                            ChatImageThumbnail(relativePath: att.relativePath, resolveURL: resolveImageURL, mode: .fit)
+                                .frame(maxWidth: 220)
+                                .frame(height: 160)
                                 .clipShape(RoundedRectangle(cornerRadius: PaperRadius.sm, style: .continuous))
                                 .overlay {
                                     RoundedRectangle(cornerRadius: PaperRadius.sm, style: .continuous)
@@ -2053,10 +2132,20 @@ private struct MessageBubble: View {
 
             if !isStreaming, let onSaveToNote {
                 Button {
-                    onSaveToNote(message.content)
-                    didSaveToNoteRecently = true
-                    DispatchQueue.main.asyncAfter(deadline: .now() + 1.5) {
-                        didSaveToNoteRecently = false
+                    guard !isSavingToNote else { return }
+                    let contentSnapshot = message.content
+                    isSavingToNote = true
+                    let token = saveToNoteFeedbackToken + 1
+                    saveToNoteFeedbackToken = token
+                    Task { @MainActor in
+                        let didSave = await onSaveToNote(contentSnapshot)
+                        isSavingToNote = false
+                        guard didSave else { return }
+                        didSaveToNoteRecently = true
+                        try? await Task.sleep(nanoseconds: 1_500_000_000)
+                        if saveToNoteFeedbackToken == token {
+                            didSaveToNoteRecently = false
+                        }
                     }
                 } label: {
                     Image(systemName: didSaveToNoteRecently ? "checkmark.circle.fill" : "note.text.badge.plus")
@@ -2066,6 +2155,7 @@ private struct MessageBubble: View {
                         .padding(.vertical, 5)
                 }
                 .buttonStyle(.plain)
+                .disabled(isSavingToNote)
                 .help("写入当前笔记")
                 .accessibilityLabel("存入笔记")
             }
@@ -2102,7 +2192,13 @@ private struct MessageBubble: View {
 
     @ViewBuilder
     private func citationChips(trace: ChatContextTrace) -> some View {
-        let citations = prioritizedCitations(from: trace.citationEntries, limit: 4)
+        let filteredEntries = trace.citationEntries.filter { entry in
+            if entry.sourceType == .toolResult {
+                return entry.pageStart != nil || entry.paperID != nil
+            }
+            return true
+        }
+        let citations = prioritizedCitations(from: filteredEntries, limit: 4)
         if !citations.isEmpty {
             VStack(alignment: .leading, spacing: 5) {
                 Text("根据来源")
@@ -2126,14 +2222,10 @@ private struct MessageBubble: View {
                                 .background(tokens.backgroundSecondary.opacity(colorScheme == .dark ? 0.36 : 0.68), in: Capsule(style: .continuous))
                                 .fixedSize()
                             }
-                            .disabled(entry.pageStart == nil)
-                            .help(
-                                entry.pageStart == nil
-                                    ? "\(citationLabel(entry))（该来源没有页码）"
-                                    : "\(citationLabel(entry)) · 点击跳转到引用页"
-                            )
+                            .disabled(entry.pageStart == nil && entry.paperID == nil)
+                            .help(entry.title)
                             .accessibilityLabel(citationLabel(entry))
-                            .accessibilityHint(entry.pageStart == nil ? "该来源没有页码" : "跳转到引用页")
+                            .accessibilityHint(entry.pageStart == nil ? "打开来源" : "跳转到引用页")
                             .buttonStyle(.plain)
                         }
                     }
@@ -2206,6 +2298,7 @@ private struct MessageBubble: View {
     }
 
     private func citationLabel(_ entry: ChatContextTraceEntry) -> String {
+        if entry.pageStart == nil, entry.attachmentID != nil { return entry.title }
         let title = entry.paperTitle ?? entry.title
         if let start = entry.pageStart, let end = entry.pageEnd {
             let pageText = start == end ? "p.\(start + 1)" : "p.\(start + 1)-\(end + 1)"
@@ -2216,13 +2309,10 @@ private struct MessageBubble: View {
 }
 
 private struct MarkdownMessageText: View {
-    let messageID: String
-    let content: String
-    let rendersMarkdown: Bool
-    let isStreaming: Bool
+    let input: ChatMarkdownCache.Input
     let tokens: ThemeTokens
-    @State private var cachedContent: CachedMarkdownContent
-    @State private var pendingParseTask: Task<Void, Never>?
+    @StateObject private var cache: ChatMarkdownCache
+    @Environment(\.colorScheme) private var colorScheme
 
     init(
         messageID: String,
@@ -2231,108 +2321,33 @@ private struct MarkdownMessageText: View {
         isStreaming: Bool = false,
         tokens: ThemeTokens
     ) {
-        self.messageID = messageID
-        self.content = content
-        self.rendersMarkdown = rendersMarkdown
-        self.isStreaming = isStreaming
+        let input = ChatMarkdownCache.Input(
+            id: messageID, content: content, rendersMarkdown: rendersMarkdown, isStreaming: isStreaming
+        )
+        self.input = input
         self.tokens = tokens
-        _cachedContent = State(wrappedValue: CachedMarkdownContent(
-            messageID: messageID,
-            content: content,
-            rendersMarkdown: rendersMarkdown
-        ))
+        // StateObject 延迟创建，父视图更新不会重新解析所有历史消息。
+        _cache = StateObject(wrappedValue: ChatMarkdownCache(input))
     }
 
     var body: some View {
         renderedContent
-            .onChange(of: messageID) { newMessageID in
-                pendingParseTask?.cancel()
-                pendingParseTask = nil
-                guard cachedContent.messageID != newMessageID else {
-                    return
-                }
-                cachedContent = CachedMarkdownContent(
-                    messageID: newMessageID,
-                    content: content,
-                    rendersMarkdown: rendersMarkdown
-                )
-            }
-            .onChange(of: content) { newContent in
-                guard rendersMarkdown else {
-                    pendingParseTask?.cancel()
-                    pendingParseTask = nil
-                    return
-                }
-                if !isStreaming || cachedContent.blocks.isEmpty {
-                    pendingParseTask?.cancel()
-                    pendingParseTask = nil
-                    cachedContent = CachedMarkdownContent(
-                        messageID: messageID,
-                        content: newContent,
-                        rendersMarkdown: true
-                    )
-                    return
-                }
-                let targetMessageID = messageID
-                pendingParseTask?.cancel()
-                pendingParseTask = Task {
-                    try? await Task.sleep(nanoseconds: 60_000_000)
-                    guard !Task.isCancelled else {
-                        return
-                    }
-                    await MainActor.run {
-                        cachedContent = CachedMarkdownContent(
-                            messageID: targetMessageID,
-                            content: newContent,
-                            rendersMarkdown: true
-                        )
-                    }
-                }
-            }
-            .onChange(of: isStreaming) { streaming in
-                guard !streaming else {
-                    return
-                }
-                pendingParseTask?.cancel()
-                pendingParseTask = nil
-                guard rendersMarkdown else {
-                    return
-                }
-                cachedContent = CachedMarkdownContent(
-                    messageID: messageID,
-                    content: content,
-                    rendersMarkdown: true
-                )
-            }
-            .onChange(of: rendersMarkdown) { shouldRenderMarkdown in
-                pendingParseTask?.cancel()
-                pendingParseTask = nil
-                guard shouldRenderMarkdown else {
-                    return
-                }
-                cachedContent = CachedMarkdownContent(
-                    messageID: messageID,
-                    content: content,
-                    rendersMarkdown: true
-                )
-            }
-            .onDisappear {
-                pendingParseTask?.cancel()
-                pendingParseTask = nil
-            }
+            .onAppear { cache.update(input) }
+            .onChange(of: input) { cache.update($0) }
+            .onDisappear { cache.cancel() }
     }
 
     @ViewBuilder
     private var renderedContent: some View {
-        if rendersMarkdown, cachedContent.messageID == messageID, !cachedContent.blocks.isEmpty {
+        if input.rendersMarkdown, cache.rendered.id == input.id, !cache.blocks.isEmpty {
             VStack(alignment: .leading, spacing: 7) {
-                ForEach(cachedContent.blocks) { block in
+                ForEach(cache.blocks) { block in
                     markdownBlock(block)
                 }
             }
             .frame(maxWidth: .infinity, alignment: .leading)
         } else {
-            Text(content)
+            Text(input.content)
                 .fixedSize(horizontal: false, vertical: true)
         }
     }
@@ -2342,10 +2357,11 @@ private struct MarkdownMessageText: View {
         switch block.kind {
         case let .paragraph(text):
             inlineText(text)
+                .lineSpacing(3)
                 .fixedSize(horizontal: false, vertical: true)
         case let .heading(level, text):
-            inlineText(text)
-                .font(headingFont(for: level).weight(.semibold))
+            inlineText(text, fontSize: headingFontSize(for: level), weight: .semibold)
+                .lineSpacing(2)
                 .fixedSize(horizontal: false, vertical: true)
                 .padding(.top, level <= 2 ? 3 : 1)
         case .horizontalRule:
@@ -2360,6 +2376,7 @@ private struct MarkdownMessageText: View {
                     .foregroundStyle(tokens.textSecondary)
                     .frame(width: 14, alignment: .center)
                 inlineText(text)
+                    .lineSpacing(3)
                     .fixedSize(horizontal: false, vertical: true)
             }
             .padding(.leading, CGFloat(indent) * 12)
@@ -2370,12 +2387,13 @@ private struct MarkdownMessageText: View {
                     .foregroundStyle(tokens.textSecondary)
                     .frame(width: max(22, CGFloat(number.count + 1) * 8), alignment: .trailing)
                 inlineText(text)
+                    .lineSpacing(3)
                     .fixedSize(horizontal: false, vertical: true)
             }
             .padding(.leading, CGFloat(indent) * 12)
         case let .blockquote(text):
-            inlineText(text)
-                .foregroundStyle(tokens.textSecondary)
+            inlineText(text, textColor: tokens.textSecondary)
+                .lineSpacing(3)
                 .fixedSize(horizontal: false, vertical: true)
                 .padding(.leading, PaperSpacing.md)
                 .overlay(alignment: .leading) {
@@ -2411,26 +2429,36 @@ private struct MarkdownMessageText: View {
         }
     }
 
-    private func inlineText(_ text: MarkdownInlineContent) -> Text {
-        if let attributedContent = text.attributedContent {
-            return Text(attributedContent)
-        }
-        return Text(text.rawText)
+    private func inlineText(
+        _ text: MarkdownInlineContent,
+        fontSize: CGFloat = 13,
+        weight: Font.Weight = .regular,
+        textColor: Color? = nil
+    ) -> Text {
+        let codeBackground = tokens.backgroundSecondary.opacity(colorScheme == .dark ? 0.62 : 0.86)
+        let attributed = text.attributedString(
+            baseFontSize: fontSize,
+            baseWeight: weight,
+            textColor: textColor ?? tokens.textPrimary,
+            codeBackgroundColor: codeBackground,
+            linkColor: tokens.accent
+        )
+        return Text(attributed)
     }
 
-    private func headingFont(for level: Int) -> Font {
+    private func headingFontSize(for level: Int) -> CGFloat {
         switch level {
         case 1:
-            return .title3
+            return 17
         case 2:
-            return .headline
+            return 15
         default:
-            return .subheadline
+            return 13.5
         }
     }
 }
 
-enum MarkdownTableAlignment {
+public enum MarkdownTableAlignment: Equatable, Sendable {
     case leading
     case center
     case trailing
@@ -2516,15 +2544,18 @@ private struct MarkdownTableView: View {
         isHeader: Bool,
         isLastColumn: Bool
     ) -> some View {
-        let content: Text = {
-            if let attr = cell.attributedContent {
-                return Text(attr)
-            }
-            return Text(cell.rawText)
-        }()
+        let codeBackground = tokens.backgroundSecondary.opacity(colorScheme == .dark ? 0.52 : 0.78)
+        let content = Text(
+            cell.attributedString(
+                baseFontSize: 11.5,
+                baseWeight: isHeader ? .semibold : .regular,
+                textColor: tokens.textPrimary,
+                codeBackgroundColor: codeBackground,
+                linkColor: tokens.accent
+            )
+        )
         return content
-            .font(isHeader ? .caption.weight(.semibold) : .caption)
-            .foregroundStyle(tokens.textPrimary)
+            .lineSpacing(2)
             .multilineTextAlignment(alignment == .center ? .center : (alignment == .trailing ? .trailing : .leading))
             .padding(.horizontal, 10)
             .padding(.vertical, 6)
@@ -2541,9 +2572,9 @@ private struct MarkdownTableView: View {
     }
 }
 
-struct MarkdownMessageBlock: Identifiable {
-    let id: Int
-    let kind: Kind
+public struct MarkdownMessageBlock: Identifiable, Sendable {
+    public let id: Int
+    public let kind: Kind
 
     fileprivate init(id: Int, draft: MarkdownMessageBlockDraft) {
         self.id = id
@@ -2573,7 +2604,7 @@ struct MarkdownMessageBlock: Identifiable {
         }
     }
 
-    enum Kind {
+    public enum Kind: Sendable {
         case paragraph(MarkdownInlineContent)
         case heading(level: Int, text: MarkdownInlineContent)
         case horizontalRule
@@ -2586,18 +2617,33 @@ struct MarkdownMessageBlock: Identifiable {
     }
 }
 
-struct MarkdownInlineContent {
-    let rawText: String
-    let attributedContent: AttributedString?
+public struct MarkdownInlineContent: Equatable, Sendable {
+    public let source: String
+    public let nodes: [InlineMarkdownNode]
+    public let rawText: String
 
-    init(_ text: String) {
+    public init(_ text: String) {
         let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
-        rawText = LatexInlineConverter.formatMarkdownPreservingLinksAndCode(trimmed)
-        attributedContent = try? AttributedString(
-            markdown: rawText,
-            options: AttributedString.MarkdownParsingOptions(
-                interpretedSyntax: .inlineOnlyPreservingWhitespace
-            )
+        self.source = trimmed
+        let parsedNodes = ChatInlineMarkdownParser.parse(trimmed)
+        self.nodes = parsedNodes
+        self.rawText = ChatInlineMarkdownRenderer.plainText(from: parsedNodes)
+    }
+
+    public func attributedString(
+        baseFontSize: CGFloat,
+        baseWeight: Font.Weight = .regular,
+        textColor: Color,
+        codeBackgroundColor: Color,
+        linkColor: Color
+    ) -> AttributedString {
+        ChatInlineMarkdownRenderer.attributedString(
+            from: nodes,
+            baseFontSize: baseFontSize,
+            baseWeight: baseWeight,
+            textColor: textColor,
+            codeBackgroundColor: codeBackgroundColor,
+            linkColor: linkColor
         )
     }
 }
@@ -2614,8 +2660,8 @@ private enum MarkdownMessageBlockDraft {
     case table(headers: [String], alignments: [MarkdownTableAlignment], rows: [[String]])
 }
 
-enum MarkdownMessageParser {
-    static func parse(_ content: String) -> [MarkdownMessageBlock] {
+public enum MarkdownMessageParser {
+    public static func parse(_ content: String) -> [MarkdownMessageBlock] {
         let normalizedContent = content
             .replacingOccurrences(of: "\r\n", with: "\n")
             .replacingOccurrences(of: "\r", with: "\n")
@@ -2725,6 +2771,41 @@ enum MarkdownMessageParser {
                 }
                 lineIndex += 1
                 continue
+            }
+
+            // Support mid-line display math (e.g. "目标公式为：$$...$$" or "公式：\[ ... \]")
+            if !trimmedLine.contains("|"),
+               heading(from: line) == nil,
+               blockquote(from: line) == nil,
+               unorderedListItem(from: line) == nil,
+               orderedListItem(from: line) == nil {
+                if let embedded = embeddedDisplayMath(in: trimmedLine) {
+                    if !embedded.leading.isEmpty {
+                        paragraphLines.append(embedded.leading)
+                    }
+                    flushTextBlocks()
+                    if !embedded.latex.isEmpty {
+                        drafts.append(.mathBlock(embedded.latex))
+                    }
+                    if !embedded.trailing.isEmpty, embedded.trailing.count < line.count {
+                        lines[lineIndex] = embedded.trailing
+                        continue
+                    }
+                    lineIndex += 1
+                    continue
+                }
+                if let trailingStart = trailingMultiLineDisplayMathStart(in: trimmedLine) {
+                    if !trailingStart.leading.isEmpty {
+                        paragraphLines.append(trailingStart.leading)
+                    }
+                    flushTextBlocks()
+                    mathEndMarker = trailingStart.endMarker
+                    if !trailingStart.initialContent.isEmpty {
+                        mathLines.append(trailingStart.initialContent)
+                    }
+                    lineIndex += 1
+                    continue
+                }
             }
 
             if trimmedLine.contains("|"),
@@ -2853,10 +2934,92 @@ enum MarkdownMessageParser {
         if trimmedLine.hasPrefix("\\begin{"),
            let braceClose = trimmedLine.firstIndex(of: "}") {
             let env = String(trimmedLine[trimmedLine.index(trimmedLine.startIndex, offsetBy: 7)..<braceClose])
-            let mathEnvs: Set<String> = ["equation", "equation*", "align", "align*", "aligned", "gather", "gather*", "pmatrix", "bmatrix", "cases"]
+            let mathEnvs: Set<String> = [
+                "equation", "equation*", "align", "align*", "aligned", "alignedat",
+                "flalign", "flalign*", "eqnarray", "eqnarray*", "split",
+                "gather", "gather*", "gathered", "multline", "multline*",
+                "pmatrix", "bmatrix", "Bmatrix", "vmatrix", "Vmatrix", "matrix", "smallmatrix",
+                "cases", "dcases", "rcases", "array"
+            ]
             if mathEnvs.contains(env) {
                 return ("\\end{\(env)}", trimmedLine)
             }
+        }
+        return nil
+    }
+
+    private static func embeddedDisplayMath(in trimmedLine: String) -> (leading: String, latex: String, trailing: String)? {
+        guard trimmedLine.contains("$$") || trimmedLine.contains("\\[") else { return nil }
+        let chars = Array(trimmedLine)
+        var i = 0
+        var backtickRun = 0
+        while i + 1 < chars.count {
+            if chars[i] == "`" {
+                var run = 0
+                while i + run < chars.count, chars[i + run] == "`" { run += 1 }
+                if backtickRun == 0 { backtickRun = run }
+                else if backtickRun == run { backtickRun = 0 }
+                i += run
+                continue
+            }
+            if backtickRun == 0 {
+                if chars[i] == "$", chars[i + 1] == "$", (i == 0 || chars[i - 1] != "\\") {
+                    var j = i + 2
+                    while j + 1 < chars.count {
+                        if chars[j] == "$", chars[j + 1] == "$", chars[j - 1] != "\\" {
+                            let leading = String(chars[..<i]).trimmingCharacters(in: .whitespaces)
+                            let inner = String(chars[(i + 2)..<j]).trimmingCharacters(in: .whitespaces)
+                            let trailing = String(chars[(j + 2)...]).trimmingCharacters(in: .whitespaces)
+                            return (leading, inner, trailing)
+                        }
+                        j += 1
+                    }
+                }
+                if chars[i] == "\\", chars[i + 1] == "[", (i == 0 || chars[i - 1] != "\\") {
+                    var j = i + 2
+                    while j + 1 < chars.count {
+                        if chars[j] == "\\", chars[j + 1] == "]" {
+                            let leading = String(chars[..<i]).trimmingCharacters(in: .whitespaces)
+                            let inner = String(chars[(i + 2)..<j]).trimmingCharacters(in: .whitespaces)
+                            let trailing = String(chars[(j + 2)...]).trimmingCharacters(in: .whitespaces)
+                            return (leading, inner, trailing)
+                        }
+                        j += 1
+                    }
+                }
+            }
+            i += 1
+        }
+        return nil
+    }
+
+    private static func trailingMultiLineDisplayMathStart(in trimmedLine: String) -> (leading: String, endMarker: String, initialContent: String)? {
+        guard trimmedLine.contains("$$") || trimmedLine.contains("\\[") else { return nil }
+        let chars = Array(trimmedLine)
+        var i = 0
+        var backtickRun = 0
+        while i + 1 < chars.count {
+            if chars[i] == "`" {
+                var run = 0
+                while i + run < chars.count, chars[i + run] == "`" { run += 1 }
+                if backtickRun == 0 { backtickRun = run }
+                else if backtickRun == run { backtickRun = 0 }
+                i += run
+                continue
+            }
+            if backtickRun == 0 {
+                if chars[i] == "$", chars[i + 1] == "$", (i == 0 || chars[i - 1] != "\\") {
+                    let leading = String(chars[..<i]).trimmingCharacters(in: .whitespaces)
+                    let rest = String(chars[(i + 2)...]).trimmingCharacters(in: .whitespaces)
+                    return (leading, "$$", rest)
+                }
+                if chars[i] == "\\", chars[i + 1] == "[", (i == 0 || chars[i - 1] != "\\") {
+                    let leading = String(chars[..<i]).trimmingCharacters(in: .whitespaces)
+                    let rest = String(chars[(i + 2)...]).trimmingCharacters(in: .whitespaces)
+                    return (leading, "\\]", rest)
+                }
+            }
+            i += 1
         }
         return nil
     }
@@ -3123,36 +3286,40 @@ private struct MessageListAppKitScrollView<Content: View>: NSViewRepresentable {
         scrollView.autohidesScrollers = true
         scrollView.scrollerStyle = .overlay
         scrollView.contentView.postsBoundsChangedNotifications = true
+        scrollView.contentView.postsFrameChangedNotifications = true
         scrollView.onUserScrollStarted = { [weak coordinator = context.coordinator] in
             coordinator?.handleUserScrollStarted()
         }
         scrollView.onUserScrollUpdated = { [weak coordinator = context.coordinator] in
             coordinator?.handleUserScrollUpdated()
         }
+        scrollView.onViewportSizeChanged = { [weak coordinator = context.coordinator] in
+            coordinator?.handleViewportSizeChanged()
+        }
 
         let documentView = FlippedDocumentView()
         documentView.postsFrameChangedNotifications = true
         scrollView.documentView = documentView
 
-        // 仅使用单个 NSHostingView 承载与测高，避免离屏 NSHostingController 重复渲染整棵消息树
-        let hostingView = ScrollForwardingHostingView(rootView: content)
-        hostingView.translatesAutoresizingMaskIntoConstraints = false
-        hostingView.onScrollWheel = { [weak scrollView] event in
+        // 使用单个 NSHostingController 承载并按当前可视宽度调用 sizeThatFits(in:) 精确测高，
+        // 避免离屏重复渲染，也避免 NSHostingView.fittingSize 按单行未折行高度测算导致上下裁切。
+        let hostingController = ScrollForwardingHostingController(
+            rootView: makeHostedRoot(coordinator: context.coordinator)
+        )
+        hostingController.sizingOptions = []
+        hostingController.onScrollWheel = { [weak scrollView] event in
             scrollView?.scrollWheel(with: event)
         }
-        documentView.addSubview(hostingView)
-        let widthConstraint = hostingView.widthAnchor.constraint(equalToConstant: 1)
-        NSLayoutConstraint.activate([
-            hostingView.topAnchor.constraint(equalTo: documentView.topAnchor),
-            hostingView.leadingAnchor.constraint(equalTo: documentView.leadingAnchor),
-            widthConstraint
-        ])
+        hostingController.onViewDidLayout = { [weak coordinator = context.coordinator] in
+            coordinator?.handleHostedLayoutDidChange(reportedHeight: nil)
+        }
+        hostingController.view.translatesAutoresizingMaskIntoConstraints = true
+        documentView.addSubview(hostingController.view)
 
         context.coordinator.install(
             scrollView: scrollView,
             documentView: documentView,
-            hostingView: hostingView,
-            hostingWidthConstraint: widthConstraint
+            hostingController: hostingController
         )
         return scrollView
     }
@@ -3163,7 +3330,50 @@ private struct MessageListAppKitScrollView<Content: View>: NSViewRepresentable {
         context.coordinator.pinsToBottom = pinsToBottom
         context.coordinator.onNearBottomChanged = onNearBottomChanged
         context.coordinator.onUserScrolledAwayFromBottom = onUserScrolledAwayFromBottom
-        context.coordinator.updateContent(content)
+        context.coordinator.updateContent(makeHostedRoot(coordinator: context.coordinator))
+    }
+
+    static func dismantleNSView(_ nsView: NSScrollView, coordinator: Coordinator) {
+        coordinator.teardown()
+    }
+
+    func sizeThatFits(
+        _ proposal: ProposedViewSize,
+        nsView: NSScrollView,
+        context: Context
+    ) -> CGSize? {
+        ChatMessageListLayoutGeometry.resolveViewportProposal(
+            proposedWidth: proposal.width,
+            proposedHeight: proposal.height,
+            fallbackSize: nsView.frame.size
+        )
+    }
+
+    private func makeHostedRoot(coordinator: Coordinator) -> MessageListHostedRoot<Content> {
+        MessageListHostedRoot(content: content) { [weak coordinator] height in
+            coordinator?.handleHostedLayoutDidChange(reportedHeight: height)
+        }
+    }
+
+    struct MessageListHostedRoot<HostedContent: View>: View {
+        let content: HostedContent
+        let onMeasuredHeightChanged: (CGFloat) -> Void
+
+        var body: some View {
+            content
+                .fixedSize(horizontal: false, vertical: true)
+                .background {
+                    GeometryReader { proxy in
+                        Color.clear
+                            .onAppear {
+                                onMeasuredHeightChanged(proxy.size.height)
+                            }
+                            .onChange(of: proxy.size.height) { newHeight in
+                                onMeasuredHeightChanged(newHeight)
+                            }
+                    }
+                }
+        }
     }
 
     @MainActor
@@ -3173,16 +3383,18 @@ private struct MessageListAppKitScrollView<Content: View>: NSViewRepresentable {
         var pinsToBottom: Bool
         var onNearBottomChanged: (Bool) -> Void
         var onUserScrolledAwayFromBottom: () -> Void
-        private weak var scrollView: NSScrollView?
+        private weak var scrollView: MessageListNSScrollView?
         private weak var documentView: FlippedDocumentView?
-        private weak var hostingView: ScrollForwardingHostingView<Content>?
-        private var hostingWidthConstraint: NSLayoutConstraint?
+        private var hostingController: ScrollForwardingHostingController<MessageListHostedRoot<Content>>?
         private var handledScrollRequestID = 0
         private var lastNearBottom: Bool?
         private var lastClipViewSize: CGSize = .zero
+        private var lastMeasuredContentHeight: CGFloat = 0
         private var userDetachedFromBottom = false
+        private var isResizingDocument = false
         nonisolated(unsafe) private var immediateScrollWorkItem: DispatchWorkItem?
         nonisolated(unsafe) private var settledScrollWorkItem: DispatchWorkItem?
+        nonisolated(unsafe) private var intrinsicResizeWorkItem: DispatchWorkItem?
 
         init(
             threshold: CGFloat,
@@ -3201,25 +3413,45 @@ private struct MessageListAppKitScrollView<Content: View>: NSViewRepresentable {
         deinit {
             immediateScrollWorkItem?.cancel()
             settledScrollWorkItem?.cancel()
+            intrinsicResizeWorkItem?.cancel()
+            NotificationCenter.default.removeObserver(self)
+        }
+
+        func teardown() {
+            immediateScrollWorkItem?.cancel()
+            immediateScrollWorkItem = nil
+            settledScrollWorkItem?.cancel()
+            settledScrollWorkItem = nil
+            intrinsicResizeWorkItem?.cancel()
+            intrinsicResizeWorkItem = nil
+            scrollView?.onUserScrollStarted = nil
+            scrollView?.onUserScrollUpdated = nil
+            scrollView?.onViewportSizeChanged = nil
+            hostingController?.onViewDidLayout = nil
+            hostingController?.onScrollWheel = nil
             NotificationCenter.default.removeObserver(self)
         }
 
         func install(
-            scrollView: NSScrollView,
+            scrollView: MessageListNSScrollView,
             documentView: FlippedDocumentView,
-            hostingView: ScrollForwardingHostingView<Content>,
-            hostingWidthConstraint: NSLayoutConstraint
+            hostingController: ScrollForwardingHostingController<MessageListHostedRoot<Content>>
         ) {
             self.scrollView = scrollView
             self.documentView = documentView
-            self.hostingView = hostingView
-            self.hostingWidthConstraint = hostingWidthConstraint
+            self.hostingController = hostingController
             lastClipViewSize = scrollView.contentView.bounds.size
 
             NotificationCenter.default.addObserver(
                 self,
                 selector: #selector(boundsDidChange),
                 name: NSView.boundsDidChangeNotification,
+                object: scrollView.contentView
+            )
+            NotificationCenter.default.addObserver(
+                self,
+                selector: #selector(contentViewFrameDidChange),
+                name: NSView.frameDidChangeNotification,
                 object: scrollView.contentView
             )
             NotificationCenter.default.addObserver(
@@ -3232,14 +3464,61 @@ private struct MessageListAppKitScrollView<Content: View>: NSViewRepresentable {
             scheduleScrollToBottom(animated: false, force: true)
         }
 
-        func updateContent(_ content: Content) {
-            hostingView?.rootView = content
+        func updateContent(_ content: MessageListHostedRoot<Content>) {
+            hostingController?.rootView = content
             let previousHeight = documentView?.frame.height ?? 0
             let currentHeight = resizeDocument()
             guard !handleScrollRequest() else {
                 return
             }
 
+            let contentGrew = currentHeight > previousHeight + 0.5
+            if contentGrew && pinsToBottom && !userDetachedFromBottom {
+                scheduleScrollToBottom(animated: false)
+            } else {
+                updateNearBottom()
+            }
+        }
+
+        func handleViewportSizeChanged() {
+            let clipViewSize = scrollView?.contentView.bounds.size ?? .zero
+            let didVisibleSizeChange = abs(clipViewSize.width - lastClipViewSize.width) > 0.5
+                || abs(clipViewSize.height - lastClipViewSize.height) > 0.5
+            guard didVisibleSizeChange else {
+                return
+            }
+            lastClipViewSize = clipViewSize
+            resizeDocument()
+
+            if pinsToBottom && !userDetachedFromBottom {
+                scheduleScrollToBottom(animated: false)
+            } else {
+                updateNearBottom()
+            }
+        }
+
+        func handleHostedLayoutDidChange(reportedHeight: CGFloat?) {
+            guard !isResizingDocument else {
+                return
+            }
+            if let reportedHeight,
+               reportedHeight.isFinite,
+               abs(ceil(reportedHeight) - lastMeasuredContentHeight) <= 0.5 {
+                return
+            }
+            intrinsicResizeWorkItem?.cancel()
+            let work = DispatchWorkItem { [weak self] in
+                Task { @MainActor [weak self] in
+                    self?.syncDocumentForIntrinsicContentChange()
+                }
+            }
+            intrinsicResizeWorkItem = work
+            DispatchQueue.main.async(execute: work)
+        }
+
+        private func syncDocumentForIntrinsicContentChange() {
+            let previousHeight = documentView?.frame.height ?? 0
+            let currentHeight = resizeDocument()
             let contentGrew = currentHeight > previousHeight + 0.5
             if contentGrew && pinsToBottom && !userDetachedFromBottom {
                 scheduleScrollToBottom(animated: false)
@@ -3297,29 +3576,66 @@ private struct MessageListAppKitScrollView<Content: View>: NSViewRepresentable {
             }
         }
 
+        @objc private func contentViewFrameDidChange() {
+            handleViewportSizeChanged()
+        }
+
         @objc private func documentFrameDidChange() {
             updateNearBottom()
         }
 
         @discardableResult
         private func resizeDocument() -> CGFloat {
-            guard let scrollView, let documentView, let hostingView else {
+            guard !isResizingDocument, let scrollView, let documentView, let hostingController else {
+                return documentView?.frame.height ?? 0
+            }
+
+            let viewportSize = scrollView.contentView.bounds.size
+            guard viewportSize.width >= 1 else {
                 return 0
             }
 
-            let width = max(scrollView.contentView.bounds.width, 1)
-            if let hostingWidthConstraint, abs(hostingWidthConstraint.constant - width) > 0.5 {
-                hostingWidthConstraint.constant = width
-            }
-            hostingView.layoutSubtreeIfNeeded()
-            let fittingHeight = hostingView.fittingSize.height
-            let height = max(ceil(fittingHeight), scrollView.contentView.bounds.height)
-            let nextSize = NSSize(width: width, height: height)
+            isResizingDocument = true
+            defer { isResizingDocument = false }
 
-            if documentView.frame.size != nextSize {
-                documentView.setFrameSize(nextSize)
+            let measuredSize = hostingController.sizeThatFits(
+                in: NSSize(width: viewportSize.width, height: CGFloat.greatestFiniteMagnitude)
+            )
+            guard let metrics = ChatMessageListLayoutGeometry.computeDocumentMetrics(
+                viewportSize: viewportSize,
+                measuredContentHeight: measuredSize.height
+            ) else {
+                return 0
             }
-            return nextSize.height
+
+            lastMeasuredContentHeight = metrics.hostingFrame.height
+
+            let currentHostingFrame = hostingController.view.frame
+            if abs(currentHostingFrame.origin.x - metrics.hostingFrame.origin.x) > 0.5
+                || abs(currentHostingFrame.origin.y - metrics.hostingFrame.origin.y) > 0.5
+                || abs(currentHostingFrame.width - metrics.hostingFrame.width) > 0.5
+                || abs(currentHostingFrame.height - metrics.hostingFrame.height) > 0.5 {
+                hostingController.view.frame = metrics.hostingFrame
+            }
+
+            let currentDocumentSize = documentView.frame.size
+            if abs(currentDocumentSize.width - metrics.documentSize.width) > 0.5
+                || abs(currentDocumentSize.height - metrics.documentSize.height) > 0.5 {
+                documentView.setFrameSize(metrics.documentSize)
+            }
+
+            let clipView = scrollView.contentView
+            let clampedY = ChatMessageListLayoutGeometry.clampedOriginY(
+                currentOriginY: clipView.bounds.minY,
+                documentHeight: metrics.documentSize.height,
+                viewportHeight: viewportSize.height
+            )
+            if abs(clipView.bounds.minY - clampedY) > 0.5 {
+                clipView.setBoundsOrigin(NSPoint(x: 0, y: clampedY))
+                scrollView.reflectScrolledClipView(clipView)
+            }
+
+            return metrics.documentSize.height
         }
 
         private func scheduleScrollToBottom(animated: Bool, force: Bool = false) {
@@ -3417,8 +3733,14 @@ private struct MessageListAppKitScrollView<Content: View>: NSViewRepresentable {
     }
 
     @MainActor
-    final class ScrollForwardingHostingView<HostedContent: View>: NSHostingView<HostedContent> {
+    final class ScrollForwardingHostingController<HostedContent: View>: NSHostingController<HostedContent> {
+        var onViewDidLayout: (() -> Void)?
         var onScrollWheel: ((NSEvent) -> Void)?
+
+        override func viewDidLayout() {
+            super.viewDidLayout()
+            onViewDidLayout?()
+        }
 
         override func scrollWheel(with event: NSEvent) {
             if let onScrollWheel {
@@ -3433,6 +3755,13 @@ private struct MessageListAppKitScrollView<Content: View>: NSViewRepresentable {
     final class MessageListNSScrollView: NSScrollView {
         var onUserScrollStarted: (() -> Void)?
         var onUserScrollUpdated: (() -> Void)?
+        var onViewportSizeChanged: (() -> Void)?
+        private var lastReportedViewportSize: CGSize = .zero
+
+        override func layout() {
+            super.layout()
+            reportViewportSizeIfNeeded()
+        }
 
         override func tile() {
             if scrollerStyle != .overlay {
@@ -3442,6 +3771,17 @@ private struct MessageListAppKitScrollView<Content: View>: NSViewRepresentable {
                 autohidesScrollers = true
             }
             super.tile()
+            reportViewportSizeIfNeeded()
+        }
+
+        private func reportViewportSizeIfNeeded() {
+            let size = contentView.bounds.size
+            guard abs(size.width - lastReportedViewportSize.width) > 0.5
+                || abs(size.height - lastReportedViewportSize.height) > 0.5 else {
+                return
+            }
+            lastReportedViewportSize = size
+            onViewportSizeChanged?()
         }
 
         override func scrollWheel(with event: NSEvent) {
@@ -3470,16 +3810,6 @@ private struct MessageListAppKitScrollView<Content: View>: NSViewRepresentable {
         override var isFlipped: Bool {
             true
         }
-    }
-}
-
-private struct CachedMarkdownContent {
-    let messageID: String
-    let blocks: [MarkdownMessageBlock]
-
-    init(messageID: String, content: String, rendersMarkdown: Bool) {
-        self.messageID = messageID
-        blocks = rendersMarkdown ? MarkdownMessageParser.parse(content) : []
     }
 }
 
@@ -3693,23 +4023,74 @@ private struct ConditionalCommandReturnShortcut: ViewModifier {
     }
 }
 
-@MainActor
-private enum ChatImageThumbnailCache {
-    private static let cache: NSCache<NSString, NSImage> = {
-        let cache = NSCache<NSString, NSImage>()
-        cache.countLimit = 64
-        return cache
-    }()
+private struct ChatImageThumbnail: View {
+    let relativePath: String
+    let resolveURL: ((String) -> URL?)?
+    let mode: ContentMode
+    @State private var thumbnail: CGImage?
 
-    static func image(for url: URL) -> NSImage? {
-        let key = url.path as NSString
-        if let cached = cache.object(forKey: key) {
-            return cached
+    var body: some View {
+        Group {
+            if let thumbnail {
+                Image(decorative: thumbnail, scale: 2)
+                    .resizable()
+                    .aspectRatio(contentMode: mode)
+            } else {
+                Image(systemName: "photo")
+            }
         }
-        guard let image = NSImage(contentsOf: url) else {
-            return nil
+        .task(id: relativePath) {
+            thumbnail = nil
+            guard let url = resolveURL?(relativePath) else { return }
+            let loaded = await ChatImageThumbnailCache.shared.image(for: url)
+            guard !Task.isCancelled else { return }
+            thumbnail = loaded
         }
-        cache.setObject(image, forKey: key)
-        return image
+    }
+}
+
+extension ChatPanelView {
+    /// 供同包内的单元测试与冒烟测试构造可离屏渲染的真实对话面板。
+    package static func makeLayoutPreview(
+        messages: [ChatMessage],
+        pendingContextRefs: [ContextReference] = [],
+        sessionTitle: String = "测试对话",
+        inputText: Binding<String> = .constant("")
+    ) -> some View {
+        let now = Date()
+        let session = ChatSession(
+            id: "layout-preview-session",
+            paperID: "layout-preview-paper",
+            title: sessionTitle,
+            createdAt: now,
+            updatedAt: now
+        )
+        return ChatPanelView(
+            messages: messages,
+            pendingContextRefs: pendingContextRefs,
+            modelProfiles: [],
+            selectedModelProfileID: nil,
+            thinkingEffort: .medium,
+            chatSessions: [session],
+            currentSessionID: session.id,
+            isShowingSessionList: false,
+            inputText: inputText,
+            isSending: false,
+            generationProgressText: nil,
+            isChangingChat: false,
+            isStopping: false,
+            onSelectModelProfile: { _ in },
+            onSelectThinkingEffort: { _ in },
+            onClearPendingReference: {},
+            onNewChat: {},
+            onSend: {},
+            onStop: {},
+            onOpenCitation: { _ in },
+            onToggleSessionList: {},
+            onSelectSession: { _ in },
+            availableSkills: [],
+            selectedSkillID: nil,
+            onSelectSkill: { _ in }
+        )
     }
 }

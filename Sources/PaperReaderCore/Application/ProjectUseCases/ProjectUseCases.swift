@@ -233,7 +233,8 @@ public struct SetProjectMainPaperUseCase: Sendable {
         }
 
         var refs = try await projectRepository.paperRefs(projectID: projectID)
-        if !refs.contains(where: { $0.paperID == trimmedPaperID }) {
+        let isNewMember = !refs.contains(where: { $0.paperID == trimmedPaperID })
+        if isNewMember {
             let now = Date()
             refs.append(ProjectPaperRef(
                 projectID: projectID,
@@ -275,7 +276,7 @@ public struct SetProjectMainPaperUseCase: Sendable {
             project.updatedAt = Date()
             try await projectRepository.update(project)
         }
-        try await warmIndexIfPossible(paperIDs: [trimmedPaperID])
+        if isNewMember { try await warmIndexIfPossible(paperIDs: [trimmedPaperID]) }
     }
 
     private func warmIndexIfPossible(paperIDs: [String]) async throws {

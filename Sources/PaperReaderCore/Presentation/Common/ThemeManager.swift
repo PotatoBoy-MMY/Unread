@@ -62,6 +62,8 @@ public struct ThemeTokens: Sendable {
     public let success: Color
     public let warning: Color
     public let danger: Color
+    public let dangerFill: Color
+    public let dangerForeground: Color
     public let reasoningAccent: Color
 
     public static let light = ThemeTokens(
@@ -81,6 +83,8 @@ public struct ThemeTokens: Sendable {
         success: Color(red: 0.180, green: 0.520, blue: 0.320),
         warning: Color(red: 0.700, green: 0.460, blue: 0.120),
         danger: Color(red: 0.760, green: 0.220, blue: 0.220),
+        dangerFill: Color(red: 0.760, green: 0.220, blue: 0.220),
+        dangerForeground: Color.white,
         reasoningAccent: Color(red: 0.140, green: 0.470, blue: 0.960)
     )
 
@@ -101,6 +105,8 @@ public struct ThemeTokens: Sendable {
         success: Color(red: 0.450, green: 0.780, blue: 0.560),
         warning: Color(red: 0.900, green: 0.700, blue: 0.360),
         danger: Color(red: 0.920, green: 0.430, blue: 0.420),
+        dangerFill: Color(red: 0.780, green: 0.240, blue: 0.245),
+        dangerForeground: Color.white,
         reasoningAccent: Color(red: 0.250, green: 0.580, blue: 1.000)
     )
 
@@ -216,6 +222,7 @@ public enum PaperButtonProminence: Sendable {
     case primary
     case secondary
     case ghost
+    case destructive
 }
 
 public struct PaperGlassButtonStyle: ButtonStyle {
@@ -251,7 +258,7 @@ private struct PaperGlassButton: View {
         let shape = Capsule(style: .continuous)
 
         return configuration.label
-            .font(.body.weight(prominence == .primary ? .semibold : .medium))
+            .font(.body.weight(prominence == .primary || prominence == .destructive ? .semibold : .medium))
             .foregroundStyle(foreground(tokens: tokens))
             .padding(.horizontal, compact ? 11 : 15)
             .padding(.vertical, compact ? 6 : 8)
@@ -272,12 +279,16 @@ private struct PaperGlassButton: View {
                     LiquidGlassRimStroke(shape: shape, base: tokens.borderDefault)
                 case .ghost:
                     shape.fill(tokens.accentSoft.opacity(configuration.isPressed ? 0.44 : (isHovering ? 0.26 : 0)))
+                case .destructive:
+                    shape.fill(tokens.dangerFill)
+                    shape.fill(tokens.dangerForeground.opacity(configuration.isPressed ? 0.14 : (isHovering ? 0.08 : 0)))
+                    LiquidGlassRimStroke(shape: shape, base: Color.black.opacity(0.14), highlightOpacity: 0.24)
                 }
             }
             .contentShape(shape)
             .shadow(
                 color: prominence == .ghost || configuration.isPressed || !isEnabled ? .clear : tokens.shadow.opacity(0.5),
-                radius: prominence == .primary ? 6 : 4,
+                radius: prominence == .primary || prominence == .destructive ? 6 : 4,
                 x: 0,
                 y: 2
             )
@@ -296,6 +307,8 @@ private struct PaperGlassButton: View {
             return tokens.textPrimary
         case .ghost:
             return tokens.textSecondary
+        case .destructive:
+            return tokens.dangerForeground
         }
     }
 }

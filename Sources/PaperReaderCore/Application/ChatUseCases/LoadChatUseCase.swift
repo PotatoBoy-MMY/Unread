@@ -60,7 +60,7 @@ public struct LoadChatUseCase: Sendable {
             paperID: "",
             projectID: projectID,
             sessionScope: .project,
-            title: "项目对话：\(projectName)",
+            title: ChatSessionTitlePolicy.defaultTitle,
             createdAt: now,
             updatedAt: now
         )
@@ -114,7 +114,7 @@ public struct CreateChatSessionUseCase: Sendable {
             paperID: "",
             projectID: projectID,
             sessionScope: .project,
-            title: "项目对话：\(projectName)",
+            title: ChatSessionTitlePolicy.defaultTitle,
             modelProfileID: modelProfileID,
             thinkingEnabled: thinkingEnabled,
             thinkingEffort: thinkingEffort,
@@ -150,6 +150,6 @@ public struct SaveChatSessionConfigurationUseCase: Sendable {
     }
 }
 
-private func defaultChatTitle(paperTitle: String) -> String {
-    "Chat about \(paperTitle)"
+private func defaultChatTitle(paperTitle _: String) -> String {
+    ChatSessionTitlePolicy.defaultTitle
 }

@@ -222,9 +222,8 @@ struct BlockEditorRepresentable: NSViewRepresentable {
                 if let body = message.body as? [String: Any],
                    let md = body["markdown"] as? String,
                    md.count <= 10_000_000 {
-                    DispatchQueue.main.async { [weak self] in
-                        self?.parent.onContentChange?(md)
-                    }
+                    guard message.webView === webView else { return }
+                    parent.onContentChange?(md)
                 }
 
             case "requestImage":

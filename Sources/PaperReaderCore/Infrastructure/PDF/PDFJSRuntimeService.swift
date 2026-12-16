@@ -16,8 +16,9 @@ public final class PDFJSRuntimeService {
 
     private let fileManager: FileManager
     private let bundle: Bundle
-    private let runtimeRoot: URL
-    private var resourceRoot: URL?
+    private let temporaryStorage: LocalFileStorageService
+    private let runtimePath: String
+    private var bundledResources: LocalFileStorageService?
 
     public init(
         fileManager: FileManager = .default,
@@ -27,13 +28,14 @@ public final class PDFJSRuntimeService {
     ) {
         self.fileManager = fileManager
         self.bundle = bundle
-        self.runtimeRoot = (temporaryDirectory ?? fileManager.temporaryDirectory)
-            .appendingPathComponent("PaperReaderPDFJS", isDirectory: true)
-            .appendingPathComponent(runtimeID.uuidString, isDirectory: true)
+        self.temporaryStorage = LocalFileStorageService(
+            baseURL: temporaryDirectory ?? fileManager.temporaryDirectory, fileManager: fileManager
+        )
+        self.runtimePath = "PaperReaderPDFJS/\(runtimeID.uuidString)"
     }
 
     public var runtimeDirectory: URL {
-        runtimeRoot
+        temporaryStorage.pdfJSDirectory(relativePath: runtimePath)
     }
 
     public func prepareViewer(
@@ -42,16 +44,13 @@ public final class PDFJSRuntimeService {
         zoomScale: Double,
         isImmersiveMode: Bool = false
     ) throws -> URL {
-        let pdfjsRoot = runtimeRoot.appendingPathComponent("pdfjs", isDirectory: true)
-        try fileManager.createDirectory(at: runtimeRoot, withIntermediateDirectories: true)
-        try ensurePDFJSResources(at: pdfjsRoot)
-
-        let runtimePDFURL = pdfjsRoot.appendingPathComponent("current.pdf")
-        if fileManager.fileExists(atPath: runtimePDFURL.path) {
-            try fileManager.removeItem(at: runtimePDFURL)
+        guard let pdfjsRoot = bundle.url(forResource: "pdfjs", withExtension: nil) else {
+            throw CocoaError(.fileNoSuchFile)
         }
-        try fileManager.copyItem(at: documentURL, to: runtimePDFURL)
-        resourceRoot = pdfjsRoot
+        // 每个阅读器仅隔离自己的文档快照。静态脚本、字体和字符映射直接读取只读资源包。
+        bundledResources = nil
+        try temporaryStorage.replaceSnapshot(from: documentURL, relativePath: "\(runtimePath)/current.pdf")
+        bundledResources = LocalFileStorageService(baseURL: pdfjsRoot, fileManager: fileManager)
 
         var components = URLComponents()
         components.scheme = Self.scheme
@@ -71,29 +70,12 @@ public final class PDFJSRuntimeService {
     }
 
     public func cleanupRuntimeFiles() {
-        resourceRoot = nil
-        try? fileManager.removeItem(at: runtimeRoot)
+        bundledResources = nil
+        try? temporaryStorage.removeDirectory(relativePath: runtimePath)
     }
 
     public func resourceResponse(for requestURL: URL) throws -> PDFJSRuntimeResourceResponse {
-        let fileURL = try resourceURL(for: requestURL)
-
-        // 检查文件大小，防止读取超大文件导致内存耗尽（上限 50MB）
-        let fileAttributes = try FileManager.default.attributesOfItem(atPath: fileURL.path)
-        let fileSize = fileAttributes[.size] as? UInt64 ?? 0
-        guard fileSize <= 50 * 1024 * 1024 else {
-            throw CocoaError(.fileReadTooLarge)
-        }
-
-        let data = try Data(contentsOf: fileURL)
-        return PDFJSRuntimeResourceResponse(
-            data: data,
-            mimeType: mimeType(for: fileURL)
-        )
-    }
-
-    private func resourceURL(for requestURL: URL) throws -> URL {
-        guard let resourceRoot else {
+        guard let bundledResources else {
             throw CocoaError(.fileNoSuchFile)
         }
 
@@ -101,50 +83,22 @@ public final class PDFJSRuntimeService {
             ? "viewer.html"
             : String(requestURL.path.dropFirst())
 
-        let rootPath = resourceRoot
-            .standardizedFileURL
-            .resolvingSymlinksInPath()
-            .path
-        let fileURL = resourceRoot
-            .appendingPathComponent(relativePath)
-            .standardizedFileURL
-            .resolvingSymlinksInPath()
-
-        guard fileURL.path == rootPath || fileURL.path.hasPrefix(rootPath + "/") else {
+        // 只有精确的 /current.pdf 可访问文档目录，其他请求始终限制在资源包的 pdfjs 下。
+        let storage = requestURL.path == "/current.pdf"
+            ? LocalFileStorageService(baseURL: runtimeDirectory, fileManager: fileManager)
+            : bundledResources
+        do {
+            let maxBytes: UInt64 = requestURL.path == "/current.pdf"
+                ? 512 * 1024 * 1024
+                : 50 * 1024 * 1024
+            let resource = try storage.mappedResource(
+                relativePath: relativePath,
+                maximumBytes: maxBytes
+            )
+            return PDFJSRuntimeResourceResponse(data: resource.data, mimeType: mimeType(for: resource.url))
+        } catch AppError.fileStorage {
             throw CocoaError(.fileReadNoPermission)
         }
-
-        return fileURL
-    }
-
-    private func ensurePDFJSResources(at pdfjsRoot: URL) throws {
-        guard let bundledPDFJSRoot = bundle.url(forResource: "pdfjs", withExtension: nil) else {
-            throw CocoaError(.fileNoSuchFile)
-        }
-
-        if !fileManager.fileExists(atPath: pdfjsRoot.path) {
-            try fileManager.copyItem(at: bundledPDFJSRoot, to: pdfjsRoot)
-            return
-        }
-
-        try replaceResource(named: "viewer.html", from: bundledPDFJSRoot, to: pdfjsRoot)
-        try replaceResource(named: "viewer.js", from: bundledPDFJSRoot, to: pdfjsRoot)
-        try replaceResource(named: "build/pdf.mjs", from: bundledPDFJSRoot, to: pdfjsRoot)
-        try replaceResource(named: "build/dark_color_mapper.mjs", from: bundledPDFJSRoot, to: pdfjsRoot)
-    }
-
-    private func replaceResource(named name: String, from sourceRoot: URL, to destinationRoot: URL) throws {
-        let sourceURL = sourceRoot.appendingPathComponent(name)
-        let destinationURL = destinationRoot.appendingPathComponent(name)
-
-        try fileManager.createDirectory(
-            at: destinationURL.deletingLastPathComponent(),
-            withIntermediateDirectories: true
-        )
-        if fileManager.fileExists(atPath: destinationURL.path) {
-            try fileManager.removeItem(at: destinationURL)
-        }
-        try fileManager.copyItem(at: sourceURL, to: destinationURL)
     }
 
     private func mimeType(for fileURL: URL) -> String {
@@ -192,4 +146,10 @@ public final class PDFJSRuntimeService {
 public struct PDFJSRuntimeResourceResponse {
     public let data: Data
     public let mimeType: String
+}
+
+private extension LocalFileStorageService {
+    func pdfJSDirectory(relativePath: String) -> URL {
+        baseURL.appendingPathComponent(relativePath, isDirectory: true)
+    }
 }

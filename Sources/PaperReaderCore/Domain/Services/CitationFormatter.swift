@@ -38,7 +38,19 @@ public enum CitationFormatter {
     }
 
     public static func formatBibTeXLibrary(_ papers: [Paper]) -> String {
-        papers.map { formatBibTeX($0) }.joined(separator: "\n\n")
+        zip(papers, citeKeys(for: papers)).map { formatBibTeX($0, key: $1) }.joined(separator: "\n\n")
+    }
+
+    /// BibTeX 与 Markdown 共用同一批次的键，重复键按论文 ID 稳定消歧。
+    public static func citeKeys(for papers: [Paper]) -> [String] {
+        var keys = papers.map(citeKey(for:))
+        let groups = Dictionary(grouping: keys.indices, by: { keys[$0].lowercased() })
+        for group in groups.values where group.count > 1 {
+            for (offset, index) in group.sorted(by: { papers[$0].id < papers[$1].id }).enumerated() {
+                keys[index] += "_\(offset + 1)"
+            }
+        }
+        return keys
     }
 
     public static func citeKey(for paper: Paper) -> String {
@@ -54,8 +66,8 @@ public enum CitationFormatter {
         return ascii.isEmpty ? "paper_\(paper.id.prefix(8))" : ascii
     }
 
-    private static func formatBibTeX(_ paper: Paper) -> String {
-        let key = citeKey(for: paper)
+    private static func formatBibTeX(_ paper: Paper, key override: String? = nil) -> String {
+        let key = override ?? citeKey(for: paper)
         let entryType: String
         if let venue = paper.venue?.lowercased() {
             if venue.contains("conference") || venue.contains("proceedings") || venue.contains("icml")

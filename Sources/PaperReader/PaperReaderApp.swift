@@ -132,6 +132,7 @@ final class PaperReaderAppDelegate: NSObject, NSApplicationDelegate {
     /// 最近一次安装的菜单，用于判断 SwiftUI 是否在之后覆盖了它。
     private var installedMainMenu: NSMenu?
     private let commandTarget = AppMenuCommandTarget()
+    private var isTerminatingAfterFlush = false
     weak var container: AppContainer?
 
     func applicationWillFinishLaunching(_ notification: Notification) {
@@ -153,6 +154,18 @@ final class PaperReaderAppDelegate: NSObject, NSApplicationDelegate {
             NSApp.activate(ignoringOtherApps: true)
             NSApp.windows.first?.makeKeyAndOrderFront(nil)
         }
+    }
+
+    func applicationShouldTerminate(_ sender: NSApplication) -> NSApplication.TerminateReply {
+        guard !isTerminatingAfterFlush, let container else {
+            return .terminateNow
+        }
+        isTerminatingAfterFlush = true
+        Task { @MainActor in
+            await container.flushPendingStateBeforeTerminate()
+            NSApp.reply(toApplicationShouldTerminate: true)
+        }
+        return .terminateLater
     }
 
     func applicationWillTerminate(_ notification: Notification) {
@@ -253,7 +266,7 @@ final class PaperReaderAppDelegate: NSObject, NSApplicationDelegate {
         editMenu.addItem(NSMenuItem(title: "全选", action: #selector(NSText.selectAll(_:)), keyEquivalent: "a"))
         editMenu.addItem(.separator())
         editMenu.addItem(commandItem(
-            title: "在论文中查找…",
+            title: "查找…",
             action: #selector(AppMenuCommandTarget.handleFindInPDF(_:)),
             keyEquivalent: "f"
         ))

@@ -22,6 +22,9 @@ struct EmbeddingSettingsView: View {
     @State private var modelName = ""
     @State private var apiKey = ""
     @State private var apiKeyRef: String?
+    @State private var loadedProviderKind: EmbeddingProviderKind = .localHashing
+    @State private var loadedAPIKeyRef: String?
+    @State private var pendingClearAPIKey = false
     @State private var hasSavedAPIKey = false
     @State private var dimensionsText = ""
     @State private var isTesting = false
@@ -119,6 +122,15 @@ struct EmbeddingSettingsView: View {
                                 || EmbeddingProviderKind.allCases.map(\.defaultModelName).contains(modelName) {
                                 modelName = newKind.defaultModelName
                             }
+                            apiKey = ""
+                            pendingClearAPIKey = false
+                            let nextRef = loadUseCase.resolvedAPIKeyRef(
+                                for: newKind,
+                                fallbackRef: loadedAPIKeyRef,
+                                storedProviderKind: loadedProviderKind
+                            )
+                            apiKeyRef = nextRef
+                            hasSavedAPIKey = nextRef != nil
                         }
                     }
 
@@ -177,11 +189,28 @@ struct EmbeddingSettingsView: View {
                     PaperSettingsRowDivider(tokens: tokens, labelWidth: 120)
 
                     PaperSettingsRow(tokens: tokens, title: "API 密钥", labelWidth: 120) {
-                        PaperAPIKeyField(
-                            tokens: tokens,
-                            placeholder: hasSavedAPIKey ? "留空保持不变" : "本地可留空",
-                            text: $apiKey
-                        )
+                        HStack(spacing: PaperSpacing.sm) {
+                            PaperAPIKeyField(
+                                tokens: tokens,
+                                placeholder: (hasSavedAPIKey && !pendingClearAPIKey) ? "留空保持不变" : "本地可留空",
+                                text: $apiKey
+                            )
+                            .onChange(of: apiKey) { newValue in
+                                if !newValue.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                                    pendingClearAPIKey = false
+                                }
+                            }
+
+                            if hasSavedAPIKey && !pendingClearAPIKey {
+                                Button("清除密钥") {
+                                    apiKey = ""
+                                    apiKeyRef = nil
+                                    hasSavedAPIKey = false
+                                    pendingClearAPIKey = true
+                                }
+                                .buttonStyle(PaperGlassButtonStyle(.secondary, compact: true))
+                            }
+                        }
                     }
 
                     PaperSettingsRowDivider(tokens: tokens, labelWidth: 120)
@@ -211,7 +240,7 @@ struct EmbeddingSettingsView: View {
             providerKind: providerKind,
             baseURL: baseURL.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ? nil : baseURL,
             modelName: modelName.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ? providerKind.defaultModelName : modelName,
-            apiKeyRef: apiKeyRef,
+            apiKeyRef: pendingClearAPIKey ? nil : apiKeyRef,
             dimensions: parsedDimensions,
             updatedAt: Date()
         )
@@ -222,6 +251,9 @@ struct EmbeddingSettingsView: View {
             let loaded = try await loadUseCase.execute()
             isApplyingLoadedSettings = true
             providerKind = loaded.settings.providerKind
+            loadedProviderKind = loaded.settings.providerKind
+            loadedAPIKeyRef = loaded.settings.apiKeyRef
+            pendingClearAPIKey = false
             baseURL = loaded.settings.baseURL ?? (loaded.settings.providerKind.defaultBaseURL ?? "")
             modelName = loaded.settings.modelName
             apiKeyRef = loaded.settings.apiKeyRef
@@ -241,10 +273,17 @@ struct EmbeddingSettingsView: View {
         statusMessage = nil
         do {
             let settings = try makeCurrentSettings()
-            let saved = try await saveUseCase.execute(settings: settings, apiKey: apiKey)
+            let saved = try await saveUseCase.execute(settings: settings, apiKey: apiKey, clearAPIKey: pendingClearAPIKey)
             apiKey = ""
+            pendingClearAPIKey = false
+            loadedProviderKind = saved.providerKind
+            loadedAPIKeyRef = saved.apiKeyRef
             apiKeyRef = saved.apiKeyRef
-            hasSavedAPIKey = saved.apiKeyRef != nil
+            hasSavedAPIKey = loadUseCase.apiKeyExists(
+                for: saved.providerKind,
+                fallbackRef: saved.apiKeyRef,
+                storedProviderKind: saved.providerKind
+            )
             statusMessage = "已保存向量配置（\(saved.providerKind.displayName)）"
         } catch {
             errorMessage = error.localizedDescription

@@ -33,7 +33,7 @@ final class ChatUseCaseTests: XCTestCase {
         XCTAssertTrue(loadedChat.messages.isEmpty)
         XCTAssertEqual(loadedChat.session.paperID, "paper-1")
         XCTAssertEqual(loadedChat.session.projectID, "project-1")
-        XCTAssertEqual(loadedChat.session.title, "Chat about Interesting Paper")
+        XCTAssertEqual(loadedChat.session.title, ChatSessionTitlePolicy.defaultTitle)
         XCTAssertEqual(loadedChat.session.modelProfileID, "model-1")
         XCTAssertTrue(loadedChat.session.thinkingEnabled)
     }

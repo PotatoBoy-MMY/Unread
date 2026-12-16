@@ -21,6 +21,7 @@ public struct ContextBuildRequest: Sendable {
     public let projectID: String?
     public let modelProfile: ModelProfile?
     public let automaticContextEnabled: Bool
+    public let includeStoredSummaries: Bool
 
     public init(
         session: ChatSession,
@@ -31,7 +32,8 @@ public struct ContextBuildRequest: Sendable {
         currentAttachmentID: String? = nil,
         projectID: String?,
         modelProfile: ModelProfile?,
-        automaticContextEnabled: Bool = true
+        automaticContextEnabled: Bool = true,
+        includeStoredSummaries: Bool = true
     ) {
         self.session = session
         self.userMessage = userMessage
@@ -42,6 +44,7 @@ public struct ContextBuildRequest: Sendable {
         self.projectID = projectID
         self.modelProfile = modelProfile
         self.automaticContextEnabled = automaticContextEnabled
+        self.includeStoredSummaries = includeStoredSummaries
     }
 }
 
@@ -209,7 +212,7 @@ public struct ContextBudget: Equatable, Sendable {
                 .currentSelection: max(256, inputBudget * 16 / 100),
                 .currentPageNearbyText: max(128, inputBudget * 10 / 100),
                 .retrievedPaperChunk: min(1_200, max(256, inputBudget * 12 / 100)),
-                .toolResult: max(512, inputBudget * 18 / 100),
+                .toolResult: max(1_024, inputBudget * 22 / 100),
                 .conversationHistory: max(128, inputBudget * 18 / 100),
                 .conversationSummary: max(128, inputBudget * 10 / 100)
             ]

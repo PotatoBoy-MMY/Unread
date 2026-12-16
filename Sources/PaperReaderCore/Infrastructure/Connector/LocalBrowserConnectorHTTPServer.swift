@@ -2,35 +2,52 @@
 //  LocalBrowserConnectorHTTPServer.swift
 //  PaperReaderCore
 //
-//  作用：提供本地回环 HTTP 服务接收 Chrome 浏览器插件抓取的论文元信息与 PDF 地址并入库。
+//  作用：提供本地回环 HTTP 服务接收 Chrome 浏览器插件查询文件夹列表、抓取论文入库及保存后切换目标文件夹请求。
 //  运行：由 AppContainer 在应用启动时拉起，默认监听 127.0.0.1:23192（支持设置页动态重启换端口）。
-//  输入：来自 chrome-extension:// 或本机的 HTTP 请求（GET /health、GET /connector/ping、POST /connector/savePaper）。
-//  输出：JSON 响应及入库后的 Paper 实体标识。
-//  注意事项：仅绑定 127.0.0.1 回环接口，并通过 UserDefaults 持久化自定义端口。
+//  输入：来自 chrome-extension:// 或本机的 HTTP 请求（GET /health、GET /connector/ping、GET /connector/folders、POST /connector/savePaper、POST /connector/assignFolder）。
+//  输出：JSON 响应、入库/移动后的 Paper 状态及最近一次保存文件夹 ID 的 UserDefaults 持久化。
+//  注意事项：仅绑定 127.0.0.1 回环接口，并通过 UserDefaults 持久化自定义端口与最近使用的保存文件夹 ID。
 //
 
 import Foundation
 import Network
 
+public extension Notification.Name {
+    /// 本地浏览器连接器监听状态或端口变化时广播，供设置页实时刷新。
+    static let paperReaderBrowserConnectorDidChange = Notification.Name("PaperReader.BrowserConnectorDidChange")
+}
+
 public final class LocalBrowserConnectorHTTPServer: @unchecked Sendable {
     public static let defaultPort: UInt16 = 23192
     public static let portUserDefaultsKey = "PaperReader.browserConnectorPort"
+    public static let lastFolderIDUserDefaultsKey = "PaperReader.browserConnectorLastFolderID"
 
     private var currentPort: UInt16
     private let queue = DispatchQueue(label: "PaperReader.BrowserConnectorHTTPServer")
+    private let userDefaults: UserDefaults
+    private let listFoldersHandler: (@Sendable () async throws -> [Folder])?
+    private let assignFolderHandler: (@Sendable (_ paperID: String, _ previousFolderID: String?, _ targetFolderID: String?) async throws -> Void)?
     private let importHandler: @Sendable (BrowserConnectorCapture) async throws -> Paper
     private var listener: NWListener?
     private var lastStartError: String?
 
     public init(
         port: UInt16 = LocalBrowserConnectorHTTPServer.defaultPort,
+        userDefaults: UserDefaults = .standard,
+        listFoldersHandler: (@Sendable () async throws -> [Folder])? = nil,
+        assignFolderHandler: (@Sendable (_ paperID: String, _ previousFolderID: String?, _ targetFolderID: String?) async throws -> Void)? = nil,
         importHandler: @escaping @Sendable (BrowserConnectorCapture) async throws -> Paper
     ) {
         self.currentPort = port
+        self.userDefaults = userDefaults
+        self.listFoldersHandler = listFoldersHandler
+        self.assignFolderHandler = assignFolderHandler
         self.importHandler = importHandler
     }
 
     deinit {
+        listener?.stateUpdateHandler = nil
+        listener?.newConnectionHandler = nil
         listener?.cancel()
         listener = nil
     }
@@ -51,6 +68,35 @@ public final class LocalBrowserConnectorHTTPServer: @unchecked Sendable {
 
     public static func savePort(_ port: UInt16, userDefaults: UserDefaults = .standard) {
         userDefaults.set(Int(port), forKey: portUserDefaultsKey)
+    }
+
+    public static func loadLastSavedFolderID(userDefaults: UserDefaults = .standard) -> String? {
+        guard let raw = userDefaults.string(forKey: lastFolderIDUserDefaultsKey) else {
+            return nil
+        }
+        let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+        return trimmed.isEmpty ? nil : trimmed
+    }
+
+    public static func saveLastSavedFolderID(_ folderID: String?, userDefaults: UserDefaults = .standard) {
+        if let trimmed = folderID?.trimmingCharacters(in: .whitespacesAndNewlines),
+           !trimmed.isEmpty {
+            userDefaults.set(trimmed, forKey: lastFolderIDUserDefaultsKey)
+        } else {
+            userDefaults.removeObject(forKey: lastFolderIDUserDefaultsKey)
+        }
+    }
+
+    private func loadLastFolderID() -> String? {
+        queue.sync {
+            Self.loadLastSavedFolderID(userDefaults: userDefaults)
+        }
+    }
+
+    private func saveLastFolderID(_ folderID: String?) {
+        queue.sync {
+            Self.saveLastSavedFolderID(folderID, userDefaults: userDefaults)
+        }
     }
 
     public var port: UInt16 {
@@ -87,6 +133,8 @@ public final class LocalBrowserConnectorHTTPServer: @unchecked Sendable {
     public func restart(port newPort: UInt16, userDefaults: UserDefaults = .standard) throws {
         _ = try Self.validatePort(Int(newPort))
         try queue.sync {
+            listener?.stateUpdateHandler = nil
+            listener?.newConnectionHandler = nil
             listener?.cancel()
             listener = nil
             currentPort = newPort
@@ -94,67 +142,255 @@ public final class LocalBrowserConnectorHTTPServer: @unchecked Sendable {
             try startLocked()
             Self.savePort(newPort, userDefaults: userDefaults)
         }
+        postStateDidChange()
+    }
+
+    /// 重启并等待 NWListener 真正进入 `.ready` 后再持久化新端口；若端口冲突或绑定失败，则保持旧端口监听不受影响。
+    public func restartAndVerify(
+        port newPort: UInt16,
+        userDefaults: UserDefaults = .standard,
+        timeoutNanoseconds: UInt64 = 3_000_000_000
+    ) async throws {
+        _ = try Self.validatePort(Int(newPort))
+
+        let alreadyRunningOnTarget: Bool = queue.sync {
+            newPort == currentPort && listener != nil && lastStartError == nil
+        }
+        if alreadyRunningOnTarget {
+            Self.savePort(newPort, userDefaults: userDefaults)
+            postStateDidChange()
+            return
+        }
+
+        let candidateListener = try makeUnstartedListener(port: newPort)
+
+        final class AttemptGate: @unchecked Sendable {
+            private let lock = NSLock()
+            private var finished = false
+            private var timeoutWork: DispatchWorkItem?
+            private let continuation: CheckedContinuation<Void, Error>
+
+            init(_ continuation: CheckedContinuation<Void, Error>) {
+                self.continuation = continuation
+            }
+
+            func setTimeoutWork(_ work: DispatchWorkItem) {
+                lock.lock()
+                if finished {
+                    lock.unlock()
+                    work.cancel()
+                    return
+                }
+                timeoutWork = work
+                lock.unlock()
+            }
+
+            func claim() -> Bool {
+                lock.lock()
+                guard !finished else {
+                    lock.unlock()
+                    return false
+                }
+                finished = true
+                let work = timeoutWork
+                timeoutWork = nil
+                lock.unlock()
+                work?.cancel()
+                return true
+            }
+
+            func resume(_ result: Result<Void, Error>) {
+                switch result {
+                case .success:
+                    continuation.resume()
+                case .failure(let error):
+                    continuation.resume(throwing: error)
+                }
+            }
+        }
+
+        do {
+            try await withCheckedThrowingContinuation { (continuation: CheckedContinuation<Void, Error>) in
+                let gate = AttemptGate(continuation)
+
+                queue.async { [weak self] in
+                    guard let self else {
+                        candidateListener.stateUpdateHandler = nil
+                        candidateListener.newConnectionHandler = nil
+                        candidateListener.cancel()
+                        if gate.claim() {
+                            gate.resume(.failure(AppError.validation("本地连接器已释放。")))
+                        }
+                        return
+                    }
+
+                    let failCandidate: @Sendable (String) -> Void = { [weak self] reason in
+                        candidateListener.stateUpdateHandler = nil
+                        candidateListener.newConnectionHandler = nil
+                        candidateListener.cancel()
+                        if let self, self.listener == nil {
+                            self.lastStartError = reason
+                        }
+                        if gate.claim() {
+                            gate.resume(.failure(AppError.validation("无法在 127.0.0.1:\(newPort) 启动本地服务：\(reason)")))
+                        }
+                    }
+
+                    candidateListener.stateUpdateHandler = { [weak self] state in
+                        guard let self else {
+                            candidateListener.stateUpdateHandler = nil
+                            candidateListener.newConnectionHandler = nil
+                            candidateListener.cancel()
+                            if gate.claim() {
+                                gate.resume(.failure(AppError.validation("本地连接器已释放。")))
+                            }
+                            return
+                        }
+                        switch state {
+                        case .ready:
+                            guard gate.claim() else {
+                                candidateListener.stateUpdateHandler = nil
+                                candidateListener.newConnectionHandler = nil
+                                candidateListener.cancel()
+                                return
+                            }
+                            if let previousListener = self.listener, previousListener !== candidateListener {
+                                previousListener.stateUpdateHandler = nil
+                                previousListener.newConnectionHandler = nil
+                                previousListener.cancel()
+                            }
+                            self.attachPermanentHandlersLocked(to: candidateListener, notifyReady: false)
+                            self.listener = candidateListener
+                            self.currentPort = newPort
+                            self.lastStartError = nil
+                            gate.resume(.success(()))
+                        case .failed(let error):
+                            failCandidate(error.localizedDescription)
+                        case .waiting(let error):
+                            if case .posix(let code) = error,
+                               code == .EADDRINUSE || code == .EACCES || code == .EADDRNOTAVAIL {
+                                failCandidate(error.localizedDescription)
+                            }
+                        case .cancelled:
+                            if gate.claim() {
+                                gate.resume(.failure(AppError.validation("端口 127.0.0.1:\(newPort) 启动被取消。")))
+                            }
+                        default:
+                            break
+                        }
+                    }
+
+                    let timeoutWork = DispatchWorkItem {
+                        guard gate.claim() else { return }
+                        candidateListener.stateUpdateHandler = nil
+                        candidateListener.newConnectionHandler = nil
+                        candidateListener.cancel()
+                        gate.resume(.failure(AppError.validation("等待端口 127.0.0.1:\(newPort) 就绪超时。")))
+                    }
+                    gate.setTimeoutWork(timeoutWork)
+                    self.queue.asyncAfter(
+                        deadline: .now() + .nanoseconds(Int(min(timeoutNanoseconds, UInt64(Int.max)))),
+                        execute: timeoutWork
+                    )
+
+                    candidateListener.start(queue: self.queue)
+                }
+            }
+            Self.savePort(newPort, userDefaults: userDefaults)
+            postStateDidChange()
+        } catch {
+            postStateDidChange()
+            throw error
+        }
+    }
+
+    private func postStateDidChange() {
+        DispatchQueue.main.async {
+            NotificationCenter.default.post(name: .paperReaderBrowserConnectorDidChange, object: nil)
+        }
     }
 
     private func startLocked() throws {
-        guard listener == nil else {
-            return
-        }
-        guard let nwPort = NWEndpoint.Port(rawValue: currentPort) else {
-            let error = AppError.validation("无效的本地连接器端口。")
-            lastStartError = error.localizedDescription
-            throw error
+        _ = try makeAndStartListenerLocked(notifyReady: true)
+    }
+
+    private func makeUnstartedListener(port targetPort: UInt16) throws -> NWListener {
+        guard let nwPort = NWEndpoint.Port(rawValue: targetPort) else {
+            throw AppError.validation("无效的本地连接器端口。")
         }
 
         let parameters = NWParameters.tcp
-        parameters.allowLocalEndpointReuse = true
+        parameters.allowLocalEndpointReuse = false
         parameters.requiredLocalEndpoint = .hostPort(
             host: NWEndpoint.Host("127.0.0.1"),
             port: nwPort
         )
 
-        let createdListener: NWListener
-        do {
-            createdListener = try NWListener(using: parameters)
-        } catch {
-            lastStartError = error.localizedDescription
-            throw error
-        }
-        createdListener.newConnectionHandler = { [weak self] connection in
+        return try NWListener(using: parameters)
+    }
+
+    private func attachPermanentHandlersLocked(to targetListener: NWListener, notifyReady: Bool) {
+        targetListener.newConnectionHandler = { [weak self] connection in
             self?.handle(connection: connection)
         }
-        createdListener.stateUpdateHandler = { [weak self, weak createdListener] state in
-            guard let self, let createdListener else {
+        targetListener.stateUpdateHandler = { [weak self, weak targetListener] state in
+            guard let self, let targetListener else {
                 return
             }
             switch state {
             case .ready:
-                if self.listener === createdListener {
+                if self.listener === targetListener {
                     self.lastStartError = nil
+                    if notifyReady {
+                        self.postStateDidChange()
+                    }
                 }
             case .failed(let error):
-                self.lastStartError = error.localizedDescription
-                if self.listener === createdListener {
+                if self.listener === targetListener {
+                    self.lastStartError = error.localizedDescription
                     self.listener = nil
+                    self.postStateDidChange()
                 }
             case .cancelled:
-                if self.listener === createdListener {
+                if self.listener === targetListener {
                     self.listener = nil
+                    self.postStateDidChange()
                 }
             default:
                 break
             }
         }
+    }
+
+    @discardableResult
+    private func makeAndStartListenerLocked(notifyReady: Bool) throws -> NWListener {
+        if let existing = listener {
+            return existing
+        }
+
+        let createdListener: NWListener
+        do {
+            createdListener = try makeUnstartedListener(port: currentPort)
+        } catch {
+            lastStartError = error.localizedDescription
+            postStateDidChange()
+            throw error
+        }
+        attachPermanentHandlersLocked(to: createdListener, notifyReady: notifyReady)
         lastStartError = nil
         createdListener.start(queue: queue)
         self.listener = createdListener
+        return createdListener
     }
 
     public func stop() {
         queue.sync {
+            listener?.stateUpdateHandler = nil
+            listener?.newConnectionHandler = nil
             listener?.cancel()
             listener = nil
         }
+        postStateDidChange()
     }
 
     private func handle(connection: NWConnection) {
@@ -206,6 +442,13 @@ public final class LocalBrowserConnectorHTTPServer: @unchecked Sendable {
         return true
     }
 
+    public func handleHTTPRequestData(_ data: Data) async -> Data {
+        guard case .complete(let request) = HTTPRequest.parse(data: data) else {
+            return HTTPResponse.json(status: 400, object: ["ok": false, "error": "Invalid HTTP request"]).data
+        }
+        return await route(request).data
+    }
+
     private func route(_ request: HTTPRequest) async -> HTTPResponse {
         guard isAllowedOrigin(request.headers["origin"]) else {
             return .json(status: 403, object: ["ok": false, "error": "Origin is not allowed"], origin: request.headers["origin"])
@@ -221,7 +464,7 @@ public final class LocalBrowserConnectorHTTPServer: @unchecked Sendable {
                 object: [
                     "ok": true,
                     "app": AppBranding.displayName,
-                    "apiVersion": 1,
+                    "apiVersion": 2,
                     "port": Int(port)
                 ],
                 origin: request.headers["origin"]
@@ -234,16 +477,74 @@ public final class LocalBrowserConnectorHTTPServer: @unchecked Sendable {
                 object: [
                     "ok": true,
                     "app": AppBranding.displayName,
-                    "apiVersion": 1
+                    "apiVersion": 2
                 ],
                 origin: request.headers["origin"]
             )
         }
 
-        guard request.method == "POST", request.path == "/connector/savePaper" else {
-            return .json(status: 404, object: ["ok": false, "error": "Not found"], origin: request.headers["origin"])
+        if request.method == "GET", request.path == "/connector/folders" {
+            return await handleListFolders(origin: request.headers["origin"])
         }
 
+        if request.method == "POST", request.path == "/connector/savePaper" {
+            return await handleSavePaper(request)
+        }
+
+        if request.method == "POST", request.path == "/connector/assignFolder" {
+            return await handleAssignFolder(request)
+        }
+
+        return .json(status: 404, object: ["ok": false, "error": "Not found"], origin: request.headers["origin"])
+    }
+
+    private func handleListFolders(origin: String?) async -> HTTPResponse {
+        do {
+            let folders = try await (listFoldersHandler?() ?? [])
+            let flattened = FolderHierarchy.flattenedTree(from: folders)
+            let storedLastID = loadLastFolderID()
+            let effectiveLastID: String?
+            if let storedLastID, flattened.contains(where: { $0.id == storedLastID }) {
+                effectiveLastID = storedLastID
+            } else {
+                if storedLastID != nil {
+                    saveLastFolderID(nil)
+                }
+                effectiveLastID = nil
+            }
+
+            let folderObjects: [[String: Any]] = flattened.map { item in
+                [
+                    "id": item.id,
+                    "name": item.folder.name,
+                    "parentFolderID": item.folder.parentFolderID ?? NSNull(),
+                    "depth": item.depth,
+                    "path": item.path
+                ]
+            }
+
+            return .json(
+                status: 200,
+                object: [
+                    "ok": true,
+                    "lastFolderID": effectiveLastID ?? NSNull(),
+                    "folders": folderObjects
+                ],
+                origin: origin
+            )
+        } catch {
+            return .json(
+                status: 500,
+                object: [
+                    "ok": false,
+                    "error": error.localizedDescription
+                ],
+                origin: origin
+            )
+        }
+    }
+
+    private func handleSavePaper(_ request: HTTPRequest) async -> HTTPResponse {
         guard request.contentType.hasPrefix("application/json") else {
             return .json(status: 415, object: ["ok": false, "error": "Expected application/json"], origin: request.headers["origin"])
         }
@@ -252,12 +553,68 @@ public final class LocalBrowserConnectorHTTPServer: @unchecked Sendable {
             let payload = try JSONDecoder().decode(SavePaperPayload.self, from: request.body)
             let capture = try payload.capture()
             let paper = try await importHandler(capture)
+            if payload.hasExplicitFolderSelection {
+                saveLastFolderID(capture.targetFolderID)
+            }
             return .json(
                 status: 201,
                 object: [
                     "ok": true,
                     "paperID": paper.id,
-                    "title": paper.title
+                    "title": paper.title,
+                    "folderID": capture.targetFolderID ?? NSNull()
+                ],
+                origin: request.headers["origin"]
+            )
+        } catch AppError.notFound(let message) {
+            return .json(
+                status: 404,
+                object: [
+                    "ok": false,
+                    "error": message
+                ],
+                origin: request.headers["origin"]
+            )
+        } catch {
+            return .json(
+                status: 422,
+                object: [
+                    "ok": false,
+                    "error": error.localizedDescription
+                ],
+                origin: request.headers["origin"]
+            )
+        }
+    }
+
+    private func handleAssignFolder(_ request: HTTPRequest) async -> HTTPResponse {
+        guard request.contentType.hasPrefix("application/json") else {
+            return .json(status: 415, object: ["ok": false, "error": "Expected application/json"], origin: request.headers["origin"])
+        }
+
+        do {
+            let payload = try JSONDecoder().decode(AssignFolderPayload.self, from: request.body)
+            let assignment = try payload.validated()
+            guard let assignFolderHandler else {
+                throw AppError.validation("当前服务端不支持移动文件夹。")
+            }
+            try await assignFolderHandler(assignment.paperID, assignment.previousFolderID, assignment.targetFolderID)
+            saveLastFolderID(assignment.targetFolderID)
+            return .json(
+                status: 200,
+                object: [
+                    "ok": true,
+                    "paperID": assignment.paperID,
+                    "folderID": assignment.targetFolderID ?? NSNull()
+                ],
+                origin: request.headers["origin"]
+            )
+        } catch AppError.notFound(let message) {
+            return .json(
+                status: 404,
+                object: [
+                    "ok": false,
+                    "error": message
                 ],
                 origin: request.headers["origin"]
             )
@@ -301,6 +658,52 @@ private struct SavePaperPayload: Decodable {
     let abstract: String?
     let tags: [String]?
     let fileName: String?
+    let folderID: String?
+    let folderId: String?
+    let targetFolderID: String?
+    let hasExplicitFolderSelection: Bool
+
+    private enum CodingKeys: String, CodingKey {
+        case pageURL
+        case sourceURL
+        case pdfURL
+        case pdfUrl
+        case title
+        case authors
+        case author
+        case year
+        case venue
+        case doi
+        case abstract
+        case tags
+        case fileName
+        case folderID
+        case folderId
+        case targetFolderID
+    }
+
+    init(from decoder: Decoder) throws {
+        let container = try decoder.container(keyedBy: CodingKeys.self)
+        pageURL = try container.decodeIfPresent(String.self, forKey: .pageURL)
+        sourceURL = try container.decodeIfPresent(String.self, forKey: .sourceURL)
+        pdfURL = try container.decodeIfPresent(String.self, forKey: .pdfURL)
+        pdfUrl = try container.decodeIfPresent(String.self, forKey: .pdfUrl)
+        title = try container.decodeIfPresent(String.self, forKey: .title)
+        authors = try container.decodeIfPresent([String].self, forKey: .authors)
+        author = try container.decodeIfPresent(String.self, forKey: .author)
+        year = try container.decodeIfPresent(Int.self, forKey: .year)
+        venue = try container.decodeIfPresent(String.self, forKey: .venue)
+        doi = try container.decodeIfPresent(String.self, forKey: .doi)
+        abstract = try container.decodeIfPresent(String.self, forKey: .abstract)
+        tags = try container.decodeIfPresent([String].self, forKey: .tags)
+        fileName = try container.decodeIfPresent(String.self, forKey: .fileName)
+        folderID = try container.decodeIfPresent(String.self, forKey: .folderID)
+        folderId = try container.decodeIfPresent(String.self, forKey: .folderId)
+        targetFolderID = try container.decodeIfPresent(String.self, forKey: .targetFolderID)
+        hasExplicitFolderSelection = container.contains(.folderID)
+            || container.contains(.folderId)
+            || container.contains(.targetFolderID)
+    }
 
     func capture() throws -> BrowserConnectorCapture {
         guard let pdfURLString = firstNonEmpty(pdfURL, pdfUrl),
@@ -323,7 +726,8 @@ private struct SavePaperPayload: Decodable {
             pageURL: page,
             pdfURL: pdfURL,
             metadata: metadata,
-            suggestedFileName: trimmed(fileName)
+            suggestedFileName: trimmed(fileName),
+            targetFolderID: firstNonEmpty(folderID, folderId, targetFolderID)
         )
     }
 
@@ -341,6 +745,37 @@ private struct SavePaperPayload: Decodable {
                 separator == ";" || separator == "," || separator == "\n"
             }
             .compactMap { trimmed(String($0)) }
+    }
+
+    private func firstNonEmpty(_ values: String?...) -> String? {
+        values.compactMap(trimmed).first
+    }
+
+    private func trimmed(_ value: String?) -> String? {
+        let trimmed = value?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+        return trimmed.isEmpty ? nil : trimmed
+    }
+}
+
+private struct AssignFolderPayload: Decodable {
+    let paperID: String?
+    let paperId: String?
+    let previousFolderID: String?
+    let previousFolderId: String?
+    let targetFolderID: String?
+    let targetFolderId: String?
+    let folderID: String?
+    let folderId: String?
+
+    func validated() throws -> (paperID: String, previousFolderID: String?, targetFolderID: String?) {
+        guard let resolvedPaperID = firstNonEmpty(paperID, paperId) else {
+            throw AppError.validation("请求缺少论文 ID。")
+        }
+        return (
+            paperID: resolvedPaperID,
+            previousFolderID: firstNonEmpty(previousFolderID, previousFolderId),
+            targetFolderID: firstNonEmpty(targetFolderID, targetFolderId, folderID, folderId)
+        )
     }
 
     private func firstNonEmpty(_ values: String?...) -> String? {
@@ -466,6 +901,7 @@ private struct HTTPResponse {
         case 404: return "Not Found"
         case 415: return "Unsupported Media Type"
         case 422: return "Unprocessable Content"
+        case 500: return "Internal Server Error"
         default: return "OK"
         }
     }

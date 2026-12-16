@@ -19,6 +19,7 @@ public enum AttachmentType: String, Codable, Sendable {
 public enum AttachmentPreviewKind: Equatable, Sendable {
     case pdf
     case image
+    case text
     case unsupported
 
     public static func classify(fileName: String, fileType: AttachmentType) -> AttachmentPreviewKind {
@@ -26,6 +27,10 @@ public enum AttachmentPreviewKind: Equatable, Sendable {
 
         if fileType == .pdf || fileExtension == "pdf" {
             return .pdf
+        }
+
+        if ["md", "markdown", "txt", "text"].contains(fileExtension) {
+            return .text
         }
 
         if imageFileExtensions.contains(fileExtension) {

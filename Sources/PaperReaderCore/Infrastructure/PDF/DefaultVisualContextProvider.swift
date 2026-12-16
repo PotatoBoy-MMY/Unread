@@ -82,7 +82,7 @@ public final class DefaultVisualContextProvider: VisualContextProvider, @uncheck
                 currentPage: pageIndex,
                 normalizedRect: normalizedRect
             )
-        case .unsupported:
+        case .text, .unsupported:
             throw AppError.validation("当前附件不支持视觉识别。")
         }
     }

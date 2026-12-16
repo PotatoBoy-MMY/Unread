@@ -6,7 +6,7 @@
 //  运行：由 RootView 实例化为 StateObject，并绑定到 FolderTreeView。
 //  输入：通过相关的 UseCase 接口（如 ListFoldersUseCase、MovePaperToFolderUseCase、RemovePaperFromFolderUseCase 等）读写数据。
 //  输出：发布 folders、expandedFolderIDs、selectedFolderID 等状态及拖拽回调供 UI 渲染与联动。
-//  注意事项：从父级拖入子文件夹时仅清理父级冗余直属关联（父级通过子树聚合保持可见）；跨分支或上移时彻底清理原目录子树关联。
+//  注意事项：从父级拖入子孙文件夹时清理源分支（含父级与中间层）的直接关联并保留目标子级关联；跨分支或上移时彻底清理原目录子树关联。
 //
 
 import Foundation
@@ -141,8 +141,14 @@ public final class FolderTreeViewModel: ObservableObject {
             if !keepInSource, let sourceFolderID = selectedFolderID, sourceFolderID != toFolderID {
                 let sourceSubtree = FolderHierarchy.subtreeIDs(rootID: sourceFolderID, in: folders)
                 if sourceSubtree.contains(toFolderID) {
-                    // 从父文件夹拖入子文件夹：仅移除父级冗余直属关联；因父级递归聚合子孙文件夹，论文在上级与子级均保持可见。
-                    try await removePaperFromFolderUseCase.execute(paperID: paperID, folderID: sourceFolderID)
+                    // 从父级分支拖入子孙文件夹：清理原分支上除目标目录外（含源父目录与中间层）的关联。
+                    for folderID in sourceSubtree where folderID != toFolderID {
+                        try await removePaperFromFolderUseCase.execute(
+                            paperID: paperID,
+                            folderID: folderID,
+                            includeSubfolders: false
+                        )
+                    }
                 } else {
                     // 跨分支或上移：从原目录及其所有子孙目录彻底清理该论文关联。
                     try await removePaperFromFolderUseCase.execute(

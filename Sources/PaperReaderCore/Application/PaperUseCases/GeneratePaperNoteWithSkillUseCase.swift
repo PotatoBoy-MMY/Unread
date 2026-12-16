@@ -69,9 +69,7 @@ public struct GeneratePaperNoteWithSkillUseCase: Sendable {
         guard let paper = try await paperRepository.find(id: paperID) else {
             throw AppError.notFound("未找到指定论文。")
         }
-        guard let skill = try await skillRepository.find(id: skillID) else {
-            throw AppError.notFound("未找到指定 Skill。")
-        }
+        let skill = try await resolveSkill(id: skillID)
         let skillPrompt = skill.systemPrompt.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !skillPrompt.isEmpty else {
             throw AppError.validation("Skill Prompt 为空，无法生成论文笔记。")
@@ -95,6 +93,9 @@ public struct GeneratePaperNoteWithSkillUseCase: Sendable {
             context: context,
             clientRequestID: "\(UUID().uuidString)-paper-note"
         ))
+        if response.finishReason == "missing_api_configuration" {
+            throw AppError.validation(DefaultLLMGateway.missingAPIConfigurationMessage)
+        }
         return try await persistGeneratedNote(
             rawContent: response.content,
             tokenUsage: response.usage,
@@ -117,9 +118,7 @@ public struct GeneratePaperNoteWithSkillUseCase: Sendable {
         guard let paper = try await paperRepository.find(id: paperID) else {
             throw AppError.notFound("未找到指定论文。")
         }
-        guard let skill = try await skillRepository.find(id: skillID) else {
-            throw AppError.notFound("未找到指定 Skill。")
-        }
+        let skill = try await resolveSkill(id: skillID)
         let skillPrompt = skill.systemPrompt.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !skillPrompt.isEmpty else {
             throw AppError.validation("Skill Prompt 为空，无法生成论文笔记。")
@@ -138,6 +137,7 @@ public struct GeneratePaperNoteWithSkillUseCase: Sendable {
 
         var accumulated = ""
         var finalUsage: TokenUsage?
+        var missingConfigMessage: String?
         let stream = try await llmGateway.stream(request: LLMGatewayRequest(
             modelProfileID: modelProfileID,
             thinkingEnabled: thinkingEnabled,
@@ -154,6 +154,10 @@ public struct GeneratePaperNoteWithSkillUseCase: Sendable {
                     await onChunk(accumulated)
                 }
             case .completed(let response):
+                if response.finishReason == "missing_api_configuration" {
+                    missingConfigMessage = response.content.trimmingCharacters(in: .whitespacesAndNewlines)
+                    break
+                }
                 if !response.content.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
                     accumulated = response.content
                 }
@@ -161,6 +165,9 @@ public struct GeneratePaperNoteWithSkillUseCase: Sendable {
             case .reasoningDelta:
                 break
             }
+        }
+        if let missingConfigMessage {
+            throw AppError.validation(missingConfigMessage.isEmpty ? DefaultLLMGateway.missingAPIConfigurationMessage : missingConfigMessage)
         }
         return try await persistGeneratedNote(
             rawContent: accumulated,
@@ -227,11 +234,11 @@ public struct GeneratePaperNoteWithSkillUseCase: Sendable {
             }
             let chunks = (try? await paperTextIndexRepository.chunks(paperID: paper.id, attachmentID: mainAttachment.id)) ?? []
             if !chunks.isEmpty {
-                let sampleIndices = sampledIndices(count: chunks.count, maxSamples: 8)
+                let sampleIndices = sampledIndices(count: chunks.count, maxSamples: 12)
                 let excerpts = sampleIndices.map { idx -> String in
                     let chunk = chunks[idx]
                     let header = chunk.sectionTitle.map { "[\($0) · 第 \(chunk.pageStart + 1) 页]" } ?? "[第 \(chunk.pageStart + 1) 页]"
-                    return "\(header)\n\(String(chunk.text.prefix(480)))"
+                    return "\(header)\n\(String(chunk.text.prefix(800)))"
                 }
                 sectionsText.append("全篇代表性分段采样：\n" + excerpts.joined(separator: "\n---\n"))
             }
@@ -354,6 +361,24 @@ public struct GeneratePaperNoteWithSkillUseCase: Sendable {
             }
         }
         return nil
+    }
+
+    private func resolveSkill(id: String) async throws -> Skill {
+        if let saved = try await skillRepository.find(id: id) {
+            return saved
+        }
+        if let template = BuiltInSkillTemplates.all.first(where: { $0.id == id }) {
+            let now = Date()
+            return Skill(
+                id: template.id,
+                name: template.name,
+                description: template.description,
+                systemPrompt: template.systemPrompt,
+                createdAt: now,
+                updatedAt: now
+            )
+        }
+        throw AppError.notFound("未找到指定 Skill。")
     }
 
     private func clampedTitle(_ title: String) -> String {

@@ -59,7 +59,8 @@ public struct ImportTranslationLLMConfigUseCase: Sendable {
             llmBaseURL: profile.baseURL,
             llmModelName: profile.modelName,
             llmAPIKey: apiKey,
-            llmTemperature: profile.temperature
+            llmTemperature: profile.temperature,
+            llmAPIProtocol: profile.apiProtocol
         )
     }
 }

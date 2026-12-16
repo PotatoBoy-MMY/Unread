@@ -308,7 +308,11 @@ public struct PaperIconButton: View {
 
     private var foreground: Color {
         if isDestructive { return tokens.danger }
-        return prominence == .primary ? tokens.accentForeground : tokens.textSecondary
+        switch prominence {
+        case .primary: return tokens.accentForeground
+        case .destructive: return tokens.dangerForeground
+        case .secondary, .ghost: return tokens.textSecondary
+        }
     }
 }
 
@@ -321,7 +325,7 @@ public enum PaperMenuButtonSize: Sendable {
     case small
 
     func labelFont(prominence: PaperButtonProminence) -> Font {
-        let weight: Font.Weight = prominence == .primary ? .semibold : .medium
+        let weight: Font.Weight = (prominence == .primary || prominence == .destructive) ? .semibold : .medium
         switch self {
         case .regular, .compact:
             return .body.weight(weight)
@@ -429,7 +433,7 @@ public struct PaperMenuButton<Content: View>: View {
                 titleText
                 Image(systemName: "chevron.down")
                     .font(.system(size: size.chevronFontSize, weight: .semibold))
-                    .opacity(prominence == .primary ? 0.85 : 0.72)
+                    .opacity((prominence == .primary || prominence == .destructive) ? 0.85 : 0.72)
             }
             .font(size.labelFont(prominence: prominence))
             .foregroundStyle(foreground)
@@ -452,12 +456,16 @@ public struct PaperMenuButton<Content: View>: View {
                     LiquidGlassRimStroke(shape: shape, base: tokens.borderDefault)
                 case .ghost:
                     shape.fill(tokens.accentSoft.opacity(isHovering ? 0.26 : 0))
+                case .destructive:
+                    shape.fill(tokens.dangerFill)
+                    shape.fill(tokens.dangerForeground.opacity(isHovering ? 0.08 : 0))
+                    LiquidGlassRimStroke(shape: shape, base: Color.black.opacity(0.14), highlightOpacity: 0.24)
                 }
             }
             .contentShape(shape)
             .shadow(
                 color: prominence == .ghost || !isEnabled ? .clear : tokens.shadow.opacity(0.5),
-                radius: prominence == .primary ? size.primaryShadowRadius : 4,
+                radius: (prominence == .primary || prominence == .destructive) ? size.primaryShadowRadius : 4,
                 x: 0,
                 y: 2
             )
@@ -491,6 +499,8 @@ public struct PaperMenuButton<Content: View>: View {
             return tokens.textPrimary
         case .ghost:
             return tokens.textSecondary
+        case .destructive:
+            return tokens.dangerForeground
         }
     }
 }
@@ -500,32 +510,33 @@ public struct PaperMenuButton<Content: View>: View {
 private struct DestructiveConfirmModifier: ViewModifier {
     let title: String
     let message: String
+    let systemImage: String?
     @Binding var isPresented: Bool
     let confirmTitle: String
     let cancelTitle: String
     let onConfirm: () -> Void
 
     func body(content: Content) -> some View {
-        content.confirmationDialog(
+        content.paperDialog(
             title,
+            message: message,
+            tone: .destructive,
+            systemImage: systemImage,
             isPresented: $isPresented,
-            titleVisibility: .visible
-        ) {
-            Button(confirmTitle, role: .destructive) {
-                onConfirm()
-            }
-            Button(cancelTitle, role: .cancel) {}
-        } message: {
-            Text(message)
-        }
+            actions: [
+                PaperDialogAction(id: "cancel", title: cancelTitle, role: .cancel) {},
+                PaperDialogAction(id: "confirm", title: confirmTitle, role: .destructive, action: onConfirm)
+            ]
+        )
     }
 }
 
 public extension View {
-    /// 统一的危险操作二次确认。所有删除类操作都应走这里，不要各页自己写 alert / confirmationDialog。
+    /// 统一的危险操作二次确认（基于统一单色液态玻璃弹窗 `PaperDialog`，替代系统原生 alert / confirmationDialog）。
     func destructiveConfirm(
         _ title: String,
         message: String,
+        systemImage: String? = nil,
         isPresented: Binding<Bool>,
         confirmTitle: String = "删除",
         cancelTitle: String = "取消",
@@ -534,6 +545,7 @@ public extension View {
         modifier(DestructiveConfirmModifier(
             title: title,
             message: message,
+            systemImage: systemImage,
             isPresented: isPresented,
             confirmTitle: confirmTitle,
             cancelTitle: cancelTitle,

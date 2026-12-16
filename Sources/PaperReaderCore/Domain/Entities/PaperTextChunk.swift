@@ -10,9 +10,9 @@ public enum PaperTextSourceKind: String, Codable, CaseIterable, Sendable {
 
     public var isIndexable: Bool {
         switch self {
-        case .paperPDF, .supplementaryPDF, .markdown, .plainText:
+        case .paperPDF, .supplementaryPDF, .markdown, .plainText, .ocr:
             return true
-        case .ocr, .unsupported:
+        case .unsupported:
             return false
         }
     }
@@ -22,6 +22,7 @@ public enum PaperTextSourceKind: String, Codable, CaseIterable, Sendable {
         if attachment.fileType == .pdf || extensionName == "pdf" {
             return attachment.role == .paper ? .paperPDF : .supplementaryPDF
         }
+        if attachment.previewKind == .image { return .ocr }
         switch extensionName {
         case "md", "markdown":
             return .markdown

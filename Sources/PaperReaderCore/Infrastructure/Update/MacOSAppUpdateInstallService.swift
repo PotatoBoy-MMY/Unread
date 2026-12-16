@@ -539,39 +539,137 @@ public final class MacOSAppUpdateInstallService: AppUpdateInstallService, @unche
 
     private func runProcess(executablePath: String, arguments: [String]) async throws -> String {
         try Task.checkCancellation()
-        return try await withCheckedThrowingContinuation { continuation in
-            DispatchQueue.global(qos: .userInitiated).async {
-                let process = Process()
-                process.executableURL = URL(fileURLWithPath: executablePath)
-                process.arguments = arguments
+        let process = Process()
+        process.executableURL = URL(fileURLWithPath: executablePath)
+        process.arguments = arguments
 
-                let outputPipe = Pipe()
-                let errorPipe = Pipe()
-                process.standardOutput = outputPipe
-                process.standardError = errorPipe
-                process.standardInput = FileHandle.nullDevice
+        let outputPipe = Pipe()
+        let errorPipe = Pipe()
+        process.standardOutput = outputPipe
+        process.standardError = errorPipe
+        process.standardInput = FileHandle.nullDevice
 
-                do {
-                    try process.run()
-                } catch {
-                    continuation.resume(throwing: AppUpdateError.extractionFailed("执行系统工具失败：\(error.localizedDescription)"))
+        final class ContinuationState: @unchecked Sendable {
+            private let lock = NSLock()
+            private var resumed = false
+            private var cancelled = false
+
+            func markCancelled() -> Bool {
+                lock.lock()
+                defer { lock.unlock() }
+                cancelled = true
+                return !resumed
+            }
+
+            func finish(
+                continuation: CheckedContinuation<String, Error>,
+                result: Result<String, Error>
+            ) {
+                lock.lock()
+                guard !resumed else {
+                    lock.unlock()
                     return
                 }
+                resumed = true
+                let wasCancelled = cancelled
+                lock.unlock()
 
-                let outputData = outputPipe.fileHandleForReading.readDataToEndOfFile()
-                let errorData = errorPipe.fileHandleForReading.readDataToEndOfFile()
-                process.waitUntilExit()
-
-                let output = String(data: outputData, encoding: .utf8) ?? ""
-                let errorOutput = String(data: errorData, encoding: .utf8) ?? ""
-                if process.terminationStatus == 0 {
-                    continuation.resume(returning: output)
-                } else {
-                    let detail = errorOutput.trimmingCharacters(in: .whitespacesAndNewlines)
-                    let fallback = output.trimmingCharacters(in: .whitespacesAndNewlines)
-                    let message = !detail.isEmpty ? detail : (!fallback.isEmpty ? fallback : "退出码 \(process.terminationStatus)")
-                    continuation.resume(throwing: AppUpdateError.extractionFailed(message))
+                if wasCancelled {
+                    continuation.resume(throwing: CancellationError())
+                    return
                 }
+                switch result {
+                case .success(let value):
+                    continuation.resume(returning: value)
+                case .failure(let error):
+                    continuation.resume(throwing: error)
+                }
+            }
+        }
+
+        final class DataBox: @unchecked Sendable {
+            private let lock = NSLock()
+            private var value = Data()
+
+            func set(_ data: Data) {
+                lock.lock()
+                value = data
+                lock.unlock()
+            }
+
+            func get() -> Data {
+                lock.lock()
+                defer { lock.unlock() }
+                return value
+            }
+        }
+
+        let state = ContinuationState()
+
+        return try await withTaskCancellationHandler {
+            try await withCheckedThrowingContinuation { continuation in
+                DispatchQueue.global(qos: .userInitiated).async {
+                    let readGroup = DispatchGroup()
+                    let outputBox = DataBox()
+                    let errorBox = DataBox()
+
+                    readGroup.enter()
+                    DispatchQueue.global(qos: .utility).async {
+                        outputBox.set(outputPipe.fileHandleForReading.readDataToEndOfFile())
+                        readGroup.leave()
+                    }
+
+                    readGroup.enter()
+                    DispatchQueue.global(qos: .utility).async {
+                        errorBox.set(errorPipe.fileHandleForReading.readDataToEndOfFile())
+                        readGroup.leave()
+                    }
+
+                    do {
+                        try process.run()
+                    } catch {
+                        try? outputPipe.fileHandleForWriting.close()
+                        try? errorPipe.fileHandleForWriting.close()
+                        state.finish(
+                            continuation: continuation,
+                            result: .failure(AppUpdateError.extractionFailed("执行系统工具失败：\(error.localizedDescription)"))
+                        )
+                        return
+                    }
+
+                    if Task.isCancelled {
+                        _ = state.markCancelled()
+                        if process.isRunning {
+                            process.terminate()
+                        }
+                    }
+
+                    process.waitUntilExit()
+                    readGroup.wait()
+
+                    let finalOut = outputBox.get()
+                    let finalErr = errorBox.get()
+
+                    if Task.isCancelled || process.terminationReason == .uncaughtSignal {
+                        state.finish(continuation: continuation, result: .failure(CancellationError()))
+                        return
+                    }
+
+                    let output = String(data: finalOut, encoding: .utf8) ?? ""
+                    let errorOutput = String(data: finalErr, encoding: .utf8) ?? ""
+                    if process.terminationStatus == 0 {
+                        state.finish(continuation: continuation, result: .success(output))
+                    } else {
+                        let detail = errorOutput.trimmingCharacters(in: .whitespacesAndNewlines)
+                        let fallback = output.trimmingCharacters(in: .whitespacesAndNewlines)
+                        let message = !detail.isEmpty ? detail : (!fallback.isEmpty ? fallback : "退出码 \(process.terminationStatus)")
+                        state.finish(continuation: continuation, result: .failure(AppUpdateError.extractionFailed(message)))
+                    }
+                }
+            }
+        } onCancel: {
+            if state.markCancelled(), process.isRunning {
+                process.terminate()
             }
         }
     }

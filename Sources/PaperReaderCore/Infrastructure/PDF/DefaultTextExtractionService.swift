@@ -39,9 +39,8 @@ public final class DefaultTextExtractionService: TextExtractionService, @uncheck
         case .ocr:
             return TextExtractionDescriptor(
                 sourceKind: sourceKind,
-                extractorVersion: "ocr-placeholder.v1",
-                isIndexable: false,
-                unsupportedReason: "OCR 索引接口已预留，当前版本尚未启用。"
+                extractorVersion: "vision-image.v1",
+                isIndexable: true
             )
         case .unsupported:
             return TextExtractionDescriptor(
@@ -68,36 +67,31 @@ public final class DefaultTextExtractionService: TextExtractionService, @uncheck
             return [PaperTextPage(pageIndex: 0, text: text)]
         case .markdown, .plainText:
             return [PaperTextPage(pageIndex: 0, text: try plainText(from: url))]
-        case .ocr, .unsupported:
+        case .ocr:
+            try Task.checkCancellation()
+            let data = try LocalFileStorageService.readAttachment(at: url, limit: 64 * 1024 * 1024)
+            let text = try VisionPDFOCRService.recognizeImage(data)
+            return [PaperTextPage(pageIndex: 0, text: text)]
+        case .unsupported:
             throw AppError.validation(descriptor.unsupportedReason ?? "当前文件类型不可索引。")
         }
     }
 
     private func plainText(from url: URL) throws -> String {
-        let fileSize = try plainTextFileSize(at: url)
-        guard fileSize <= maxPlainTextBytes else {
-            throw AppError.validation("文本附件超过当前索引大小上限。")
+        let data: Data
+        do {
+            data = try LocalFileStorageService.readAttachment(at: url, limit: maxPlainTextBytes)
+        } catch CocoaError.fileReadTooLarge {
+            throw AppError.validation("文本附件超过当前大小上限。")
         }
-
-        let handle = try FileHandle(forReadingFrom: url)
-        defer {
-            try? handle.close()
-        }
-        let data = try handle.read(upToCount: maxPlainTextBytes + 1) ?? Data()
-        guard data.count <= maxPlainTextBytes else {
-            throw AppError.validation("文本附件超过当前索引大小上限。")
-        }
-        for encoding in [String.Encoding.utf8, .unicode, .utf16LittleEndian, .utf16BigEndian] {
-            if let text = String(data: data, encoding: encoding) {
-                return text
-            }
+        if data.starts(with: [0xff, 0xfe]) || data.starts(with: [0xfe, 0xff]) {
+            if let text = String(data: data, encoding: .utf16) { return text }
+        } else if let text = String(data: data, encoding: .utf8), !text.contains("\0") {
+            return text.hasPrefix("\u{feff}") ? String(text.dropFirst()) : text
+        } else if data.contains(0), data.count.isMultiple(of: 2) {
+            let encoding: String.Encoding = data.first == 0 ? .utf16BigEndian : .utf16LittleEndian
+            if let text = String(data: data, encoding: encoding) { return text }
         }
         throw AppError.validation("文本附件编码不受支持。")
-    }
-
-    private func plainTextFileSize(at url: URL) throws -> Int {
-        let attributes = try FileManager.default.attributesOfItem(atPath: url.path)
-        let size = attributes[.size] as? NSNumber
-        return size?.intValue ?? 0
     }
 }

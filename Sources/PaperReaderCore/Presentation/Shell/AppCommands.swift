@@ -33,6 +33,9 @@ public enum AppMenuCommand: String, Sendable {
 }
 
 public extension Notification.Name {
+    static let paperReaderConfigureModel = Notification.Name("PaperReader.ConfigureModel")
+    static let paperReaderFocusLibrarySearch = Notification.Name("PaperReader.FocusLibrarySearch")
+
     /// 承载 `AppMenuCommand`，`userInfo["command"]` 为命令 rawValue。
     ///
     /// 只用于「壳层自己能处理」的命令（切换论文库 / 项目 / 设置）。
@@ -44,6 +47,21 @@ public extension Notification.Name {
 
     /// 研究项目增删改或成员论文变更后广播，通知项目页、论文库与保活阅读标签页同步状态。
     static let paperReaderProjectsDidChange = Notification.Name("PaperReader.ProjectsDidChange")
+
+    /// 本地技能（Skill）增删改后广播，通知保活中的对话面板刷新可用技能列表。
+    static let paperReaderSkillsDidChange = Notification.Name("PaperReader.SkillsDidChange")
+
+    /// 外接 MCP 服务配置或连接状态变化后广播，通知保活中的对话面板刷新工具状态。
+    static let paperReaderMCPServersDidChange = Notification.Name("PaperReader.MCPServersDidChange")
+
+    /// 论文库内容或文件夹归属发生外部变更（如浏览器扩展入库或移动）后广播，通知论文库视图即时刷新。
+    static let paperReaderLibraryDidChange = Notification.Name("PaperReader.LibraryDidChange")
+
+    /// 论文标题或题录信息更新后广播，`userInfo["paperID"]` 为论文 ID、`userInfo["title"]` 为最新标题。
+    static let paperReaderPaperMetadataDidChange = Notification.Name("PaperReader.PaperMetadataDidChange")
+
+    /// 论文附件列表变更或附属文件被删除后广播，`userInfo["paperID"]` 为论文 ID，可选 `userInfo["deletedAttachmentID"]`。
+    static let paperReaderAttachmentsDidChange = Notification.Name("PaperReader.AttachmentsDidChange")
 }
 
 /// 菜单命令发送入口。

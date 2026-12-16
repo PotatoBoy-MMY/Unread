@@ -2,11 +2,11 @@
 //  SendChatMessageUseCase.swift
 //  PaperReaderCore
 //
-//  作用：执行单轮/多工具轮对话发送与流式接收（含上下文构建、思考过程流式推送与持久化、消息记录与对话记忆更新）。
+//  作用：执行单轮/多工具轮对话发送与流式接收（含上下文构建、Agent 工具步骤追踪与推送、思考过程流式推送与持久化、记忆更新）。
 //  运行：由阅读页及项目页聊天编排调用。
-//  输入：ChatSession、当前消息列表、用户消息、页码、模型配置与开关选项。
-//  输出：流式 SendChatMessageStreamEvent 或完整回复 ChatMessage。
-//  注意事项：同时累积并持久化模型的 reasoningContent；支持工具调用循环与取消恢复。
+//  输入：ChatSession、当前消息列表、用户消息、页码、模型配置与工具开关选项。
+//  输出：流式 SendChatMessageStreamEvent 或完整回复 ChatMessage（附带 ChatContextTrace 与 toolSteps）。
+//  注意事项：同时累积并持久化模型的 reasoningContent；工具异常时透传脱敏错误而非吞错；支持工具轮次上限配置与取消恢复。
 //
 
 import Foundation
@@ -20,8 +20,10 @@ public enum SendChatMessageProgress: Equatable, Sendable {
 }
 
 public enum SendChatMessageStreamEvent: Equatable, Sendable {
+    case userMessageSaved(messageID: String)
     case progress(SendChatMessageProgress)
     case contextPrepared(ChatContextTrace)
+    case toolStepUpdated(AgentToolStep)
     case assistantStarted(ChatMessage)
     case assistantReasoningDelta(messageID: String, delta: String)
     case assistantDelta(messageID: String, delta: String)
@@ -30,23 +32,26 @@ public enum SendChatMessageStreamEvent: Equatable, Sendable {
 
 public struct SendChatMessageUseCase: Sendable {
     private enum ToolLoop {
-        static let maxRounds = 4
+        static let defaultMaxRounds = 6
+        static let defaultFallbackToolTokens = 4_096
         static let maxToolCallsPerRound = 4
         static let minimumTruncatedTokens = 48
         static let forcedFinalAnswerPrompt = """
-        本地检索工具调用轮次已用完。请不要继续调用任何工具；请只依据上方已有论文/项目上下文和工具结果，直接回答用户的问题。如果证据仍然不足，请明确说明缺少哪些信息，不要编造。
+        工具调用轮次已用完。请不要继续调用任何工具；请只依据上方已有论文/项目上下文和工具结果，直接回答用户的问题。如果证据仍然不足，请明确说明缺少哪些信息，不要编造。
         """
-        static let emptyForcedFinalAnswerFallback = "已停止继续检索，但模型没有基于现有上下文生成回答。请换个问法或缩小问题范围。"
+        static let emptyForcedFinalAnswerFallback = "已停止继续调用工具，但模型没有基于现有上下文生成回答。请换个问法或缩小问题范围。"
     }
 
     private struct ToolLoopCompletion: Sendable {
         let response: LLMResponse
         let traceEntries: [ContextCompositionEntry]
+        let toolSteps: [AgentToolStep]
     }
 
     private struct ToolRoundResult: Sendable {
         let messages: [LLMMessage]
         let traceEntries: [ContextCompositionEntry]
+        let toolSteps: [AgentToolStep]
         let remainingToolTokens: Int
     }
 
@@ -55,19 +60,22 @@ public struct SendChatMessageUseCase: Sendable {
     private let llmGateway: LLMGateway
     private let toolExecutor: LLMToolExecutor?
     private let chatMemoryUpdater: ChatMemoryUpdating?
+    private let maxToolRounds: Int
 
     public init(
         chatRepository: ChatRepository,
         contextBuilder: ContextBuilder,
         llmGateway: LLMGateway,
         toolExecutor: LLMToolExecutor? = nil,
-        chatMemoryUpdater: ChatMemoryUpdating? = nil
+        chatMemoryUpdater: ChatMemoryUpdating? = nil,
+        maxToolRounds: Int = 6
     ) {
         self.chatRepository = chatRepository
         self.contextBuilder = contextBuilder
         self.llmGateway = llmGateway
         self.toolExecutor = toolExecutor
         self.chatMemoryUpdater = chatMemoryUpdater
+        self.maxToolRounds = max(1, maxToolRounds)
     }
 
     public func execute(
@@ -171,10 +179,18 @@ public struct SendChatMessageUseCase: Sendable {
                 userAttachments: userMessage.attachments
             ),
             clientRequestIDBase: userMessage.id,
+            userText: userMessage.content,
             allowToolCalls: allowToolCalls
         )
         let response = completion.response
-        contextTrace = mergedTrace(base: contextTrace, toolEntries: completion.traceEntries)
+        if response.finishReason == "missing_api_configuration" {
+            throw AppError.validation("请先在设置中配置本地 API 与模型。")
+        }
+        contextTrace = mergedTrace(
+            base: contextTrace,
+            toolEntries: completion.traceEntries,
+            toolSteps: completion.toolSteps
+        )
         try Task.checkCancellation()
 
         let assistantMessage = ChatMessage(
@@ -209,9 +225,16 @@ public struct SendChatMessageUseCase: Sendable {
         thinkingEffort: LLMThinkingEffort = .defaultEffort,
         includeAutomaticContext: Bool = true,
         allowToolCalls: Bool = true,
+        replacingMessageIDs: [String]? = nil,
+        previouslyOfferedTools: Set<String> = [],
         onEvent: @Sendable @escaping (SendChatMessageStreamEvent) async -> Void
     ) async throws {
         try Task.checkCancellation()
+        guard userMessage.sessionID == session.id, userMessage.role == .user,
+              currentMessages.allSatisfy({ $0.sessionID == session.id }),
+              replacingMessageIDs?.isEmpty != true else {
+            throw AppError.validation("消息与当前会话不匹配。")
+        }
         var configuredSession = session
         configuredSession.modelProfileID = modelProfileID
         configuredSession.thinkingEnabled = thinkingEnabled
@@ -223,8 +246,28 @@ public struct SendChatMessageUseCase: Sendable {
             thinkingEffort: thinkingEffort,
             selectedSkillID: configuredSession.selectedSkillID
         )
-        try await chatRepository.appendMessage(userMessage)
+        try Task.checkCancellation()
+        // 在写入问题前核对工具，服务断开时输入框仍可编辑原草稿。
+        let toolContext = LLMToolExecutionContext(
+            session: configuredSession,
+            currentPage: currentPage,
+            currentAttachmentID: currentAttachmentID,
+            projectID: projectID ?? configuredSession.projectID,
+            contextRefs: userMessage.contextRefs,
+            userAttachments: userMessage.attachments
+        )
+        let available = allowToolCalls ? (await toolExecutor?.getTools(for: toolContext) ?? []) : []
+        let tools = try ChatMention.tools(
+            for: userMessage.content, available: available,
+            previouslyOffered: previouslyOfferedTools, enabled: allowToolCalls
+        )
 
+        try Task.checkCancellation()
+        if replacingMessageIDs == nil {
+            try await chatRepository.appendMessage(userMessage)
+            await onEvent(.userMessageSaved(messageID: userMessage.id))
+        }
+        try Task.checkCancellation()
         await onEvent(.progress(.preparingContext))
         let context = try await contextBuilder.buildContext(request: ContextBuildRequest(
             session: configuredSession,
@@ -235,7 +278,8 @@ public struct SendChatMessageUseCase: Sendable {
             currentAttachmentID: currentAttachmentID,
             projectID: projectID ?? configuredSession.projectID,
             modelProfile: nil,
-            automaticContextEnabled: includeAutomaticContext
+            automaticContextEnabled: includeAutomaticContext,
+            includeStoredSummaries: replacingMessageIDs == nil
         ))
         var contextTrace = context.composition.map(ChatContextTrace.init(composition:))
         if let contextTrace {
@@ -249,6 +293,7 @@ public struct SendChatMessageUseCase: Sendable {
         var accumulatedReasoning = ""
         var accumulatedContent = ""
         var latestResponse: LLMResponse?
+        var completedSteps: [AgentToolStep] = []
         let emptyAssistantFallback = "模型没有返回可显示内容，请重试或调整工具/模型设置。"
 
         func makeAssistantMessage(content: String, response: LLMResponse? = nil) -> ChatMessage {
@@ -278,23 +323,17 @@ public struct SendChatMessageUseCase: Sendable {
             guard accumulatedContent.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else {
                 return accumulatedContent
             }
+            guard replacingMessageIDs == nil else {
+                throw AppError.llm(emptyAssistantFallback)
+            }
             await startAssistantIfNeeded()
             try LLMProviderSafety.appendAssistantOutput(emptyAssistantFallback, to: &accumulatedContent)
             await onEvent(.assistantDelta(messageID: assistantID, delta: emptyAssistantFallback))
             return accumulatedContent
         }
 
-        let toolContext = LLMToolExecutionContext(
-            session: configuredSession,
-            currentPage: currentPage,
-            currentAttachmentID: currentAttachmentID,
-            projectID: projectID ?? configuredSession.projectID,
-            contextRefs: userMessage.contextRefs,
-            userAttachments: userMessage.attachments
-        )
-        let tools = allowToolCalls ? (await toolExecutor?.getTools() ?? [] ) : []
-
         await onEvent(.progress(.submittingToModel))
+        try Task.checkCancellation()
         let stream = try await llmGateway.stream(request: LLMGatewayRequest(
             modelProfileID: modelProfileID,
             thinkingEnabled: thinkingEnabled,
@@ -305,8 +344,9 @@ public struct SendChatMessageUseCase: Sendable {
         ))
         await onEvent(.progress(.thinking))
 
+        var streamFailure: Error?
         do {
-            for try await event in stream {
+            events: for try await event in stream {
                 try Task.checkCancellation()
                 switch event {
                 case .reasoningDelta(let delta):
@@ -327,6 +367,7 @@ public struct SendChatMessageUseCase: Sendable {
 
                 case .completed(let response):
                     latestResponse = response
+                    if response.finishReason == "missing_api_configuration" { break events }
                     if accumulatedReasoning.isEmpty, let responseReasoning = response.reasoningContent?.emptyAsNil {
                         await startAssistantIfNeeded()
                         accumulatedReasoning = responseReasoning
@@ -342,6 +383,7 @@ public struct SendChatMessageUseCase: Sendable {
                             context: context,
                             toolContext: toolContext,
                             initialResponse: response,
+                            requiresCompleteAnswer: replacingMessageIDs != nil,
                             initialVisibleContent: accumulatedContent,
                             tools: tools,
                             clientRequestIDBase: userMessage.id,
@@ -356,6 +398,10 @@ public struct SendChatMessageUseCase: Sendable {
                             },
                             onProgress: { progress in
                                 await onEvent(.progress(progress))
+                            },
+                            onToolStep: { step in
+                                if step.status != .running { completedSteps.append(step) }
+                                await onEvent(.toolStepUpdated(step))
                             },
                             onReasoningDelta: { delta in
                                 guard !delta.isEmpty else {
@@ -385,90 +431,70 @@ public struct SendChatMessageUseCase: Sendable {
                             }
                         )
                         let toolResponse = completion.response
-                        contextTrace = mergedTrace(base: contextTrace, toolEntries: completion.traceEntries)
-                        let persistedResponse: LLMResponse
-                        if toolResponse.content.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
-                            let fallbackContent = try await ensureVisibleAssistantContent()
-                            persistedResponse = responseWithContent(toolResponse, fallbackContent)
-                        } else {
-                            persistedResponse = toolResponse
-                        }
-                        latestResponse = persistedResponse
-                        let finalContent = try await ensureVisibleAssistantContent()
-                        let assistantMessage = makeAssistantMessage(content: finalContent, response: persistedResponse)
-                        try await chatRepository.appendMessage(assistantMessage)
-                        await onEvent(.assistantCompleted(assistantMessage))
-                        scheduleChatMemoryUpdate(
-                            session: configuredSession,
-                            messages: currentMessages + [userMessage, assistantMessage]
+                        contextTrace = mergedTrace(
+                            base: contextTrace,
+                            toolEntries: completion.traceEntries,
+                            toolSteps: completion.toolSteps
                         )
-                        return
-                    }
-                    if accumulatedContent.isEmpty, !response.content.isEmpty {
+                        latestResponse = toolResponse
+                    } else if accumulatedContent.isEmpty, !response.content.isEmpty {
                         await startAssistantIfNeeded()
-                        accumulatedContent = response.content
+                        try LLMProviderSafety.appendAssistantOutput(response.content, to: &accumulatedContent)
                         await onEvent(.assistantDelta(messageID: assistantID, delta: response.content))
                     }
-                    let finalContent = accumulatedContent.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
-                        ? try await ensureVisibleAssistantContent()
-                        : accumulatedContent
-                    let assistantMessage = makeAssistantMessage(content: finalContent, response: response)
-                    try await chatRepository.appendMessage(assistantMessage)
-                    await onEvent(.assistantCompleted(assistantMessage))
-                    scheduleChatMemoryUpdate(
-                        session: configuredSession,
-                        messages: currentMessages + [userMessage, assistantMessage]
-                    )
-                    return
+                    break events
                 }
             }
-        } catch is CancellationError {
-            if didStartAssistant && !accumulatedContent.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
-                let partialResponse = LLMResponse(
-                    content: accumulatedContent,
-                    finishReason: "cancelled",
-                    usage: latestResponse?.usage,
-                    providerMessageID: latestResponse?.providerMessageID,
-                    rawModel: latestResponse?.rawModel
-                )
-                let assistantMessage = makeAssistantMessage(content: accumulatedContent, response: partialResponse)
-                try await chatRepository.appendMessage(assistantMessage)
-                await onEvent(.assistantCompleted(assistantMessage))
-                scheduleChatMemoryUpdate(
-                    session: configuredSession,
-                    messages: currentMessages + [userMessage, assistantMessage]
-                )
-            }
-            return
+            // AsyncThrowingStream 在取消时也可能直接结束迭代。
+            try Task.checkCancellation()
         } catch {
-            if didStartAssistant && !accumulatedContent.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
-                let partialResponse = LLMResponse(
-                    content: accumulatedContent,
-                    finishReason: "stream_error",
-                    usage: latestResponse?.usage,
-                    providerMessageID: latestResponse?.providerMessageID,
-                    rawModel: latestResponse?.rawModel
-                )
-                let assistantMessage = makeAssistantMessage(content: accumulatedContent, response: partialResponse)
-                try? await chatRepository.appendMessage(assistantMessage)
-                await onEvent(.assistantCompleted(assistantMessage))
-            }
-            throw error
+            streamFailure = error
         }
 
-        if didStartAssistant && !accumulatedContent.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
-            let response = LLMResponse(content: accumulatedContent, finishReason: "stream_finished")
-            let assistantMessage = makeAssistantMessage(content: accumulatedContent, response: response)
-            try await chatRepository.appendMessage(assistantMessage)
-            await onEvent(.assistantCompleted(assistantMessage))
+        if latestResponse?.finishReason == "missing_api_configuration" {
+            throw AppError.validation("请先在设置中配置本地 API 与模型。")
+        }
+
+        // 生成失败时只保留普通发送的可见片段。写入失败不能再走一次部分回复写入。
+        let cancelled = Task.isCancelled || streamFailure is CancellationError
+            || (streamFailure as? URLError)?.code == .cancelled
+        if replacingMessageIDs != nil, !cancelled, let reason = latestResponse?.finishReason?.lowercased(),
+           ["length", "max_tokens", "incomplete", "cancelled", "failed", "error", "content_filter",
+            "stream_finished", "safety", "recitation", "forced_final_answer_empty"].contains(reason) {
+            throw AppError.llm("模型未返回完整回答，原对话已保留。")
+        }
+        if cancelled || streamFailure != nil || latestResponse == nil {
+            if replacingMessageIDs != nil || accumulatedContent.emptyAsNil == nil {
+                if cancelled { return }
+                if let streamFailure { throw streamFailure }
+                throw AppError.llm("模型连接中断，未返回完整回答，请重试。")
+            }
+            if contextTrace?.toolSteps.isEmpty != false, !completedSteps.isEmpty {
+                contextTrace = mergedTrace(base: contextTrace, toolEntries: [], toolSteps: completedSteps)
+            }
+            if !cancelled, streamFailure == nil {
+                streamFailure = AppError.llm("模型连接中断，已保留部分回答。")
+            }
+        }
+
+        let finalContent = try await ensureVisibleAssistantContent()
+        let assistant = makeAssistantMessage(content: finalContent, response: latestResponse)
+        if let replacingMessageIDs {
+            try Task.checkCancellation()
+            try await chatRepository.replaceTurn(
+                expectedSuffix: replacingMessageIDs, user: userMessage, assistant: assistant
+            )
+        } else {
+            try await chatRepository.appendMessage(assistant)
+        }
+        await onEvent(.assistantCompleted(assistant))
+        if !cancelled, let streamFailure { throw streamFailure }
+        if !cancelled {
             scheduleChatMemoryUpdate(
                 session: configuredSession,
-                messages: currentMessages + [userMessage, assistantMessage]
+                messages: currentMessages + [userMessage, assistant]
             )
-            return
         }
-
-        throw AppError.llm("模型连接中断，未返回有效内容，请重试。")
     }
 
     private func streamWithToolLoop(
@@ -478,12 +504,14 @@ public struct SendChatMessageUseCase: Sendable {
         context: LLMContext,
         toolContext: LLMToolExecutionContext,
         initialResponse: LLMResponse,
+        requiresCompleteAnswer: Bool,
         initialVisibleContent: String,
         tools: [LLMTool],
         clientRequestIDBase: String,
         startAssistantIfNeeded: () async -> Void,
         onNewModelRound: () -> Void,
         onProgress: (SendChatMessageProgress) async -> Void,
+        onToolStep: (AgentToolStep) async -> Void,
         onReasoningDelta: (String) async -> Void,
         onDelta: (String) async throws -> Void
     ) async throws -> ToolLoopCompletion {
@@ -491,8 +519,9 @@ public struct SendChatMessageUseCase: Sendable {
         var latestResponse = initialResponse
         var pendingResponse: LLMResponse? = initialResponse
         var visibleContent = initialVisibleContent
-        var remainingToolTokens = context.composition?.budget.tokenLimit(for: .toolResult) ?? 1_024
+        var remainingToolTokens = context.composition?.budget.tokenLimit(for: .toolResult) ?? ToolLoop.defaultFallbackToolTokens
         var toolTraceEntries: [ContextCompositionEntry] = []
+        var toolSteps: [AgentToolStep] = []
 
         func emit(_ delta: String) async throws {
             guard !delta.isEmpty else {
@@ -503,7 +532,7 @@ public struct SendChatMessageUseCase: Sendable {
             try await onDelta(delta)
         }
 
-        for roundIndex in 0..<ToolLoop.maxRounds {
+        for roundIndex in 0..<maxToolRounds {
             try Task.checkCancellation()
             let response: LLMResponse
             if let pendingResponse {
@@ -514,6 +543,7 @@ public struct SendChatMessageUseCase: Sendable {
             } else {
                 onNewModelRound()
                 await onProgress(.submittingToModel)
+                try Task.checkCancellation()
                 let stream = try await llmGateway.stream(request: LLMGatewayRequest(
                     modelProfileID: modelProfileID,
                     thinkingEnabled: thinkingEnabled,
@@ -541,14 +571,16 @@ public struct SendChatMessageUseCase: Sendable {
                         completedResponse = completed
                     }
                 }
+                try Task.checkCancellation()
                 guard let completedResponse else {
-                    guard !roundContent.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else {
+                    guard !requiresCompleteAnswer, !roundContent.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else {
                         throw AppError.llm("模型连接中断，未返回有效内容，请重试。")
                     }
                     let response = LLMResponse(content: roundContent, finishReason: "stream_finished")
                     return ToolLoopCompletion(
                         response: responseWithContent(response, visibleContent),
-                        traceEntries: toolTraceEntries
+                        traceEntries: toolTraceEntries,
+                        toolSteps: toolSteps
                     )
                 }
                 if !roundReceivedReasoning, let completedReasoning = completedResponse.reasoningContent?.emptyAsNil {
@@ -556,6 +588,9 @@ public struct SendChatMessageUseCase: Sendable {
                 }
 
                 let content = completedResponse.content.isEmpty ? roundContent : completedResponse.content
+                if requiresCompleteAnswer, completedResponse.toolCalls.isEmpty, content.emptyAsNil == nil {
+                    throw AppError.llm("模型未返回回答，原对话已保留。")
+                }
                 response = responseWithContent(completedResponse, content)
                 if roundContent.isEmpty, !content.isEmpty {
                     try await emit(content)
@@ -567,25 +602,30 @@ public struct SendChatMessageUseCase: Sendable {
             guard !response.toolCalls.isEmpty else {
                 return ToolLoopCompletion(
                     response: responseWithContent(response, visibleContent.isEmpty ? response.content : visibleContent),
-                    traceEntries: toolTraceEntries
+                    traceEntries: toolTraceEntries,
+                    toolSteps: toolSteps
                 )
             }
 
             await onProgress(.readingContext)
             let round = try await executeToolRound(
                 response: response,
+                allowedTools: tools,
                 messages: messages,
                 toolContext: toolContext,
-                remainingToolTokens: remainingToolTokens
+                remainingToolTokens: remainingToolTokens,
+                onToolStep: onToolStep
             )
             messages = round.messages
             toolTraceEntries.append(contentsOf: round.traceEntries)
+            toolSteps.append(contentsOf: round.toolSteps)
             remainingToolTokens = round.remainingToolTokens
             await onProgress(.organizingAnswer)
         }
 
         onNewModelRound()
         await onProgress(.submittingToModel)
+        try Task.checkCancellation()
         let stream = try await llmGateway.stream(request: LLMGatewayRequest(
             modelProfileID: modelProfileID,
             thinkingEnabled: thinkingEnabled,
@@ -617,6 +657,7 @@ public struct SendChatMessageUseCase: Sendable {
             }
         }
 
+        try Task.checkCancellation()
         if let finalResponse {
             if !finalReceivedReasoning, let completedReasoning = finalResponse.reasoningContent?.emptyAsNil {
                 await onReasoningDelta(completedReasoning)
@@ -631,7 +672,8 @@ public struct SendChatMessageUseCase: Sendable {
                         finalResponse,
                         visibleContent.isEmpty ? responseContent : visibleContent
                     ),
-                    traceEntries: toolTraceEntries
+                    traceEntries: toolTraceEntries,
+                    toolSteps: toolSteps
                 )
             }
         } else if finalContent.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty,
@@ -639,6 +681,9 @@ public struct SendChatMessageUseCase: Sendable {
             throw AppError.llm("模型连接中断，未返回有效内容，请重试。")
         }
 
+        if requiresCompleteAnswer {
+            throw AppError.llm("模型未返回完整回答，原对话已保留。")
+        }
         if visibleContent.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
             try await emit(ToolLoop.emptyForcedFinalAnswerFallback)
         }
@@ -651,7 +696,7 @@ public struct SendChatMessageUseCase: Sendable {
             reasoningContent: finalResponse?.reasoningContent ?? latestResponse.reasoningContent,
             providerPayloads: finalResponse?.providerPayloads ?? latestResponse.providerPayloads
         )
-        return ToolLoopCompletion(response: response, traceEntries: toolTraceEntries)
+        return ToolLoopCompletion(response: response, traceEntries: toolTraceEntries, toolSteps: toolSteps)
     }
 
     private func completeWithToolLoop(
@@ -662,6 +707,7 @@ public struct SendChatMessageUseCase: Sendable {
         toolContext: LLMToolExecutionContext,
         initialResponse: LLMResponse? = nil,
         clientRequestIDBase: String? = nil,
+        userText: String,
         allowToolCalls: Bool
     ) async throws -> ToolLoopCompletion {
         guard allowToolCalls, let toolExecutor else {
@@ -672,9 +718,10 @@ public struct SendChatMessageUseCase: Sendable {
                 context: context,
                 clientRequestID: clientRequestIDBase.map { "\($0)-complete" }
             ))
-            return ToolLoopCompletion(response: response, traceEntries: [])
+            return ToolLoopCompletion(response: response, traceEntries: [], toolSteps: [])
         }
-        let executorTools = await toolExecutor.getTools()
+        let available = await toolExecutor.getTools(for: toolContext)
+        let executorTools = try ChatMention.tools(for: userText, available: available)
         guard !executorTools.isEmpty else {
             let response = try await llmGateway.complete(request: LLMGatewayRequest(
                 modelProfileID: modelProfileID,
@@ -683,15 +730,16 @@ public struct SendChatMessageUseCase: Sendable {
                 context: context,
                 clientRequestID: clientRequestIDBase.map { "\($0)-complete" }
             ))
-            return ToolLoopCompletion(response: response, traceEntries: [])
+            return ToolLoopCompletion(response: response, traceEntries: [], toolSteps: [])
         }
 
         var messages = context.messages
         var latestResponse: LLMResponse?
         var pendingInitialResponse = initialResponse
-        var remainingToolTokens = context.composition?.budget.tokenLimit(for: .toolResult) ?? 1_024
+        var remainingToolTokens = context.composition?.budget.tokenLimit(for: .toolResult) ?? ToolLoop.defaultFallbackToolTokens
         var toolTraceEntries: [ContextCompositionEntry] = []
-        for roundIndex in 0..<ToolLoop.maxRounds {
+        var toolSteps: [AgentToolStep] = []
+        for roundIndex in 0..<maxToolRounds {
             try Task.checkCancellation()
             let response: LLMResponse
             if let pendingInitialResponse {
@@ -709,17 +757,20 @@ public struct SendChatMessageUseCase: Sendable {
             pendingInitialResponse = nil
             latestResponse = response
             guard !response.toolCalls.isEmpty else {
-                return ToolLoopCompletion(response: response, traceEntries: toolTraceEntries)
+                return ToolLoopCompletion(response: response, traceEntries: toolTraceEntries, toolSteps: toolSteps)
             }
 
             let round = try await executeToolRound(
                 response: response,
+                allowedTools: executorTools,
                 messages: messages,
                 toolContext: toolContext,
-                remainingToolTokens: remainingToolTokens
+                remainingToolTokens: remainingToolTokens,
+                onToolStep: { _ in }
             )
             messages = round.messages
             toolTraceEntries.append(contentsOf: round.traceEntries)
+            toolSteps.append(contentsOf: round.toolSteps)
             remainingToolTokens = round.remainingToolTokens
         }
 
@@ -739,7 +790,8 @@ public struct SendChatMessageUseCase: Sendable {
             ToolLoop.emptyForcedFinalAnswerFallback
         return ToolLoopCompletion(
             response: responseWithContent(finalResponse, content),
-            traceEntries: toolTraceEntries
+            traceEntries: toolTraceEntries,
+            toolSteps: toolSteps
         )
     }
 
@@ -754,17 +806,20 @@ public struct SendChatMessageUseCase: Sendable {
 
     private func executeToolRound(
         response: LLMResponse,
+        allowedTools: [LLMTool],
         messages: [LLMMessage],
         toolContext: LLMToolExecutionContext,
-        remainingToolTokens: Int
+        remainingToolTokens: Int,
+        onToolStep: (AgentToolStep) async -> Void
     ) async throws -> ToolRoundResult {
         guard let toolExecutor else {
-            return ToolRoundResult(messages: messages, traceEntries: [], remainingToolTokens: remainingToolTokens)
+            return ToolRoundResult(messages: messages, traceEntries: [], toolSteps: [], remainingToolTokens: remainingToolTokens)
         }
 
         var messages = messages
         var remainingToolTokens = remainingToolTokens
         var toolTraceEntries: [ContextCompositionEntry] = []
+        var toolSteps: [AgentToolStep] = []
         messages.append(LLMMessage(
             role: .assistant,
             content: response.content,
@@ -775,12 +830,33 @@ public struct SendChatMessageUseCase: Sendable {
 
         for (index, toolCall) in response.toolCalls.enumerated() {
             try Task.checkCancellation()
+            let argsSummary = AgentToolStep.summarizeArguments(toolCall.arguments)
+            let isExternal = !AgentToolStep.isBuiltInToolName(toolCall.name)
+            let runningStep = AgentToolStep(
+                id: toolCall.id,
+                toolCallID: toolCall.id,
+                toolName: toolCall.name,
+                argumentsSummary: argsSummary,
+                status: .running,
+                isExternalMCP: isExternal
+            )
+            await onToolStep(runningStep)
+            try Task.checkCancellation()
+
+            let startedAt = Date()
             let result: LLMToolResult
-            if index >= ToolLoop.maxToolCallsPerRound {
+            if !allowedTools.contains(where: { $0.name == toolCall.name }) {
                 result = LLMToolResult(
                     toolCallID: toolCall.id,
                     toolName: toolCall.name,
-                    content: #"{"schemaVersion":"paper-reader.tool.v1","error":"Too many tool calls in one round."}"#,
+                    content: encodeToolError(tool: toolCall.name, error: "本轮未启用该工具。"),
+                    isError: true
+                )
+            } else if index >= ToolLoop.maxToolCallsPerRound {
+                result = LLMToolResult(
+                    toolCallID: toolCall.id,
+                    toolName: toolCall.name,
+                    content: encodeToolError(tool: toolCall.name, error: "Too many tool calls in one round."),
                     isError: true
                 )
             } else {
@@ -789,16 +865,29 @@ public struct SendChatMessageUseCase: Sendable {
                 } catch is CancellationError {
                     throw CancellationError()
                 } catch {
+                    let sanitized = LLMProviderSafety.sanitizedProviderMessage(error.localizedDescription)
                     result = LLMToolResult(
                         toolCallID: toolCall.id,
                         toolName: toolCall.name,
-                        content: #"{"schemaVersion":"paper-reader.tool.v1","error":"Tool execution failed."}"#,
+                        content: encodeToolError(tool: toolCall.name, error: sanitized),
                         isError: true
                     )
                 }
             }
+            let elapsedMs = max(0, Int((Date().timeIntervalSince(startedAt) * 1_000).rounded()))
             let budgeted = budgetedToolResult(result, remainingToolTokens: remainingToolTokens)
             remainingToolTokens = max(0, remainingToolTokens - budgeted.usedTokens)
+
+            let finishedStep = makeFinishedToolStep(
+                toolCall: toolCall,
+                argsSummary: argsSummary,
+                isExternal: isExternal,
+                result: budgeted.result,
+                durationMs: elapsedMs
+            )
+            toolSteps.append(finishedStep)
+            await onToolStep(finishedStep)
+
             toolTraceEntries.append(contentsOf: traceEntries(
                 for: budgeted.result,
                 rawResult: result,
@@ -817,8 +906,91 @@ public struct SendChatMessageUseCase: Sendable {
         return ToolRoundResult(
             messages: messages,
             traceEntries: toolTraceEntries,
+            toolSteps: toolSteps,
             remainingToolTokens: remainingToolTokens
         )
+    }
+
+    private func encodeToolError(tool: String, error: String) -> String {
+        let payload: [String: LLMJSONValue] = [
+            "schemaVersion": .string("paper-reader.tool.v1"),
+            "tool": .string(tool),
+            "error": .string(error)
+        ]
+        return LLMJSONValue.object(payload).jsonString
+    }
+
+    private func makeFinishedToolStep(
+        toolCall: LLMToolCall,
+        argsSummary: String,
+        isExternal: Bool,
+        result: LLMToolResult,
+        durationMs: Int
+    ) -> AgentToolStep {
+        let extractedError = extractErrorString(from: result.content)
+        let isFailure = result.isError || extractedError != nil
+        let preview = isFailure ? nil : makeResultPreview(toolName: toolCall.name, rawContent: result.content)
+        return AgentToolStep(
+            id: toolCall.id,
+            toolCallID: toolCall.id,
+            toolName: toolCall.name,
+            argumentsSummary: argsSummary,
+            status: isFailure ? .failed : .succeeded,
+            resultPreview: preview,
+            errorMessage: isFailure ? (extractedError ?? String(result.content.prefix(240))) : nil,
+            durationMilliseconds: durationMs,
+            isExternalMCP: isExternal
+        )
+    }
+
+    private func extractErrorString(from content: String) -> String? {
+        guard let data = content.data(using: .utf8),
+              let json = try? JSONDecoder().decode(LLMJSONValue.self, from: data),
+              let obj = json.objectValue,
+              let err = obj["error"]?.stringValue?.trimmingCharacters(in: .whitespacesAndNewlines),
+              !err.isEmpty else {
+            return nil
+        }
+        return err
+    }
+
+    private func makeResultPreview(toolName: String, rawContent: String) -> String? {
+        guard let data = rawContent.data(using: .utf8),
+              let json = try? JSONDecoder().decode(LLMJSONValue.self, from: data),
+              let obj = json.objectValue else {
+            let trimmed = rawContent.trimmingCharacters(in: .whitespacesAndNewlines)
+            return trimmed.isEmpty ? nil : String(trimmed.prefix(160))
+        }
+        switch toolName {
+        case "search_paper_text":
+            let count = obj["results"]?.arrayValue?.count ?? 0
+            return "命中 \(count) 个片段"
+        case "read_paper_pages":
+            let start = obj["startPage"]?.intValue ?? 1
+            let end = obj["endPage"]?.intValue ?? start
+            return start == end ? "已读取第 \(start) 页" : "已读取第 \(start)-\(end) 页"
+        case "get_paper_outline":
+            let secCount = obj["sections"]?.arrayValue?.count ?? 0
+            return "获取 \(secCount) 个章节条目"
+        case "get_paper_notes_and_annotations":
+            let annCount = obj["annotations"]?.arrayValue?.count ?? 0
+            let noteCount = obj["notes"]?.arrayValue?.count ?? 0
+            return "读取 \(annCount) 条标注、\(noteCount) 篇笔记"
+        case "search_library_papers":
+            let paperCount = obj["papers"]?.arrayValue?.count ?? 0
+            return "找到 \(paperCount) 篇相关论文"
+        case "get_project_outline":
+            let paperCount = obj["papers"]?.arrayValue?.count ?? 0
+            return "读取项目下 \(paperCount) 篇论文"
+        case "analyze_current_visual":
+            if let text = obj["result"]?.stringValue?.trimmingCharacters(in: .whitespacesAndNewlines), !text.isEmpty {
+                return String(text.prefix(160))
+            }
+            return "视觉分析完成"
+        default:
+            let trimmed = rawContent.trimmingCharacters(in: .whitespacesAndNewlines)
+            return trimmed.isEmpty ? "执行成功" : String(trimmed.prefix(160))
+        }
     }
 
     private func responseWithContent(_ response: LLMResponse, _ content: String) -> LLMResponse {
@@ -975,6 +1147,29 @@ public struct SendChatMessageUseCase: Sendable {
             }
         }
 
+        if let readPayload = try? JSONDecoder().decode(ReadPagesTracePayload.self, from: Data(rawResult.content.utf8)),
+           readPayload.tool == "read_paper_pages" {
+            let pageText = readPayload.startPage == readPayload.endPage
+                ? "第 \(readPayload.startPage) 页"
+                : "第 \(readPayload.startPage)-\(readPayload.endPage) 页"
+            return [
+                ContextCompositionEntry(
+                    sourceID: "tool:\(result.toolCallID)",
+                    sourceType: .toolResult,
+                    title: "精读页面：\(readPayload.paperTitle)，\(pageText)",
+                    paperID: readPayload.paperID,
+                    attachmentID: readPayload.attachmentID,
+                    paperTitle: readPayload.paperTitle,
+                    pageStart: readPayload.pageStart,
+                    pageEnd: readPayload.pageEnd,
+                    decision: usedTokens > 0 ? .included : .dropped,
+                    reason: "returned by \(result.toolName) within global tool budget",
+                    originalTokens: originalTokens,
+                    usedTokens: usedTokens
+                )
+            ]
+        }
+
         return [
             ContextCompositionEntry(
                 sourceID: "tool:\(result.toolCallID)",
@@ -988,8 +1183,12 @@ public struct SendChatMessageUseCase: Sendable {
         ]
     }
 
-    private func mergedTrace(base: ChatContextTrace?, toolEntries: [ContextCompositionEntry]) -> ChatContextTrace? {
-        guard !toolEntries.isEmpty else {
+    private func mergedTrace(
+        base: ChatContextTrace?,
+        toolEntries: [ContextCompositionEntry],
+        toolSteps: [AgentToolStep] = []
+    ) -> ChatContextTrace? {
+        guard !toolEntries.isEmpty || !toolSteps.isEmpty else {
             return base
         }
         let toolTraceEntries = toolEntries.map(ChatContextTraceEntry.init(entry:))
@@ -1000,7 +1199,8 @@ public struct SendChatMessageUseCase: Sendable {
                 inputTokenBudget: 0,
                 reservedResponseTokens: 0,
                 totalInputTokens: used,
-                entries: toolTraceEntries
+                entries: toolTraceEntries,
+                toolSteps: toolSteps
             )
         }
         let used = toolEntries.reduce(0) { $0 + $1.usedTokens }
@@ -1009,7 +1209,8 @@ public struct SendChatMessageUseCase: Sendable {
             inputTokenBudget: base.inputTokenBudget,
             reservedResponseTokens: base.reservedResponseTokens,
             totalInputTokens: base.totalInputTokens + used,
-            entries: base.entries + toolTraceEntries
+            entries: base.entries + toolTraceEntries,
+            toolSteps: base.toolSteps + toolSteps
         )
     }
 
@@ -1080,4 +1281,15 @@ private struct ToolSearchTraceResult: Codable {
     let pageEnd: Int
     let score: Double
     var text: String
+}
+
+private struct ReadPagesTracePayload: Codable {
+    let tool: String
+    let paperID: String
+    let paperTitle: String
+    let attachmentID: String?
+    let startPage: Int
+    let endPage: Int
+    let pageStart: Int
+    let pageEnd: Int
 }

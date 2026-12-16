@@ -56,6 +56,7 @@ public struct TranslationSettings: Equatable, Codable, Sendable {
     public var microsoftRegion: String?
     public var microsoftAPIKeyRef: String?
     public var llmProviderKind: LLMProviderKind
+    public var llmAPIProtocol: LLMAPIProtocol
     public var llmBaseURL: String?
     public var llmModelName: String
     public var llmAPIKeyRef: String?
@@ -77,7 +78,8 @@ public struct TranslationSettings: Equatable, Codable, Sendable {
         llmTemperature: Double? = 0.2,
         llmMaxTokens: Int? = 1200,
         glossary: [TranslationGlossaryEntry] = [],
-        enableOCRFallback: Bool = true
+        enableOCRFallback: Bool = true,
+        llmAPIProtocol: LLMAPIProtocol = .providerDefault
     ) {
         self.serviceKind = serviceKind
         self.targetLanguage = targetLanguage
@@ -85,6 +87,7 @@ public struct TranslationSettings: Equatable, Codable, Sendable {
         self.microsoftRegion = microsoftRegion
         self.microsoftAPIKeyRef = microsoftAPIKeyRef
         self.llmProviderKind = llmProviderKind
+        self.llmAPIProtocol = llmAPIProtocol
         self.llmBaseURL = llmBaseURL
         self.llmModelName = llmModelName
         self.llmAPIKeyRef = llmAPIKeyRef
@@ -92,6 +95,13 @@ public struct TranslationSettings: Equatable, Codable, Sendable {
         self.llmMaxTokens = llmMaxTokens
         self.glossary = glossary
         self.enableOCRFallback = enableOCRFallback
+    }
+
+    public var resolvedLLMAPIProtocol: LLMAPIProtocol {
+        if llmAPIProtocol == .providerDefault && llmProviderKind == .localOpenAI {
+            return .openAIChatCompletions
+        }
+        return llmAPIProtocol
     }
 
     public static let `default` = TranslationSettings()
@@ -104,6 +114,7 @@ public struct TranslationSettings: Equatable, Codable, Sendable {
         case microsoftRegion
         case microsoftAPIKeyRef
         case llmProviderKind
+        case llmAPIProtocol
         case llmBaseURL
         case llmModelName
         case llmAPIKeyRef
@@ -124,6 +135,11 @@ public struct TranslationSettings: Equatable, Codable, Sendable {
             llmProviderKind = try container.decodeIfPresent(LLMProviderKind.self, forKey: .llmProviderKind) ?? .openAI
         } catch {
             llmProviderKind = .openAI
+        }
+        do {
+            llmAPIProtocol = try container.decodeIfPresent(LLMAPIProtocol.self, forKey: .llmAPIProtocol) ?? .providerDefault
+        } catch {
+            llmAPIProtocol = .providerDefault
         }
         llmBaseURL = try container.decodeIfPresent(String.self, forKey: .llmBaseURL)
         llmModelName = try container.decodeIfPresent(String.self, forKey: .llmModelName) ?? ""

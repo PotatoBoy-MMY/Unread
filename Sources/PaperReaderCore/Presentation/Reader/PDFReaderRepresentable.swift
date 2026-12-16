@@ -27,6 +27,7 @@ struct PDFReaderRepresentable: NSViewRepresentable {
     var searchNavigationToken: Int = 0
     var searchDirection: Int = 1
     var isImmersiveMode: Bool = false
+    var snapshotScopeID: String? = nil
     var onOutlineLoaded: ([PDFOutlineItem]) -> Void = { _ in }
     var onSearchMatchStateChanged: (Int, Int) -> Void = { _, _ in }
     var onAnnotationClicked: (String, CGRect) -> Void = { _, _ in }
@@ -45,8 +46,8 @@ struct PDFReaderRepresentable: NSViewRepresentable {
         pdfView.displayMode = .singlePageContinuous
         pdfView.displayDirection = .vertical
         pdfView.backgroundColor = .textBackgroundColor
-        pdfView.onZoomScaleChanged = { zoomScale in
-            context.coordinator.zoomScaleChanged(zoomScale)
+        pdfView.onZoomScaleChanged = { [weak coordinator = context.coordinator] zoomScale in
+            coordinator?.zoomScaleChanged(zoomScale)
         }
         pdfView.onPointerSelectionBegan = { [weak coordinator = context.coordinator] in
             coordinator?.pointerSelectionBegan() ?? 0
@@ -83,6 +84,9 @@ struct PDFReaderRepresentable: NSViewRepresentable {
             }
         }
         context.coordinator.pdfView = pdfView
+        if let snapshotScopeID {
+            pdfView.setAccessibilityIdentifier(snapshotScopeID)
+        }
         pdfView.setImmersiveMode(isImmersiveMode)
 
         NotificationCenter.default.addObserver(
@@ -104,27 +108,30 @@ struct PDFReaderRepresentable: NSViewRepresentable {
     func updateNSView(_ pdfView: PDFView, context: Context) {
         context.coordinator.parent = self
         context.coordinator.pdfView = pdfView
+        if let snapshotScopeID {
+            if pdfView.accessibilityIdentifier() != snapshotScopeID {
+                pdfView.setAccessibilityIdentifier(snapshotScopeID)
+            }
+        } else if !pdfView.accessibilityIdentifier().isEmpty {
+            pdfView.setAccessibilityIdentifier(nil)
+        }
 
         if context.coordinator.currentURL != documentURL {
+            context.coordinator.cancelSearch()
             let document = PDFDocument(url: documentURL)
             pdfView.document = document
             context.coordinator.currentURL = documentURL
-            context.coordinator.lastSyncedAnnotations = []
+            context.coordinator.highlights = PDFHighlightIndex()
             context.coordinator.lastSelectionClearToken = selectionClearToken
-            context.coordinator.lastSearchQuery = ""
-            context.coordinator.searchMatches = []
-            context.coordinator.currentMatchIndex = 0
             context.coordinator.resetPointerSelectionState()
             let nextPageCount = document?.pageCount ?? 0
-            if pageCount != nextPageCount {
-                DispatchQueue.main.async {
-                    self.pageCount = nextPageCount
-                }
-            }
-
             let outline = document.map(Self.extractOutline(from:)) ?? []
-            DispatchQueue.main.async {
-                self.onOutlineLoaded(outline)
+            DispatchQueue.main.async { [weak coordinator = context.coordinator, url = documentURL] in
+                guard let coordinator, coordinator.pdfView != nil, coordinator.currentURL == url else { return }
+                if coordinator.parent.pageCount != nextPageCount {
+                    coordinator.parent.pageCount = nextPageCount
+                }
+                coordinator.parent.onOutlineLoaded(outline)
             }
 
             if let page = document?.page(at: currentPage) {
@@ -170,14 +177,10 @@ struct PDFReaderRepresentable: NSViewRepresentable {
 
         if let pdfView = pdfView as? KeyboardWheelPDFView {
             pdfView.applyRelativeZoomScale(CGFloat(zoomScale))
+            pdfView.setImmersiveMode(isImmersiveMode)
         } else if zoomScale > 0, abs(pdfView.scaleFactor - zoomScale) > 0.01 {
             pdfView.autoScales = false
             pdfView.scaleFactor = zoomScale
-        }
-
-        pdfView.backgroundColor = .textBackgroundColor
-        if let pdfView = pdfView as? KeyboardWheelPDFView {
-            pdfView.setImmersiveMode(isImmersiveMode)
         }
     }
 
@@ -227,6 +230,7 @@ struct PDFReaderRepresentable: NSViewRepresentable {
     static func dismantleNSView(_ pdfView: PDFView, coordinator: Coordinator) {
         NotificationCenter.default.removeObserver(coordinator)
         coordinator.resetPointerSelectionState()
+        coordinator.cancelSearch()
         coordinator.pdfView = nil
         if let pdfView = pdfView as? KeyboardWheelPDFView {
             pdfView.tearDownGestureHandling()
@@ -236,6 +240,8 @@ struct PDFReaderRepresentable: NSViewRepresentable {
             pdfView.onPointerSelectionCancelled = nil
             pdfView.onAnnotationClicked = nil
             pdfView.onAnnotationDismissed = nil
+            pdfView.onBlankSpaceClicked = nil
+            pdfView.onViewportScrolled = nil
             pdfView.onExitImmersiveMode = nil
         }
         pdfView.document = nil
@@ -247,10 +253,11 @@ struct PDFReaderRepresentable: NSViewRepresentable {
         var currentURL: URL?
         var lastSyncedPage: Int?
         var pendingReportedPage: Int?
-        var lastSyncedAnnotations: [PaperAnnotation] = []
+        var highlights = PDFHighlightIndex()
         var lastSelectionClearToken = 0
         var lastSearchQuery = ""
         var lastSearchNavigationToken = 0
+        private var findSession: PDFKitFindSession?
         var searchMatches: [PDFSelection] = []
         var currentMatchIndex = 0
         var isApplyingSearchSelection = false
@@ -272,42 +279,31 @@ struct PDFReaderRepresentable: NSViewRepresentable {
             attachmentID: String?,
             pdfView: PDFView
         ) {
-            let filtered = annotations.compactMap { item -> PaperAnnotation? in
-                guard attachmentID == nil || item.attachmentID == attachmentID else {
-                    return nil
-                }
-                let sanitizedRects = NormalizedPDFRect.sanitizedHighlightRects(item.rects)
-                guard !sanitizedRects.isEmpty else {
-                    return nil
-                }
-                var copy = item
-                copy.rects = sanitizedRects
-                return copy
-            }
-            guard filtered != lastSyncedAnnotations else {
-                return
-            }
-            lastSyncedAnnotations = filtered
-
-            for pageIndex in 0..<document.pageCount {
-                guard let page = document.page(at: pageIndex) else {
+            let changedPages = highlights.update(annotations, attachmentID: attachmentID)
+            guard !changedPages.isEmpty else { return }
+            for pageIndex in changedPages {
+                guard pageIndex >= 0, pageIndex < document.pageCount,
+                      let page = document.page(at: pageIndex) else {
                     continue
                 }
                 for existing in page.annotations where existing.userName?.hasPrefix("paperreader:") == true {
                     page.removeAnnotation(existing)
                 }
+                addHighlights(highlights[pageIndex], to: page)
+                pdfView.annotationsChanged(on: page)
             }
 
-            for item in filtered {
-                guard item.pageIndex >= 0,
-                      item.pageIndex < document.pageCount,
-                      let page = document.page(at: item.pageIndex) else {
-                    continue
-                }
-                let pageBounds = page.bounds(for: .mediaBox)
-                guard pageBounds.width > 0, pageBounds.height > 0 else {
-                    continue
-                }
+            if let wheelView = pdfView as? KeyboardWheelPDFView, highlights.isEmpty {
+                wheelView.hasOpenAnnotationPopover = false
+            }
+            pdfView.needsDisplay = true
+        }
+
+        @MainActor
+        private func addHighlights(_ items: [PDFHighlightIndex.Highlight], to page: PDFPage) {
+            let pageBounds = page.bounds(for: .mediaBox)
+            guard pageBounds.width > 0, pageBounds.height > 0 else { return }
+            for item in items {
                 let rgb = item.color.rgbComponents
                 let highlightColor = NSColor(
                     calibratedRed: rgb.red,
@@ -328,20 +324,16 @@ struct PDFReaderRepresentable: NSViewRepresentable {
                     page.addAnnotation(pdfAnnotation)
                 }
             }
+        }
 
-            if let wheelView = pdfView as? KeyboardWheelPDFView, filtered.isEmpty {
-                wheelView.hasOpenAnnotationPopover = false
-            }
-
-            pdfView.setNeedsDisplay(pdfView.bounds)
-            pdfView.needsDisplay = true
-            if let documentView = pdfView.documentView {
-                documentView.setNeedsDisplay(documentView.bounds)
-                documentView.needsDisplay = true
-                for subview in documentView.subviews {
-                    subview.needsDisplay = true
-                }
-            }
+        @MainActor
+        func cancelSearch() {
+            findSession?.cancel()
+            findSession = nil
+            lastSearchQuery = ""
+            searchMatches = []
+            currentMatchIndex = 0
+            pdfView?.highlightedSelections = nil
         }
 
         @MainActor
@@ -354,34 +346,17 @@ struct PDFReaderRepresentable: NSViewRepresentable {
         ) {
             let trimmed = query.trimmingCharacters(in: .whitespacesAndNewlines)
             if trimmed != lastSearchQuery {
+                cancelSearch()
                 lastSearchQuery = trimmed
                 lastSearchNavigationToken = navigationToken
-                if trimmed.isEmpty {
-                    searchMatches = []
-                    currentMatchIndex = 0
-                    pdfView.highlightedSelections = nil
-                    let callback = parent.onSearchMatchStateChanged
-                    DispatchQueue.main.async {
-                        callback(0, 0)
-                    }
-                    return
-                }
-                let matches = document.findString(trimmed, withOptions: [.caseInsensitive])
-                searchMatches = matches
-                currentMatchIndex = 0
-                pdfView.highlightedSelections = matches
-                if let first = matches.first {
-                    isApplyingSearchSelection = true
-                    pdfView.setCurrentSelection(first, animate: true)
-                    pdfView.go(to: first)
-                    DispatchQueue.main.async { [weak self] in
-                        self?.isApplyingSearchSelection = false
-                    }
-                }
-                let count = matches.count
-                let callback = parent.onSearchMatchStateChanged
-                DispatchQueue.main.async {
-                    callback(0, count)
+                guard !trimmed.isEmpty else { return }
+                findSession = PDFKitFindSession(document: document, query: trimmed) { [weak self, weak document] matches in
+                    guard let self, let document, let view = self.pdfView, view.document === document,
+                          self.lastSearchQuery == trimmed else { return }
+                    self.findSession = nil
+                    self.searchMatches = matches
+                    view.highlightedSelections = matches
+                    self.showCurrentMatch(in: view)
                 }
                 return
             }
@@ -393,6 +368,13 @@ struct PDFReaderRepresentable: NSViewRepresentable {
                 }
                 let delta = direction >= 0 ? 1 : -1
                 currentMatchIndex = (currentMatchIndex + delta + searchMatches.count) % searchMatches.count
+                showCurrentMatch(in: pdfView)
+            }
+        }
+
+        @MainActor
+        private func showCurrentMatch(in pdfView: PDFView) {
+            if searchMatches.indices.contains(currentMatchIndex) {
                 let match = searchMatches[currentMatchIndex]
                 isApplyingSearchSelection = true
                 pdfView.setCurrentSelection(match, animate: true)
@@ -400,12 +382,11 @@ struct PDFReaderRepresentable: NSViewRepresentable {
                 DispatchQueue.main.async { [weak self] in
                     self?.isApplyingSearchSelection = false
                 }
-                let indexSnapshot = currentMatchIndex
-                let totalSnapshot = searchMatches.count
-                let callback = parent.onSearchMatchStateChanged
-                DispatchQueue.main.async {
-                    callback(indexSnapshot, totalSnapshot)
-                }
+            }
+            let query = lastSearchQuery
+            DispatchQueue.main.async { [weak self] in
+                guard let self, self.pdfView != nil, self.lastSearchQuery == query else { return }
+                self.parent.onSearchMatchStateChanged(self.currentMatchIndex, self.searchMatches.count)
             }
         }
 
@@ -421,8 +402,8 @@ struct PDFReaderRepresentable: NSViewRepresentable {
                 return
             }
             pendingReportedPage = nextPage
-            DispatchQueue.main.async { [weak self] in
-                guard let self else {
+            DispatchQueue.main.async { [weak self, weak document] in
+                guard let self, let document, self.pdfView?.document === document else {
                     return
                 }
                 if self.pendingReportedPage == nextPage {
@@ -451,6 +432,8 @@ struct PDFReaderRepresentable: NSViewRepresentable {
 
         @MainActor
         func pointerSelectionEnded(token: UInt64, isPrimaryMouseButtonDown: Bool) {
+            guard !isPrimaryMouseButtonDown, token == selectionCommitGate.gestureToken,
+                  selectionCommitGate.isPointerSelecting else { return }
             let finalSnapshot = pdfView.flatMap { makeSelectionSnapshot(from: $0) }
             let action = selectionCommitGate.finishPointerSelection(
                 token: token,
@@ -482,10 +465,12 @@ struct PDFReaderRepresentable: NSViewRepresentable {
             guard let pdfView = notification.object as? PDFView else {
                 return
             }
-            let snapshot = makeSelectionSnapshot(from: pdfView)
+            // 拖动时门控只记录选区是否变化，松手时再提取文字、行框和锚点。
+            let isDown = Self.isPrimaryMouseButtonDown()
+            let snapshot = isPointerSelecting || isDown ? nil : makeSelectionSnapshot(from: pdfView)
             let action = selectionCommitGate.handleSelectionChanged(
                 snapshot,
-                isPrimaryMouseButtonDown: Self.isPrimaryMouseButtonDown(),
+                isPrimaryMouseButtonDown: isDown,
                 currentPublishedSelection: parent.selectedContext
             )
             applySelectionGateAction(action)
@@ -616,7 +601,7 @@ struct PDFReaderRepresentable: NSViewRepresentable {
 
         @MainActor func zoomScaleChanged(_ zoomScale: Double) {
             DispatchQueue.main.async { [weak self] in
-                guard let self, abs(self.parent.zoomScale - zoomScale) > 0.001 else {
+                guard let self, self.pdfView != nil, abs(self.parent.zoomScale - zoomScale) > 0.001 else {
                     return
                 }
                 self.parent.zoomScale = zoomScale
@@ -694,8 +679,10 @@ private final class KeyboardWheelPDFView: PDFView, NSGestureRecognizerDelegate {
     override func layout() {
         super.layout()
         refreshMagnificationGestureRecognizers()
-        immersiveScrollbarController.enforceImmersiveScrollViewStyleIfNeeded(internalScrollView)
-        immersiveScrollbarController.layoutIndicators()
+        if immersiveScrollbarController.isImmersiveMode {
+            immersiveScrollbarController.enforceImmersiveScrollViewStyleIfNeeded(internalScrollView)
+            immersiveScrollbarController.layoutIndicators()
+        }
 
         guard !isApplyingZoomScale else {
             return
@@ -705,9 +692,9 @@ private final class KeyboardWheelPDFView: PDFView, NSGestureRecognizerDelegate {
     }
 
     func setImmersiveMode(_ enabled: Bool) {
+        guard immersiveScrollbarController.isImmersiveMode != enabled else { return }
         immersiveContextMenuController.isImmersiveMode = enabled
         immersiveScrollbarController.setImmersiveMode(enabled, scrollView: internalScrollView)
-        immersiveScrollbarController.layoutIndicators()
     }
 
     override func menu(for event: NSEvent) -> NSMenu? {
@@ -990,7 +977,6 @@ private final class KeyboardWheelPDFView: PDFView, NSGestureRecognizerDelegate {
     }
 
     func applyRelativeZoomScale(_ zoomScale: CGFloat) {
-        refreshMagnificationGestureRecognizers()
         let nextRelativeZoomScale = clampedRelativeZoomScale(zoomScale)
         let didChangeZoomScale = abs(nextRelativeZoomScale - relativeZoomScale) > 0.0001
         relativeZoomScale = nextRelativeZoomScale
@@ -1000,7 +986,9 @@ private final class KeyboardWheelPDFView: PDFView, NSGestureRecognizerDelegate {
     private func handleLocalEvent(_ event: NSEvent) -> NSEvent? {
         switch event.type {
         case .scrollWheel:
-            guard isEventInsideView(event) else {
+            let modifiers = event.modifierFlags.intersection([.command, .shift])
+            guard !modifiers.isEmpty || shouldNotifyViewportScroll || immersiveScrollbarController.isImmersiveMode,
+                  isEventInsideView(event), isScrollTargetInsidePDF(for: event) else {
                 return event
             }
             return handleGestureEvent(event)
@@ -1124,11 +1112,11 @@ private final class KeyboardWheelPDFView: PDFView, NSGestureRecognizerDelegate {
             if handleModifiedScrollWheel(event) {
                 return nil
             }
-            if isScrollTargetInsidePDF(for: event) {
-                if shouldNotifyViewportScroll {
-                    shouldNotifyViewportScroll = false
-                    onViewportScrolled?()
-                }
+            if shouldNotifyViewportScroll {
+                shouldNotifyViewportScroll = false
+                onViewportScrolled?()
+            }
+            if immersiveScrollbarController.isImmersiveMode {
                 immersiveScrollbarController.noteScrollWheelInput(
                     deltaX: scrollDeltaX(for: event),
                     deltaY: scrollDeltaY(for: event),
@@ -1202,24 +1190,23 @@ private final class KeyboardWheelPDFView: PDFView, NSGestureRecognizerDelegate {
     }
 
     private func refreshMagnificationGestureRecognizers() {
-        var hostViews: [NSView] = [self]
-
-        if let documentView {
-            hostViews.append(documentView)
-            hostViews.append(contentsOf: descendantViews(of: documentView))
-        }
-
+        // 文档视图本身位于滚动视图内。只遍历一次，避免逐层拼接和去重数组。
+        var activeKeys: Set<ObjectIdentifier> = [ObjectIdentifier(self)]
+        installMagnificationGestureRecognizer(on: self)
+        var pending: [NSView] = []
         if let scrollView = documentView?.enclosingScrollView {
-            scrollView.allowsMagnification = false
-            hostViews.append(scrollView)
-            hostViews.append(scrollView.contentView)
-            hostViews.append(contentsOf: descendantViews(of: scrollView))
+            if scrollView.allowsMagnification { scrollView.allowsMagnification = false }
+            pending.append(scrollView)
+        } else if let documentView {
+            pending.append(documentView)
         }
-
-        hostViews = uniqueViews(hostViews.filter { !ImmersivePDFScrollbarController.isOverlayScrollbarView($0) })
-        let activeKeys = Set(hostViews.map { ObjectIdentifier($0) })
+        while let view = pending.popLast() {
+            guard !ImmersivePDFScrollbarController.isOverlayScrollbarView(view) else { continue }
+            activeKeys.insert(ObjectIdentifier(view))
+            installMagnificationGestureRecognizer(on: view)
+            pending.append(contentsOf: view.subviews)
+        }
         removeStaleMagnificationGestureRecognizers(keeping: activeKeys)
-        hostViews.forEach { installMagnificationGestureRecognizer(on: $0) }
     }
 
     private func installMagnificationGestureRecognizer(on view: NSView) {
@@ -1253,17 +1240,6 @@ private final class KeyboardWheelPDFView: PDFView, NSGestureRecognizerDelegate {
             recognizer.view?.removeGestureRecognizer(recognizer)
         }
         magnificationRecognizers.removeAll()
-    }
-
-    private func uniqueViews(_ views: [NSView]) -> [NSView] {
-        var seen: Set<ObjectIdentifier> = []
-        return views.filter { view in
-            seen.insert(ObjectIdentifier(view)).inserted
-        }
-    }
-
-    private func descendantViews(of view: NSView) -> [NSView] {
-        view.subviews + view.subviews.flatMap { descendantViews(of: $0) }
     }
 
     private func zoom(with event: NSEvent) -> Bool {

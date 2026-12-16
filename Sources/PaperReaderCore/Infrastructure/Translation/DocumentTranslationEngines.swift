@@ -135,15 +135,21 @@ public struct LLMBatchDocumentTranslationEngine: DocumentTranslationEngine {
     private let settingsRepository: TranslationSettingsRepository
     private let keychainService: KeychainService
     private let urlSession: URLSession
+    private let modelProfileRepository: ModelProfileRepository?
+    private let chatPreferencesRepository: ChatPreferencesRepository?
 
     public init(
         settingsRepository: TranslationSettingsRepository,
         keychainService: KeychainService,
-        urlSession: URLSession = .shared
+        urlSession: URLSession = .shared,
+        modelProfileRepository: ModelProfileRepository? = nil,
+        chatPreferencesRepository: ChatPreferencesRepository? = nil
     ) {
         self.settingsRepository = settingsRepository
         self.keychainService = keychainService
         self.urlSession = urlSession
+        self.modelProfileRepository = modelProfileRepository
+        self.chatPreferencesRepository = chatPreferencesRepository
     }
 
     public func translate(texts: [String], targetLanguage: String) async throws -> [String?] {
@@ -152,28 +158,53 @@ public struct LLMBatchDocumentTranslationEngine: DocumentTranslationEngine {
         }
 
         let settings = try await settingsRepository.load()
-        let rawBase = settings.llmBaseURL?.trimmingCharacters(in: .whitespacesAndNewlines)
-        let effectiveBase = (rawBase?.isEmpty == false) ? rawBase! : settings.llmProviderKind.defaultBaseURL
         let trimmedModel = settings.llmModelName.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !trimmedModel.isEmpty else {
-            throw AppError.validation("全文翻译需要 LLM 翻译 API。请先在「设置 → 翻译」中配置接口地址、模型与 API 密钥，或在翻译设置中改用微软翻译或谷歌翻译。")
-        }
+
+        let resolvedKind: LLMProviderKind
+        let resolvedProtocol: LLMAPIProtocol
+        let effectiveBase: String
+        let modelName: String
         let apiKey: String
-        if let apiKeyRef = settings.llmAPIKeyRef,
-           let secret = try keychainService.readSecret(service: KeychainConstants.translationService, account: apiKeyRef) {
-            apiKey = secret.trimmingCharacters(in: .whitespacesAndNewlines)
+
+        if !trimmedModel.isEmpty {
+            let rawBase = settings.llmBaseURL?.trimmingCharacters(in: .whitespacesAndNewlines)
+            effectiveBase = (rawBase?.isEmpty == false) ? rawBase! : settings.llmProviderKind.defaultBaseURL
+            resolvedKind = settings.llmProviderKind
+            resolvedProtocol = settings.resolvedLLMAPIProtocol
+            modelName = trimmedModel
+            if let apiKeyRef = settings.llmAPIKeyRef,
+               let secret = try keychainService.readSecret(service: KeychainConstants.translationService, account: apiKeyRef) {
+                apiKey = secret.trimmingCharacters(in: .whitespacesAndNewlines)
+            } else {
+                apiKey = ""
+            }
+            let requiresKey = resolvedKind != .localOpenAI && !LLMProviderKind.isLocalHostURL(effectiveBase)
+            if requiresKey && apiKey.isEmpty {
+                throw AppError.validation("全文翻译需要 LLM 翻译 API。请先在「设置 → 翻译」中配置接口地址、模型与 API 密钥，或在翻译设置中改用微软翻译或谷歌翻译。")
+            }
+        } else if let profile = try await resolveFallbackProfile(),
+                  !profile.modelName.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+            resolvedKind = profile.providerKind
+            resolvedProtocol = profile.effectiveAPIProtocol
+            effectiveBase = profile.effectiveBaseURL
+            modelName = profile.modelName.trimmingCharacters(in: .whitespacesAndNewlines)
+            if let apiKeyRef = profile.apiKeyRef,
+               let secret = try keychainService.readSecret(service: KeychainConstants.service, account: apiKeyRef) {
+                apiKey = secret.trimmingCharacters(in: .whitespacesAndNewlines)
+            } else {
+                apiKey = ""
+            }
+            if profile.requiresAPIKey && apiKey.isEmpty {
+                throw AppError.validation("全文翻译需要 LLM 翻译 API。请先在「设置 → 翻译」或「本地 API 与模型」中配置可用模型与 API 密钥。")
+            }
         } else {
-            apiKey = ""
-        }
-        let requiresKey = settings.llmProviderKind != .localOpenAI && !LLMProviderKind.isLocalHostURL(effectiveBase)
-        if requiresKey && apiKey.isEmpty {
-            throw AppError.validation("全文翻译需要 LLM 翻译 API。请先在「设置 → 翻译」中配置接口地址、模型与 API 密钥，或在翻译设置中改用微软翻译或谷歌翻译。")
+            throw AppError.validation("全文翻译需要 LLM 翻译 API。请先在「设置 → 翻译」或「本地 API 与模型」中配置接口地址、模型与 API 密钥，或在翻译设置中改用微软翻译或谷歌翻译。")
         }
 
         let baseURL = try LLMProviderSafety.validatedBaseURL(from: effectiveBase)
         let provider = LLMProviderFactory.makeProvider(
-            kind: settings.llmProviderKind,
-            apiProtocol: settings.llmProviderKind == .localOpenAI ? .openAIChatCompletions : .providerDefault,
+            kind: resolvedKind,
+            apiProtocol: resolvedProtocol,
             baseURL: baseURL,
             apiKey: apiKey,
             urlSession: urlSession
@@ -181,7 +212,7 @@ public struct LLMBatchDocumentTranslationEngine: DocumentTranslationEngine {
 
         let blockIDs = (0..<texts.count).map { Self.blockID(at: $0) }
         let request = LLMRequest(
-            model: settings.llmModelName,
+            model: modelName,
             messages: Self.messages(
                 blockIDs: blockIDs,
                 texts: texts,
@@ -195,6 +226,24 @@ public struct LLMBatchDocumentTranslationEngine: DocumentTranslationEngine {
         )
         let response = try await provider.complete(request: request)
         return try Self.parseResponse(content: response.content, blockIDs: blockIDs)
+    }
+
+    private func resolveFallbackProfile() async throws -> ModelProfile? {
+        guard let modelProfileRepository else {
+            return nil
+        }
+        if let lastID = try? await chatPreferencesRepository?.load().lastModelProfileID,
+           let preferred = try await modelProfileRepository.find(id: lastID),
+           !preferred.modelName.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+            return preferred
+        }
+        if let defaultProfile = try await modelProfileRepository.defaultProfile(),
+           !defaultProfile.modelName.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+            return defaultProfile
+        }
+        return try await modelProfileRepository.list().first {
+            !$0.modelName.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+        }
     }
 
     // MARK: - Prompt 与解析（静态纯函数，便于测试）

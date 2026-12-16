@@ -15,6 +15,7 @@ struct PaperInspectorView: View {
     let item: PaperLibraryItem?
     let tokens: ThemeTokens
     let fullTextSnippet: String?
+    let onOpenMatch: (Paper) -> Void
     let isEnriching: Bool
     let onClose: () -> Void
     let onOpenPaper: (Paper) -> Void
@@ -53,13 +54,23 @@ struct PaperInspectorView: View {
                         readingSection(for: item)
                         if let fullTextSnippet {
                             section("正文检索命中") {
-                                Text(fullTextSnippet)
-                                    .font(.caption)
-                                    .foregroundStyle(tokens.textSecondary)
-                                    .textSelection(.enabled)
-                                    .frame(maxWidth: .infinity, alignment: .leading)
-                                    .padding(PaperSpacing.sm)
-                                    .background(tokens.accentSoft.opacity(0.30), in: RoundedRectangle(cornerRadius: PaperRadius.sm))
+                                Button { onOpenMatch(item.paper) } label: {
+                                    Text(fullTextSnippet)
+                                        .font(.caption)
+                                        .foregroundStyle(tokens.textSecondary)
+                                        .multilineTextAlignment(.leading)
+                                        .frame(maxWidth: .infinity, alignment: .leading)
+                                        .padding(PaperSpacing.sm)
+                                        .background(tokens.accentSoft.opacity(0.30), in: RoundedRectangle(cornerRadius: PaperRadius.sm))
+                                }
+                                .buttonStyle(.plain)
+                                .help("打开命中位置")
+                                .contextMenu {
+                                    Button("复制片段") {
+                                        NSPasteboard.general.clearContents()
+                                        NSPasteboard.general.setString(fullTextSnippet, forType: .string)
+                                    }
+                                }
                             }
                         }
                         metadataSection(for: item.paper)
@@ -161,7 +172,12 @@ struct PaperInspectorView: View {
 
     private func readingSection(for item: PaperLibraryItem) -> some View {
         section("阅读状态与进度") {
-            readingStatusMenu(for: item.paper)
+            PaperReadingStatusSlider(
+                status: item.paper.readingStatus,
+                tokens: tokens
+            ) { status in
+                onSetReadingStatus(status, item.paper.id)
+            }
             if let state = item.readerState, let progress = state.progressFraction {
                 ProgressView(value: progress)
                     .controlSize(.small)
@@ -179,38 +195,6 @@ struct PaperInspectorView: View {
                 }
             }
         }
-    }
-
-    private func readingStatusMenu(for paper: Paper) -> some View {
-        let status = paper.readingStatus
-        return Menu {
-            ForEach(PaperReadingStatus.allCases, id: \.self) { option in
-                Button {
-                    onSetReadingStatus(option, paper.id)
-                } label: {
-                    Label(option.displayName, systemImage: option.systemImage)
-                }
-            }
-        } label: {
-            HStack(spacing: PaperSpacing.xs) {
-                Label(status.displayName, systemImage: status.systemImage)
-                Image(systemName: "chevron.down")
-                    .font(.system(size: 8, weight: .semibold))
-            }
-            .font(.caption.weight(.medium))
-            .foregroundStyle(status == .finished ? tokens.success : tokens.textPrimary)
-            .padding(.horizontal, PaperSpacing.sm)
-            .padding(.vertical, PaperSpacing.xs)
-            .background(tokens.accentSoft.opacity(0.42), in: Capsule())
-            .contentShape(Capsule())
-        }
-        .menuStyle(.button)
-        .buttonStyle(.plain)
-        .menuIndicator(.hidden)
-        .fixedSize()
-        .help("切换阅读状态")
-        .accessibilityLabel("阅读状态")
-        .accessibilityValue(status.displayName)
     }
 
     private func metadataSection(for paper: Paper) -> some View {

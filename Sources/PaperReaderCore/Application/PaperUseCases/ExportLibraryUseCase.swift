@@ -15,7 +15,10 @@ public struct ExportLibraryUseCase: Sendable {
     private let paperNoteRepository: PaperNoteRepository
     private let paperNoteStorage: any PaperNoteStorage
 
-    public init(paperNoteRepository: PaperNoteRepository, paperNoteStorage: any PaperNoteStorage) {
+    private let storage: any LibraryExportStorage
+
+    public init(paperNoteRepository: PaperNoteRepository, paperNoteStorage: any PaperNoteStorage, storage: any LibraryExportStorage) {
+        self.storage = storage
         self.paperNoteRepository = paperNoteRepository
         self.paperNoteStorage = paperNoteStorage
     }
@@ -25,44 +28,50 @@ public struct ExportLibraryUseCase: Sendable {
             throw AppError.validation("当前没有可导出的论文。")
         }
         let content = CitationFormatter.formatBibTeXLibrary(papers)
-        try content.write(to: destinationURL, atomically: true, encoding: .utf8)
+        try storage.writeBibliography(content, to: destinationURL)
     }
 
-    public func exportObsidianVault(papers: [Paper], to directoryURL: URL) async throws -> Int {
-        guard !papers.isEmpty else {
+    public func exportObsidianVault(
+        papers: [Paper], to directoryURL: URL, projectSummary: (name: String, markdown: String)? = nil
+    ) async throws -> Int {
+        guard !papers.isEmpty || projectSummary != nil else {
             throw AppError.validation("当前没有可导出的论文。")
         }
-        try FileManager.default.createDirectory(at: directoryURL, withIntermediateDirectories: true)
-
-        var exportedCount = 0
-        for paper in papers {
-            let safeName = sanitizedFileName(paper.title)
-            let fileURL = directoryURL.appendingPathComponent("\(safeName) - \(paper.id.prefix(6)).md", isDirectory: false)
-            var md = buildObsidianFrontmatter(for: paper)
+        let batch = try storage.beginMarkdownExport(in: directoryURL)
+        for (paper, key) in zip(papers, CitationFormatter.citeKeys(for: papers)) {
+            try Task.checkCancellation()
+            var md = buildObsidianFrontmatter(for: paper, key: key)
             md += "\n# \(paper.title)\n\n"
             if let abstract = paper.abstract?.trimmingCharacters(in: .whitespacesAndNewlines), !abstract.isEmpty {
                 md += "## 摘要\n\n\(abstract)\n\n"
             }
-
-            let notes = (try? await paperNoteRepository.list(paperID: paper.id)) ?? []
+            let notes = try await paperNoteRepository.list(paperID: paper.id)
             if !notes.isEmpty {
                 md += "## 阅读笔记\n\n"
                 for note in notes {
-                    let body = (try? paperNoteStorage.read(relativePath: note.relativePath)) ?? ""
-                    md += "### \(note.title)\n\n\(body.trimmingCharacters(in: .whitespacesAndNewlines))\n\n"
+                    try Task.checkCancellation()
+                    do {
+                        let body = try paperNoteStorage.read(relativePath: note.relativePath)
+                        md += "### \(note.title)\n\n\(body)\n\n"
+                    } catch {
+                        throw AppError.validation("无法导出《\(paper.title)》的笔记「\(note.title)」\(error.localizedDescription)")
+                    }
                 }
             }
-
-            try md.write(to: fileURL, atomically: true, encoding: .utf8)
-            exportedCount += 1
+            try batch.stage(md, name: "\(paper.title.prefix(80)) - \(paper.id.prefix(6))")
         }
-        return exportedCount
+        if let projectSummary {
+            try batch.stage(projectSummary.markdown, name: "项目汇总 - \(projectSummary.name)")
+        }
+        try Task.checkCancellation()
+        try batch.publish()
+        return papers.count
     }
 
-    private func buildObsidianFrontmatter(for paper: Paper) -> String {
+    private func buildObsidianFrontmatter(for paper: Paper, key: String) -> String {
         var lines = ["---"]
         lines.append("title: \"\(Self.escapeYAML(paper.title))\"")
-        lines.append("citekey: \(CitationFormatter.citeKey(for: paper))")
+        lines.append("citekey: \"\(key)\"")
         lines.append("status: \(paper.readingStatus.rawValue)")
         if let year = paper.year {
             lines.append("year: \(year)")
@@ -95,12 +104,5 @@ public struct ExportLibraryUseCase: Sendable {
             .replacingOccurrences(of: "\r\n", with: " ")
             .replacingOccurrences(of: "\r", with: " ")
             .replacingOccurrences(of: "\n", with: " ")
-    }
-
-    private func sanitizedFileName(_ title: String) -> String {
-        let invalid = CharacterSet(charactersIn: "/\\:*?\"<>|")
-        let cleaned = title.unicodeScalars.map { invalid.contains($0) ? "_" : Character($0) }
-        let s = String(cleaned).trimmingCharacters(in: .whitespacesAndNewlines)
-        return s.isEmpty ? "Untitled" : String(s.prefix(80))
     }
 }

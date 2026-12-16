@@ -10,6 +10,7 @@
 //   - 在 .task 块中将 folderTreeViewModel.onPaperMoved 绑定至 libraryViewModel.load()，确保论文拖拽移动文件夹后，论文列表自动刷新。
 //   - 侧边栏宽度与折叠状态通过 AppStorage 持久化；文件夹树占据侧边栏剩余高度。
 //   - 菜单栏命令通过 NotificationCenter 下发（见 AppCommands.swift），本视图负责路由切换与向子页面转发。
+//   - 阅读器顶部标签栏采用浏览器式自适应缩宽布局（ReaderTabBarLayout），标签增多时在容器宽度内等比缩小单标签宽度，达到最小可读宽度后切换横向滚动并定位当前激活标签。
 //
 
 import AppKit
@@ -27,11 +28,11 @@ public struct RootView: View {
     @StateObject private var updateViewModel: AppUpdateViewModel
     @State private var route: AppRoute = .library
     @State private var openReaderTabs: [ReaderTab] = []
-    @State private var lastActiveReaderTabID: String?
+    @State private var recentTabs = ReaderTabRecency()
+    @State private var isConfiguringModel = false
     @State private var isImmersiveReadingMode = false
     @State private var isLibraryExpanded = true
     @State private var sidebarDragStartWidth: Double?
-    @State private var isHoveringSidebarResizeHandle = false
     @AppStorage("PaperReader.sidebarWidth") private var sidebarWidth: Double = 216
     @AppStorage("PaperReader.sidebarCollapsed") private var isSidebarCollapsed = false
     @Environment(\.colorScheme) private var colorScheme
@@ -86,6 +87,7 @@ public struct RootView: View {
         HStack(spacing: 0) {
             if !route.isReader {
                 sidebar(tokens: tokens)
+                    .zIndex(1)
             }
             content
                 .frame(maxWidth: .infinity, maxHeight: .infinity)
@@ -95,6 +97,13 @@ public struct RootView: View {
         }
         .frame(minWidth: 980, minHeight: 640)
         .tint(tokens.accent)
+        .onReceive(NotificationCenter.default.publisher(for: .paperReaderConfigureModel)) { _ in
+            isConfiguringModel = true
+        }
+        .sheet(isPresented: $isConfiguringModel) {
+            ModelSettingsView(container: container, onBack: { isConfiguringModel = false })
+                .frame(width: 820, height: 560)
+        }
         .environmentObject(container.themeManager)
         .task {
             folderTreeViewModel.onPaperMoved = { [weak libraryViewModel] in
@@ -113,71 +122,12 @@ public struct RootView: View {
             }
             await updateViewModel.checkForUpdates(userInitiated: false)
         }
-        .alert(
-            "更新已准备就绪",
-            isPresented: Binding(
-                get: { updateViewModel.restartPromptRelease != nil },
-                set: { if !$0 { updateViewModel.restartPromptRelease = nil } }
-            ),
-            presenting: updateViewModel.restartPromptRelease
-        ) { _ in
-            Button("立即重启更新") {
-                updateViewModel.confirmRestartAndApply()
-            }
-            Button("稍后", role: .cancel) {}
-        } message: { release in
-            Text("新版本 \(release.tagName) 已校验完成，重启「\(AppBranding.displayName)」即可生效。")
-        }
-        .alert(
-            "发现新版本",
-            isPresented: Binding(
-                get: { updateViewModel.manualAvailableReleasePrompt != nil },
-                set: { if !$0 { updateViewModel.manualAvailableReleasePrompt = nil } }
-            ),
-            presenting: updateViewModel.manualAvailableReleasePrompt
-        ) { release in
-            Button("立即下载更新") {
-                updateViewModel.startDownload(release: release)
-            }
-            Button("前往 GitHub") {
-                updateViewModel.openReleasePage(for: release)
-            }
-            Button("稍后", role: .cancel) {}
-        } message: { release in
-            Text("检测到云端新版本 \(release.tagName)（当前版本 v\(AppBranding.currentVersion())）。")
-        }
-        .alert(
-            updateViewModel.errorPrompt?.title ?? "更新失败",
-            isPresented: Binding(
-                get: { updateViewModel.errorPrompt != nil },
-                set: { if !$0 { updateViewModel.errorPrompt = nil } }
-            ),
-            presenting: updateViewModel.errorPrompt
-        ) { prompt in
-            if let release = prompt.release {
-                Button("重试") {
-                    updateViewModel.startDownload(release: release)
-                }
-                Button("前往 GitHub 下载") {
-                    updateViewModel.openReleasePage(for: release)
-                }
-            }
-            Button("关闭", role: .cancel) {}
-        } message: { prompt in
-            Text(prompt.message)
-        }
-        .alert(
-            "版本检查",
-            isPresented: Binding(
-                get: { updateViewModel.manualCheckNoticeMessage != nil },
-                set: { if !$0 { updateViewModel.manualCheckNoticeMessage = nil } }
-            ),
-            presenting: updateViewModel.manualCheckNoticeMessage
-        ) { _ in
-            Button("好", role: .cancel) {}
-        } message: { message in
-            Text(message)
-        }
+        .paperDialog(presentation: activeUpdateDialog)
+        .paperErrorAlert(
+            "文件夹操作失败",
+            message: folderTreeViewModel.errorMessage ?? "",
+            isPresented: folderTreeErrorBinding
+        )
         .onChange(of: folderTreeViewModel.selectedFolderID) { newID in
             Task {
                 await libraryViewModel.selectFolder(newID)
@@ -194,6 +144,119 @@ public struct RootView: View {
             }
             handleMenuCommand(command)
         }
+        .onReceive(NotificationCenter.default.publisher(for: .paperReaderPaperMetadataDidChange)) { notification in
+            guard let updatedPaperID = notification.userInfo?["paperID"] as? String,
+                  let updatedTitle = notification.userInfo?["title"] as? String,
+                  !updatedTitle.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else {
+                return
+            }
+            for idx in openReaderTabs.indices where openReaderTabs[idx].paperID == updatedPaperID {
+                openReaderTabs[idx].title = updatedTitle
+            }
+        }
+    }
+
+    private var folderTreeErrorBinding: Binding<Bool> {
+        Binding(
+            get: { folderTreeViewModel.errorMessage != nil },
+            set: { newValue in
+                if !newValue {
+                    folderTreeViewModel.errorMessage = nil
+                }
+            }
+        )
+    }
+
+    // MARK: - 更新弹窗状态
+
+    private var activeUpdateDialog: PaperDialogPresentation? {
+        if let prompt = updateViewModel.errorPrompt {
+            var actions: [PaperDialogAction] = [
+                PaperDialogAction(id: "close", title: "关闭", role: .cancel) {
+                    updateViewModel.errorPrompt = nil
+                }
+            ]
+            if let release = prompt.release {
+                actions.append(
+                    PaperDialogAction(id: "github", title: "前往 GitHub 下载", role: .secondary) {
+                        updateViewModel.errorPrompt = nil
+                        updateViewModel.openReleasePage(for: release)
+                    }
+                )
+                actions.append(
+                    PaperDialogAction(id: "retry", title: "重试", role: .primary) {
+                        updateViewModel.errorPrompt = nil
+                        updateViewModel.startDownload(release: release)
+                    }
+                )
+            }
+            return PaperDialogPresentation(
+                tone: .error,
+                title: prompt.title,
+                message: prompt.message,
+                isMessageSelectable: true,
+                actions: actions,
+                onCancelDismiss: { updateViewModel.errorPrompt = nil }
+            )
+        }
+
+        if let release = updateViewModel.restartPromptRelease {
+            return PaperDialogPresentation(
+                tone: .success,
+                systemImage: "arrow.clockwise.circle",
+                title: "更新已准备就绪",
+                message: "新版本 \(release.tagName) 已校验完成，重启「\(AppBranding.displayName)」即可生效。",
+                actions: [
+                    PaperDialogAction(id: "later", title: "稍后", role: .cancel) {
+                        updateViewModel.restartPromptRelease = nil
+                    },
+                    PaperDialogAction(id: "restart", title: "立即重启更新", role: .primary) {
+                        updateViewModel.confirmRestartAndApply()
+                    }
+                ],
+                onCancelDismiss: { updateViewModel.restartPromptRelease = nil }
+            )
+        }
+
+        if let release = updateViewModel.manualAvailableReleasePrompt {
+            return PaperDialogPresentation(
+                tone: .info,
+                systemImage: "arrow.down.circle",
+                title: "发现新版本",
+                message: "检测到云端新版本 \(release.tagName)（当前版本 v\(AppBranding.currentVersion())）。",
+                actions: [
+                    PaperDialogAction(id: "later", title: "稍后", role: .cancel) {
+                        updateViewModel.manualAvailableReleasePrompt = nil
+                    },
+                    PaperDialogAction(id: "github", title: "前往 GitHub", role: .secondary) {
+                        updateViewModel.manualAvailableReleasePrompt = nil
+                        updateViewModel.openReleasePage(for: release)
+                    },
+                    PaperDialogAction(id: "download", title: "立即下载更新", role: .primary) {
+                        updateViewModel.manualAvailableReleasePrompt = nil
+                        updateViewModel.startDownload(release: release)
+                    }
+                ],
+                onCancelDismiss: { updateViewModel.manualAvailableReleasePrompt = nil }
+            )
+        }
+
+        if let message = updateViewModel.manualCheckNoticeMessage {
+            return PaperDialogPresentation(
+                tone: .success,
+                systemImage: "checkmark.circle",
+                title: "版本检查",
+                message: message,
+                actions: [
+                    PaperDialogAction(id: "ok", title: "好", role: .primary) {
+                        updateViewModel.manualCheckNoticeMessage = nil
+                    }
+                ],
+                onCancelDismiss: { updateViewModel.manualCheckNoticeMessage = nil }
+            )
+        }
+
+        return nil
     }
 
     // MARK: - 菜单命令
@@ -227,6 +290,10 @@ public struct RootView: View {
             }
             AppCommandRelay.shared.request(.toggleChatPanel)
         case .findInPDF:
+            if case .library = route {
+                NotificationCenter.default.post(name: .paperReaderFocusLibrarySearch, object: nil)
+                return
+            }
             guard route.isReader else {
                 return
             }
@@ -245,12 +312,23 @@ public struct RootView: View {
         attachmentID: String?,
         initialPage: Int? = nil
     ) {
-        let tabID = "\(paperID)::\(attachmentID ?? "main")"
-        let resolvedProjectID: String?
-        if let index = openReaderTabs.firstIndex(where: { $0.id == tabID }) {
+        let resolvedProjectID = projectID
+        let matchedIndex: Int?
+        if let targetAttachmentID = attachmentID {
+            matchedIndex = openReaderTabs.firstIndex {
+                $0.paperID == paperID && $0.attachmentID == targetAttachmentID
+            }
+        } else {
+            matchedIndex = openReaderTabs.firstIndex {
+                $0.paperID == paperID && ($0.isPrimaryAttachment || $0.attachmentID == nil)
+            }
+        }
+
+        let targetTabID: String
+        let routeAttachmentID: String?
+        if let index = matchedIndex {
             var existing = openReaderTabs[index]
-            existing.projectID = projectID ?? existing.projectID
-            resolvedProjectID = existing.projectID
+            existing.projectID = resolvedProjectID
             if !title.isEmpty {
                 existing.title = title
             }
@@ -259,31 +337,38 @@ public struct RootView: View {
                 existing.navigationToken = UUID()
             }
             openReaderTabs[index] = existing
+            targetTabID = existing.id
+            routeAttachmentID = existing.attachmentID
         } else {
-            resolvedProjectID = projectID
-            openReaderTabs.append(ReaderTab(
-                id: tabID,
+            let newTab = ReaderTab(
+                id: UUID().uuidString,
                 paperID: paperID,
                 title: title.isEmpty ? "加载中…" : title,
-                projectID: projectID,
+                projectID: resolvedProjectID,
                 attachmentID: attachmentID,
+                isPrimaryAttachment: attachmentID == nil,
                 initialPage: initialPage
-            ))
+            )
+            openReaderTabs.append(newTab)
+            targetTabID = newTab.id
+            routeAttachmentID = newTab.attachmentID
         }
-        lastActiveReaderTabID = tabID
+        recentTabs.activate(targetTabID)
         route = .reader(
+            tabID: targetTabID,
             paperID: paperID,
             projectID: resolvedProjectID,
-            attachmentID: attachmentID,
+            attachmentID: routeAttachmentID,
             initialPage: nil
         )
     }
 
     private func resumeLastReaderTab() {
-        let target = openReaderTabs.first(where: { $0.id == lastActiveReaderTabID }) ?? openReaderTabs.last
+        let target = openReaderTabs.first(where: { $0.id == recentTabs.lastActiveID }) ?? openReaderTabs.last
         guard let target else { return }
-        lastActiveReaderTabID = target.id
+        recentTabs.activate(target.id)
         route = .reader(
+            tabID: target.id,
             paperID: target.paperID,
             projectID: target.projectID,
             attachmentID: target.attachmentID,
@@ -294,13 +379,12 @@ public struct RootView: View {
     private func closeReaderTab(_ tab: ReaderTab) {
         let wasCurrent = route.matchesTab(tab)
         openReaderTabs.removeAll { $0.id == tab.id }
-        if lastActiveReaderTabID == tab.id {
-            lastActiveReaderTabID = openReaderTabs.last?.id
-        }
+        recentTabs.remove(tab.id)
         guard wasCurrent else { return }
-        if let next = openReaderTabs.last {
-            lastActiveReaderTabID = next.id
+        if let next = openReaderTabs.first(where: { $0.id == recentTabs.lastActiveID }) ?? openReaderTabs.last {
+            recentTabs.activate(next.id)
             route = .reader(
+                tabID: next.id,
                 paperID: next.paperID,
                 projectID: next.projectID,
                 attachmentID: next.attachmentID,
@@ -320,37 +404,75 @@ public struct RootView: View {
             PaperDivider(tokens: tokens)
                 .allowsHitTesting(false)
 
-            ScrollView(.horizontal, showsIndicators: false) {
-                HStack(spacing: 6) {
-                    ForEach(openReaderTabs) { tab in
-                        ReaderTabPill(
-                            title: tab.title,
-                            isSelected: route.matchesTab(tab),
-                            tokens: tokens,
-                            onSelect: {
-                                lastActiveReaderTabID = tab.id
-                                route = .reader(
-                                    paperID: tab.paperID,
-                                    projectID: tab.projectID,
-                                    attachmentID: tab.attachmentID,
-                                    initialPage: nil
-                                )
-                            },
-                            onClose: {
-                                closeReaderTab(tab)
-                            }
-                        )
+            GeometryReader { proxy in
+                let metrics = ReaderTabBarLayout.compute(
+                    containerWidth: proxy.size.width,
+                    tabCount: openReaderTabs.count
+                )
+                let activeTabID = openReaderTabs.first(where: { route.matchesTab($0) })?.id
+                let tabRow = readerTabRow(metrics: metrics, tokens: tokens)
+
+                if metrics.needsScroll {
+                    ScrollViewReader { scrollProxy in
+                        ScrollView(.horizontal, showsIndicators: false) {
+                            tabRow
+                        }
+                        .frame(width: proxy.size.width, height: ReaderTabBarLayout.barHeight, alignment: .leading)
+                        .onAppear {
+                            guard let activeTabID else { return }
+                            scrollProxy.scrollTo(activeTabID, anchor: .center)
+                        }
+                        .onChange(of: activeTabID) { nextID in
+                            guard let nextID else { return }
+                            scrollProxy.scrollTo(nextID, anchor: .center)
+                        }
+                        .onChange(of: openReaderTabs.count) { _ in
+                            guard let activeTabID else { return }
+                            scrollProxy.scrollTo(activeTabID, anchor: .center)
+                        }
                     }
+                } else {
+                    tabRow
+                        .frame(width: proxy.size.width, height: ReaderTabBarLayout.barHeight, alignment: .leading)
                 }
-                .padding(.horizontal, 12)
-                .padding(.vertical, 6)
             }
-            .fixedSize(horizontal: false, vertical: true)
+            .frame(height: ReaderTabBarLayout.barHeight)
 
             PaperDivider(tokens: tokens)
                 .allowsHitTesting(false)
         }
         .background(tokens.backgroundPrimary)
+    }
+
+    private func readerTabRow(metrics: ReaderTabBarMetrics, tokens: ThemeTokens) -> some View {
+        HStack(spacing: metrics.spacing) {
+            ForEach(openReaderTabs) { tab in
+                ReaderTabPill(
+                    title: tab.title,
+                    isSelected: route.matchesTab(tab),
+                    metrics: metrics,
+                    tokens: tokens,
+                    onSelect: {
+                        recentTabs.activate(tab.id)
+                        route = .reader(
+                            tabID: tab.id,
+                            paperID: tab.paperID,
+                            projectID: tab.projectID,
+                            attachmentID: tab.attachmentID,
+                            initialPage: nil
+                        )
+                    },
+                    onClose: {
+                        if let index = openReaderTabs.firstIndex(where: { $0.id == tab.id }) {
+                            openReaderTabs[index].closeRequested = true
+                        }
+                    }
+                )
+                .id(tab.id)
+            }
+        }
+        .padding(.horizontal, metrics.horizontalPadding)
+        .padding(.vertical, 6)
     }
 
     // MARK: - 侧边栏
@@ -575,56 +697,35 @@ public struct RootView: View {
     }
 
     private func sidebarResizeHandle(tokens: ThemeTokens) -> some View {
-        Rectangle()
-            .fill(tokens.borderDefault)
-            .frame(width: 1)
-            .frame(maxHeight: .infinity)
-            .overlay {
-                Rectangle()
-                    .fill(Color.clear)
-                    .frame(width: 10)
-                    .contentShape(Rectangle())
-                    .gesture(
-                        DragGesture(minimumDistance: 0, coordinateSpace: .global)
-                            .onChanged { value in
-                                if sidebarDragStartWidth == nil {
-                                    sidebarDragStartWidth = sidebarWidth
-                                }
-                                guard let startWidth = sidebarDragStartWidth else {
-                                    return
-                                }
-                                var transaction = Transaction()
-                                transaction.disablesAnimations = true
-                                withTransaction(transaction) {
-                                    sidebarWidth = min(
-                                        max(startWidth + Double(value.translation.width), Self.minSidebarWidth),
-                                        Self.maxSidebarWidth
-                                    )
-                                }
-                            }
-                            .onEnded { _ in
-                                sidebarDragStartWidth = nil
-                            }
-                    )
-                    .onHover { hovering in
-                        guard hovering != isHoveringSidebarResizeHandle else { return }
-                        isHoveringSidebarResizeHandle = hovering
-                        if hovering {
-                            NSCursor.resizeLeftRight.push()
-                        } else {
-                            NSCursor.pop()
-                        }
-                    }
-                    .help("拖动调整侧边栏宽度")
-                    .accessibilityLabel("调整侧边栏宽度")
-            }
-            .onDisappear {
-                sidebarDragStartWidth = nil
-                if isHoveringSidebarResizeHandle {
-                    isHoveringSidebarResizeHandle = false
-                    NSCursor.pop()
+        PaperHorizontalResizeHandle(
+            tokens: tokens,
+            layoutWidth: 1,
+            hitWidth: 10,
+            helpText: "拖动调整侧边栏宽度",
+            accessibilityLabel: "调整侧边栏宽度",
+            onDragBegan: {
+                sidebarDragStartWidth = sidebarWidth
+            },
+            onDragChanged: { deltaX in
+                if sidebarDragStartWidth == nil {
+                    sidebarDragStartWidth = sidebarWidth
                 }
+                guard let startWidth = sidebarDragStartWidth else {
+                    return
+                }
+                var transaction = Transaction()
+                transaction.disablesAnimations = true
+                withTransaction(transaction) {
+                    sidebarWidth = min(
+                        max(startWidth + Double(deltaX), Self.minSidebarWidth),
+                        Self.maxSidebarWidth
+                    )
+                }
+            },
+            onDragEnded: {
+                sidebarDragStartWidth = nil
             }
+        )
     }
 
     @ViewBuilder
@@ -646,6 +747,7 @@ public struct RootView: View {
                                 attachmentID: tab.attachmentID,
                                 initialPage: tab.initialPage,
                                 isActiveTab: isTabActive,
+                                keepsRendererLoaded: recentTabs.keepsRenderer(for: tab.id),
                                 navigationPage: tab.navigationPage,
                                 navigationToken: tab.navigationToken,
                                 container: container,
@@ -657,6 +759,19 @@ public struct RootView: View {
                                         route = .library
                                     }
                                 },
+                                closeRequested: tab.closeRequested,
+                                onCloseResult: { saved in
+                                    guard let index = openReaderTabs.firstIndex(where: { $0.id == tab.id }) else { return }
+                                    if saved {
+                                        closeReaderTab(openReaderTabs[index])
+                                    } else {
+                                        openReaderTabs[index].closeRequested = false
+                                        let current = openReaderTabs[index]
+                                        recentTabs.activate(current.id)
+                                        route = .reader(tabID: current.id, paperID: current.paperID, projectID: current.projectID,
+                                                        attachmentID: current.attachmentID, initialPage: nil)
+                                    }
+                                },
                                 onOpenAttachment: { openedAttachmentID in
                                     let currentTitle = openReaderTabs.first(where: { $0.paperID == tab.paperID })?.title ?? ""
                                     openInReaderTab(
@@ -665,6 +780,21 @@ public struct RootView: View {
                                         projectID: tab.projectID,
                                         attachmentID: openedAttachmentID
                                     )
+                                },
+                                onAttachmentChanged: { newAttachment in
+                                    if let idx = openReaderTabs.firstIndex(where: { $0.id == tab.id }) {
+                                        openReaderTabs[idx].attachmentID = newAttachment.id
+                                        openReaderTabs[idx].isPrimaryAttachment = (newAttachment.role == .paper)
+                                        if route.matchesTab(openReaderTabs[idx]) {
+                                            route = .reader(
+                                                tabID: openReaderTabs[idx].id,
+                                                paperID: openReaderTabs[idx].paperID,
+                                                projectID: openReaderTabs[idx].projectID,
+                                                attachmentID: newAttachment.id,
+                                                initialPage: nil
+                                            )
+                                        }
+                                    }
                                 },
                                 onOpenRelatedPaper: { targetPaperID, targetAttachmentID, targetPage in
                                     openInReaderTab(
@@ -712,17 +842,32 @@ public struct RootView: View {
                 onOpenPaper: { paper in
                     openInReaderTab(paperID: paper.id, title: paper.title, projectID: nil, attachmentID: nil)
                 },
+                onOpenMatch: { paper, match in
+                    openInReaderTab(paperID: paper.id, title: paper.title, projectID: nil,
+                                    attachmentID: match.attachmentID, initialPage: match.pageIndex)
+                },
                 onOpenAttachment: { paper, attachment in
-                    openInReaderTab(paperID: paper.id, title: paper.title, projectID: nil, attachmentID: attachment.id)
+                    openInReaderTab(
+                        paperID: paper.id,
+                        title: paper.title,
+                        projectID: nil,
+                        attachmentID: attachment.role == .paper ? nil : attachment.id
+                    )
                 },
                 onOpenProject: { project in
                     route = .projectDetail(projectID: project.id)
                 },
                 onPaperDeleted: { paperID in
-                    openReaderTabs.removeAll { $0.paperID == paperID }
-                    if let lastID = lastActiveReaderTabID, !openReaderTabs.contains(where: { $0.id == lastID }) {
-                        lastActiveReaderTabID = openReaderTabs.last?.id
+                    for tab in openReaderTabs where tab.paperID == paperID {
+                        recentTabs.remove(tab.id)
                     }
+                    openReaderTabs.removeAll { $0.paperID == paperID }
+                },
+                onAttachmentDeleted: { attachment in
+                    for tab in openReaderTabs where tab.attachmentID == attachment.id {
+                        recentTabs.remove(tab.id)
+                    }
+                    openReaderTabs.removeAll { $0.attachmentID == attachment.id }
                 }
             )
         case .projects:
@@ -979,56 +1124,73 @@ private struct SidebarCollapsedUpdateButton: View {
 private struct ReaderTabPill: View {
     let title: String
     let isSelected: Bool
+    let metrics: ReaderTabBarMetrics
     let tokens: ThemeTokens
     let onSelect: () -> Void
     let onClose: () -> Void
     @Environment(\.colorScheme) private var colorScheme
+    @State private var isHoveringTab = false
     @State private var isHoveringClose = false
 
     var body: some View {
         let shape = RoundedRectangle(cornerRadius: PaperRadius.sm, style: .continuous)
+        let showsCloseButton = metrics.alwaysShowsCloseButton || isSelected || isHoveringTab
+        let leadingPadding: CGFloat = metrics.showsIcon ? 10 : (metrics.alwaysShowsCloseButton ? 8 : 6)
+        let trailingPadding: CGFloat = showsCloseButton ? (metrics.alwaysShowsCloseButton ? 5 : 3) : 6
+        let itemSpacing: CGFloat = metrics.alwaysShowsCloseButton ? 4 : 2
 
-        HStack(spacing: 4) {
+        HStack(spacing: itemSpacing) {
             Button(action: onSelect) {
                 HStack(spacing: 5) {
-                    Image(systemName: "doc.text")
-                        .font(.caption2)
+                    if metrics.showsIcon {
+                        Image(systemName: "doc.text")
+                            .font(.caption2)
+                            .fixedSize()
+                    }
                     Text(title)
                         .font(.caption.weight(isSelected ? .semibold : .regular))
                         .lineLimit(1)
-                        .frame(maxWidth: 180, alignment: .leading)
+                        .truncationMode(.tail)
+                        .frame(maxWidth: .infinity, alignment: .leading)
                 }
+                .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .leading)
                 .contentShape(Rectangle())
             }
             .buttonStyle(.plain)
+            .help(title)
+            .accessibilityLabel(title)
+            .accessibilityAddTraits(isSelected ? .isSelected : [])
 
-            Button(action: onClose) {
-                Image(systemName: "xmark")
-                    .font(.system(size: 9, weight: .bold))
-                    .foregroundStyle(isHoveringClose ? tokens.textPrimary : tokens.textSecondary)
-                    .frame(width: 18, height: 18)
-                    .background(
-                        isHoveringClose
-                            ? tokens.accentSoft.opacity(colorScheme == .dark ? 0.55 : 0.65)
-                            : Color.clear,
-                        in: Circle()
-                    )
-                    .contentShape(Circle())
+            if showsCloseButton {
+                Button(action: onClose) {
+                    Image(systemName: "xmark")
+                        .font(.system(size: 9, weight: .bold))
+                        .foregroundStyle(isHoveringClose ? tokens.textPrimary : tokens.textSecondary)
+                        .frame(width: 18, height: 18)
+                        .background(
+                            isHoveringClose
+                                ? tokens.accentSoft.opacity(colorScheme == .dark ? 0.55 : 0.65)
+                                : Color.clear,
+                            in: Circle()
+                        )
+                        .contentShape(Circle())
+                }
+                .buttonStyle(.plain)
+                .onHover { isHoveringClose = $0 }
+                .onDisappear { isHoveringClose = false }
+                .paperAnimation(PaperMotion.quick, value: isHoveringClose)
+                .help("关闭标签页")
+                .accessibilityLabel("关闭标签页")
             }
-            .buttonStyle(.plain)
-            .onHover { isHoveringClose = $0 }
-            .paperAnimation(PaperMotion.quick, value: isHoveringClose)
-            .help("关闭标签页")
-            .accessibilityLabel("关闭标签页")
         }
         .foregroundStyle(isSelected ? tokens.textPrimary : tokens.textSecondary)
-        .padding(.leading, 10)
-        .padding(.trailing, 5)
-        .padding(.vertical, 3)
+        .padding(.leading, leadingPadding)
+        .padding(.trailing, trailingPadding)
+        .frame(width: metrics.tabWidth, height: ReaderTabBarLayout.pillHeight)
         .background(
             isSelected
                 ? tokens.accentSoft.opacity(colorScheme == .dark ? 0.35 : 0.45)
-                : Color.clear,
+                : (isHoveringTab ? tokens.accentSoft.opacity(colorScheme == .dark ? 0.16 : 0.22) : Color.clear),
             in: shape
         )
         .overlay {
@@ -1036,6 +1198,9 @@ private struct ReaderTabPill: View {
                 .strokeBorder(isSelected ? tokens.borderStrong : tokens.borderSubtle, lineWidth: 1)
                 .allowsHitTesting(false)
         }
+        .contentShape(shape)
+        .onHover { isHoveringTab = $0 }
+        .paperAnimation(PaperMotion.quick, value: isHoveringTab)
     }
 }
 
@@ -1045,16 +1210,18 @@ private struct ReaderTab: Identifiable, Equatable {
     var title: String
     var projectID: String?
     var attachmentID: String?
+    var isPrimaryAttachment: Bool = true
     var initialPage: Int?
     var navigationPage: Int? = nil
     var navigationToken: UUID = UUID()
+    var closeRequested = false
 }
 
 private enum AppRoute: Equatable {
     case library
     case projects
     case projectDetail(projectID: String)
-    case reader(paperID: String, projectID: String?, attachmentID: String?, initialPage: Int?)
+    case reader(tabID: String, paperID: String, projectID: String?, attachmentID: String?, initialPage: Int?)
     case settings
 
     var isReader: Bool {
@@ -1081,8 +1248,8 @@ private enum AppRoute: Equatable {
     }
 
     func matchesTab(_ tab: ReaderTab) -> Bool {
-        if case .reader(let paperID, _, let attachmentID, _) = self {
-            return paperID == tab.paperID && attachmentID == tab.attachmentID
+        if case .reader(let tabID, _, _, _, _) = self {
+            return tabID == tab.id
         }
         return false
     }

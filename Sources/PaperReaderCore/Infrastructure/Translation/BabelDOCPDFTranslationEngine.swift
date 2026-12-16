@@ -12,6 +12,7 @@
 
 import CryptoKit
 import Foundation
+import NaturalLanguage
 import PDFKit
 
 /// 高质量排版引擎（BabelDOC / PDFMathTranslate-next）的宿主实现。
@@ -31,18 +32,24 @@ public struct BabelDOCPDFTranslationEngine: PDFFullTextTranslationEngineProvidin
     private let settingsRepository: TranslationSettingsRepository
     private let keychainService: KeychainService
     private let urlSession: URLSession
+    private let modelProfileRepository: ModelProfileRepository?
+    private let chatPreferencesRepository: ChatPreferencesRepository?
     private var fileManager: FileManager { .default }
 
     public init(
         settingsRepository: TranslationSettingsRepository,
         keychainService: KeychainService,
         rootDirectory: URL? = nil,
-        urlSession: URLSession = .shared
+        urlSession: URLSession = .shared,
+        modelProfileRepository: ModelProfileRepository? = nil,
+        chatPreferencesRepository: ChatPreferencesRepository? = nil
     ) {
         self.settingsRepository = settingsRepository
         self.keychainService = keychainService
         self.rootDirectory = rootDirectory ?? Self.defaultRootDirectory(fileManager: .default)
         self.urlSession = urlSession
+        self.modelProfileRepository = modelProfileRepository
+        self.chatPreferencesRepository = chatPreferencesRepository
     }
 
     private static func defaultRootDirectory(fileManager: FileManager) -> URL {
@@ -187,7 +194,13 @@ public struct BabelDOCPDFTranslationEngine: PDFFullTextTranslationEngineProvidin
         }
 
         let settings = try await settingsRepository.load()
-        let engine = try makeEngineConfiguration(settings: settings)
+        let fallbackProfile: ModelProfile?
+        if settings.serviceKind == .llm && settings.llmModelName.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+            fallbackProfile = try await resolveFallbackProfile()
+        } else {
+            fallbackProfile = nil
+        }
+        let engine = try makeEngineConfiguration(settings: settings, fallbackProfile: fallbackProfile)
         let glossaryEntries = settings.glossary.compactMap { entry -> SidecarJob.GlossaryEntry? in
             let source = entry.sourceTerm.trimmingCharacters(in: .whitespacesAndNewlines)
             let target = entry.targetTerm.trimmingCharacters(in: .whitespacesAndNewlines)
@@ -255,7 +268,8 @@ public struct BabelDOCPDFTranslationEngine: PDFFullTextTranslationEngineProvidin
 
     public static func makeEngineConfiguration(
         settings: TranslationSettings,
-        keychainService: KeychainService
+        keychainService: KeychainService,
+        fallbackProfile: ModelProfile? = nil
     ) throws -> SidecarJob.Engine {
         switch settings.serviceKind {
         case .google:
@@ -281,34 +295,50 @@ public struct BabelDOCPDFTranslationEngine: PDFFullTextTranslationEngineProvidin
                 region: resolvedKey == nil ? nil : resolvedRegion
             )
         case .llm:
-            let modelName = settings.llmModelName.trimmingCharacters(in: .whitespacesAndNewlines)
-            guard !modelName.isEmpty else {
+            let dedicatedModelName = settings.llmModelName.trimmingCharacters(in: .whitespacesAndNewlines)
+            let providerKind: LLMProviderKind
+            let modelName: String
+            let resolvedBaseURL: String
+            let apiKeyRef: String?
+            let keychainServiceName: String
+            let temperature: Double?
+
+            if !dedicatedModelName.isEmpty {
+                providerKind = settings.llmProviderKind
+                modelName = dedicatedModelName
+                let trimmedBaseURL = settings.llmBaseURL?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+                resolvedBaseURL = trimmedBaseURL.isEmpty ? providerKind.defaultBaseURL : trimmedBaseURL
+                apiKeyRef = settings.llmAPIKeyRef
+                keychainServiceName = KeychainConstants.translationService
+                temperature = settings.llmTemperature
+            } else if let profile = fallbackProfile,
+                      !profile.modelName.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                providerKind = profile.providerKind
+                modelName = profile.modelName.trimmingCharacters(in: .whitespacesAndNewlines)
+                resolvedBaseURL = profile.effectiveBaseURL
+                apiKeyRef = profile.apiKeyRef
+                keychainServiceName = KeychainConstants.service
+                temperature = profile.temperature
+            } else {
                 throw AppError.validation(
-                    "高质量排版引擎使用 LLM 翻译时，需要先在「设置 → 翻译」中填写模型名。"
+                    "高质量排版引擎使用 LLM 翻译时，需要先在「设置 → 翻译」或「本地 API 与模型」中配置可用模型。"
                 )
             }
 
-            let trimmedBaseURL = settings.llmBaseURL?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
-            let resolvedBaseURL = trimmedBaseURL.isEmpty ? settings.llmProviderKind.defaultBaseURL : trimmedBaseURL
             guard !resolvedBaseURL.isEmpty else {
                 throw AppError.validation(
                     "高质量排版引擎使用 LLM 翻译时，需要先在「设置 → 翻译」中配置接口地址。"
                 )
             }
 
-            let storedAPIKey = try settings.llmAPIKeyRef.flatMap { apiKeyRef in
+            let storedAPIKey = try apiKeyRef.flatMap { ref in
                 try keychainService.readSecret(
-                    service: KeychainConstants.translationService,
-                    account: apiKeyRef
+                    service: keychainServiceName,
+                    account: ref
                 )?.trimmingCharacters(in: .whitespacesAndNewlines)
             }
-            let isLocalEndpoint: Bool = {
-                guard let host = URL(string: resolvedBaseURL)?.host?.lowercased() else {
-                    return false
-                }
-                return host == "localhost" || host == "127.0.0.1" || host == "::1"
-            }()
-            let allowsKeyless = settings.llmProviderKind == .localOpenAI || isLocalEndpoint
+            let isLocalEndpoint = LLMProviderKind.isLocalHostURL(resolvedBaseURL)
+            let allowsKeyless = providerKind == .localOpenAI || isLocalEndpoint
             let resolvedAPIKey: String
             if let storedAPIKey, !storedAPIKey.isEmpty {
                 resolvedAPIKey = storedAPIKey
@@ -316,12 +346,12 @@ public struct BabelDOCPDFTranslationEngine: PDFFullTextTranslationEngineProvidin
                 resolvedAPIKey = "local-no-key"
             } else {
                 throw AppError.validation(
-                    "高质量排版引擎使用 LLM 翻译时，需要先在「设置 → 翻译」中配置 API 密钥。"
+                    "高质量排版引擎使用 LLM 翻译时，需要先在「设置 → 翻译」或「本地 API 与模型」中配置 API 密钥。"
                 )
             }
 
             let engineKind: String
-            switch settings.llmProviderKind {
+            switch providerKind {
             case .anthropic:
                 engineKind = "anthropic"
             case .gemini:
@@ -335,22 +365,44 @@ public struct BabelDOCPDFTranslationEngine: PDFFullTextTranslationEngineProvidin
                 baseURL: resolvedBaseURL,
                 apiKey: resolvedAPIKey,
                 model: modelName,
-                temperature: settings.llmTemperature.map { String($0) }
+                temperature: temperature.map { String($0) }
             )
         }
     }
 
-    private func makeEngineConfiguration(settings: TranslationSettings) throws -> SidecarJob.Engine {
-        try Self.makeEngineConfiguration(settings: settings, keychainService: keychainService)
+    private func makeEngineConfiguration(
+        settings: TranslationSettings,
+        fallbackProfile: ModelProfile? = nil
+    ) throws -> SidecarJob.Engine {
+        try Self.makeEngineConfiguration(
+            settings: settings,
+            keychainService: keychainService,
+            fallbackProfile: fallbackProfile
+        )
+    }
+
+    private func resolveFallbackProfile() async throws -> ModelProfile? {
+        guard let modelProfileRepository else {
+            return nil
+        }
+        if let lastID = try? await chatPreferencesRepository?.load().lastModelProfileID,
+           let preferred = try await modelProfileRepository.find(id: lastID),
+           !preferred.modelName.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+            return preferred
+        }
+        if let defaultProfile = try await modelProfileRepository.defaultProfile(),
+           !defaultProfile.modelName.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+            return defaultProfile
+        }
+        return try await modelProfileRepository.list().first {
+            !$0.modelName.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+        }
     }
 
     public static func detectSourceLanguage(sampleText: String, targetLanguage: String) -> String {
         let normalizedTarget = targetLanguage
             .trimmingCharacters(in: .whitespacesAndNewlines)
             .lowercased()
-        guard normalizedTarget.hasPrefix("en") else {
-            return "en"
-        }
 
         var kanaCount = 0
         var hangulCount = 0
@@ -371,23 +423,50 @@ public struct BabelDOCPDFTranslationEngine: PDFFullTextTranslationEngineProvidin
         }
 
         if kanaCount >= 2 {
-            return "ja"
+            return normalizedTarget.hasPrefix("ja") ? "en" : "ja"
         }
         if hangulCount >= 2 {
-            return "ko"
+            return normalizedTarget.hasPrefix("ko") ? "en" : "ko"
         }
         if cjkCount >= 2 {
-            return "zh-CN"
+            return normalizedTarget.hasPrefix("zh") ? "en" : "zh-CN"
         }
+
+        let trimmedSample = String(sampleText.trimmingCharacters(in: .whitespacesAndNewlines).prefix(2_000))
+        if !trimmedSample.isEmpty {
+            let recognizer = NLLanguageRecognizer()
+            recognizer.processString(trimmedSample)
+            if let dominant = recognizer.dominantLanguage {
+                switch dominant {
+                case .japanese:
+                    return normalizedTarget.hasPrefix("ja") ? "en" : "ja"
+                case .korean:
+                    return normalizedTarget.hasPrefix("ko") ? "en" : "ko"
+                case .simplifiedChinese, .traditionalChinese:
+                    return normalizedTarget.hasPrefix("zh") ? "en" : "zh-CN"
+                case .russian:
+                    return normalizedTarget.hasPrefix("ru") ? "en" : "ru"
+                case .german:
+                    return normalizedTarget.hasPrefix("de") ? "en" : "de"
+                case .french:
+                    return normalizedTarget.hasPrefix("fr") ? "en" : "fr"
+                case .spanish:
+                    return normalizedTarget.hasPrefix("es") ? "en" : "es"
+                case .italian:
+                    return normalizedTarget.hasPrefix("it") ? "en" : "it"
+                case .portuguese:
+                    return normalizedTarget.hasPrefix("pt") ? "en" : "pt"
+                default:
+                    break
+                }
+            }
+        }
+
         return "en"
     }
 
     private static func sourceLanguage(for url: URL, targetLanguage: String) -> String {
-        let normalizedTarget = targetLanguage
-            .trimmingCharacters(in: .whitespacesAndNewlines)
-            .lowercased()
-        guard normalizedTarget.hasPrefix("en"),
-              let document = PDFDocument(url: url),
+        guard let document = PDFDocument(url: url),
               document.pageCount > 0 else {
             return "en"
         }
@@ -431,9 +510,15 @@ public struct BabelDOCPDFTranslationEngine: PDFFullTextTranslationEngineProvidin
         return destination
     }
 
-    /// 上游产物名形如 `<标题>.no_watermark.zh-CN.dual`，这里还原出原始标题。
+    /// 上游产物名形如 `<标题>.no_watermark.zh-CN.dual`，这里还原出原始标题并移除内部存储前导 UUID 前缀。
     public static func originalTitle(from engineFileName: String) -> String {
         var name = engineFileName
+        if let uuidPrefixRange = name.range(
+            of: #"^[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}_"#,
+            options: .regularExpression
+        ) {
+            name.removeSubrange(uuidPrefixRange)
+        }
         for marker in [".no_watermark", ".watermarked"] {
             if let range = name.range(of: marker) {
                 name = String(name[..<range.lowerBound])
@@ -481,7 +566,7 @@ public struct BabelDOCPDFTranslationEngine: PDFFullTextTranslationEngineProvidin
             stdout.fileHandleForReading.readabilityHandler = nil
             stderr.fileHandleForReading.readabilityHandler = nil
             processBox.terminate()
-            process.waitUntilExit()
+            Self.reapProcessInBackground(process)
         }
 
         let timeoutTask = Task {
@@ -559,12 +644,12 @@ public struct BabelDOCPDFTranslationEngine: PDFFullTextTranslationEngineProvidin
 
         try process.run()
         let processBox = ProcessBox(process)
-        // 取消或抛错时也要回收子进程与管道句柄，避免留下僵尸进程或句柄回调。
+        // 取消或抛错时也要回收子进程与管道句柄，避免留下僵尸进程或阻塞并发线程池。
         defer {
             stdoutPipe.fileHandleForReading.readabilityHandler = nil
             stderrPipe.fileHandleForReading.readabilityHandler = nil
             processBox.terminate()
-            process.waitUntilExit()
+            Self.reapProcessInBackground(process)
         }
 
         var output = JobOutput(didFinish: false, failureMessage: nil, seconds: 0)
@@ -601,7 +686,7 @@ public struct BabelDOCPDFTranslationEngine: PDFFullTextTranslationEngineProvidin
             processBox.terminate()
         }
 
-        process.waitUntilExit()
+        await Self.waitForTermination(process)
         stdoutPipe.fileHandleForReading.readabilityHandler = nil
         stderrPipe.fileHandleForReading.readabilityHandler = nil
 
@@ -618,6 +703,50 @@ public struct BabelDOCPDFTranslationEngine: PDFFullTextTranslationEngineProvidin
                 : "翻译引擎异常退出：\(stderrText)"
         }
         return output
+    }
+
+    private static func reapProcessInBackground(_ process: Process) {
+        guard process.isRunning else { return }
+        DispatchQueue.global(qos: .utility).async {
+            if process.isRunning {
+                process.waitUntilExit()
+            }
+        }
+    }
+
+    private static func waitForTermination(_ process: Process) async {
+        guard process.isRunning else { return }
+        final class ResumeGate: @unchecked Sendable {
+            private let lock = NSLock()
+            private var resumed = false
+            private let continuation: CheckedContinuation<Void, Never>
+
+            init(_ continuation: CheckedContinuation<Void, Never>) {
+                self.continuation = continuation
+            }
+
+            func resumeOnce() {
+                lock.lock()
+                guard !resumed else {
+                    lock.unlock()
+                    return
+                }
+                resumed = true
+                lock.unlock()
+                continuation.resume()
+            }
+        }
+
+        await withCheckedContinuation { (continuation: CheckedContinuation<Void, Never>) in
+            let gate = ResumeGate(continuation)
+            process.terminationHandler = { _ in
+                gate.resumeOnce()
+            }
+            if !process.isRunning {
+                process.terminationHandler = nil
+                gate.resumeOnce()
+            }
+        }
     }
 
     private static func childEnvironment() -> [String: String] {

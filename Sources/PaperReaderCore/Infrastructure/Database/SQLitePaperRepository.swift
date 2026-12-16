@@ -55,6 +55,21 @@ public final class SQLitePaperRepository: PaperRepository, @unchecked Sendable {
         )
     }
 
+    public func recordOpen(paper: Paper, at date: Date) async throws -> Paper {
+        // 打开阅读器只更新阅读记录，防止旧快照覆盖刚编辑的题录或已读状态。
+        try database.execute(
+            """
+            UPDATE papers SET last_opened_at = ?,
+                reading_status = CASE WHEN reading_status = ? THEN ? ELSE reading_status END
+            WHERE id = ?;
+            """,
+            bindings: [.text(DateCoding.encode(date)), .text(PaperReadingStatus.unread.rawValue),
+                       .text(PaperReadingStatus.reading.rawValue), .text(paper.id)]
+        )
+        guard let updated = try await find(id: paper.id) else { throw AppError.notFound("未找到指定论文。") }
+        return updated
+    }
+
     public func list() async throws -> [Paper] {
         let rows = try database.query("SELECT * FROM papers ORDER BY updated_at DESC;")
         return try rows.map(Paper.fromRow)

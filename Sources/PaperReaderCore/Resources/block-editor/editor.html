@@ -299,6 +299,8 @@
 const { Editor, StarterKit, Image, Markdown } = window.TiptapEditor
 
 let isSettingContent = false
+// 未编辑时保留原文的空行、列表和公式格式，避免只打开再关闭就重写笔记。
+let uneditedMarkdown = null
 let isPreviewMode = false
 
 // 注册自定义 Link Mark，使 [第 N 页](paperreader-page://N) 与外部安全链接在默认编辑模式下即可点击且保存不丢失
@@ -388,6 +390,7 @@ const editor = new Editor({
   onUpdate: ({ editor }) => {
     updateLiveMathPreview()
     if (isSettingContent) return
+    uneditedMarkdown = null
     const md = cleanSerializedMarkdown(editor.storage.markdown.getMarkdown())
     window.webkit.messageHandlers.contentChange.postMessage({ markdown: md })
   },
@@ -866,8 +869,12 @@ window.applyTheme = function(vars) {
 // Swift → JS: 加载 Markdown 内容
 window.loadMarkdown = function(md) {
   isSettingContent = true
-  editor.commands.setContent(md)
-  isSettingContent = false
+  try {
+    editor.commands.setContent(md)
+    uneditedMarkdown = md
+  } finally {
+    isSettingContent = false
+  }
   if (isPreviewMode) {
     document.getElementById('markdownPreview').innerHTML = renderMarkdownPreview(cleanSerializedMarkdown(editor.storage.markdown.getMarkdown()))
   }
@@ -876,7 +883,7 @@ window.loadMarkdown = function(md) {
 
 // Swift → JS: 获取当前 Markdown 内容
 window.getMarkdown = function() {
-  return cleanSerializedMarkdown(editor.storage.markdown.getMarkdown())
+  return uneditedMarkdown ?? cleanSerializedMarkdown(editor.storage.markdown.getMarkdown())
 }
 
 // Swift → JS: 插入图片

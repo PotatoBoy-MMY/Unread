@@ -1,3 +1,12 @@
+<!--
+  popup.html — 不读论文 Connector 弹窗界面
+
+  作用：展示本地服务连接状态、当前网页识别到的论文预览、快速保存文件夹选择器与「保存论文」主按钮。
+  运行：由 Chrome 浏览器点击扩展图标时自动加载执行（配套 popup.css 与 popup.js）。
+  输入：当前激活标签页的论文元数据，以及本地服务返回的文献库文件夹列表与最近保存文件夹。
+  输出：将选定文件夹与论文抓取值提交至本地不读论文客户端，或在保存后直接改存文件夹。
+  注意事项：实际 PDF 下载与入库均由本机客户端完成；保存后在弹窗未关闭前切换文件夹会即时移动该论文。
+-->
 <!doctype html>
 <html lang="zh-CN">
   <head>
@@ -9,7 +18,22 @@
   <body>
     <main>
       <header>
-        <h1>不读论文</h1>
+        <div class="header-top">
+          <h1>不读论文</h1>
+          <div class="port-control">
+            <span class="port-prefix">127.0.0.1:</span>
+            <input
+              id="port-input"
+              class="port-input"
+              type="number"
+              min="1024"
+              max="65535"
+              value="23192"
+              aria-label="本机服务端口"
+            >
+            <button id="port-apply" class="port-apply" type="button">连接</button>
+          </div>
+        </div>
         <p id="status">正在连接本机服务...</p>
       </header>
 
@@ -19,7 +43,48 @@
         <div id="paper-url" class="url"></div>
       </section>
 
-      <button id="save-button" type="button" disabled>保存论文</button>
+      <section id="folder-section">
+        <div class="field-header">
+          <span class="label">保存到</span>
+        </div>
+
+        <button
+          id="folder-trigger"
+          class="folder-trigger"
+          type="button"
+          aria-haspopup="listbox"
+          aria-expanded="false"
+          disabled
+        >
+          <svg class="folder-icon" viewBox="0 0 16 16" aria-hidden="true">
+            <path
+              d="M1.75 3A1.25 1.25 0 0 0 .5 4.25v7.5C.5 12.44 1.06 13 1.75 13h12.5c.69 0 1.25-.56 1.25-1.25v-5.5C15.5 5.56 14.94 5 14.25 5H8.06L6.72 3.44A1.25 1.25 0 0 0 5.77 3H1.75Z"
+              fill="currentColor"
+            />
+          </svg>
+          <span id="folder-trigger-label" class="folder-trigger-label">全部论文</span>
+          <svg class="folder-chevron" viewBox="0 0 16 16" aria-hidden="true">
+            <path
+              d="M4.22 6.22a.75.75 0 0 1 1.06 0L8 8.94l2.72-2.72a.75.75 0 1 1 1.06 1.06l-3.25 3.25a.75.75 0 0 1-1.06 0L4.22 7.28a.75.75 0 0 1 0-1.06Z"
+              fill="currentColor"
+            />
+          </svg>
+        </button>
+
+        <div id="folder-panel" class="folder-panel" hidden>
+          <input
+            id="folder-search"
+            class="folder-search"
+            type="search"
+            placeholder="搜索文件夹..."
+            autocomplete="off"
+            spellcheck="false"
+          >
+          <div id="folder-list" class="folder-list" role="listbox" aria-label="保存文件夹"></div>
+        </div>
+      </section>
+
+      <button id="save-button" class="primary-button" type="button" disabled>保存论文</button>
       <p id="message" role="status"></p>
     </main>
     <script src="popup.js"></script>

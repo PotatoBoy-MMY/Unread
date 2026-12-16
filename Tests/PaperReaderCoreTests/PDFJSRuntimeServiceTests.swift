@@ -107,7 +107,7 @@ final class PDFJSRuntimeServiceTests: XCTestCase {
         defer { service.cleanupRuntimeFiles() }
 
         _ = try service.prepareViewer(documentURL: documentURL, currentPage: 1, zoomScale: 1)
-        // 第二次调用覆盖已有 runtime 目录时也应同步刷新 build 资源
+        // 替换文档快照后仍应从资源包提供同一套脚本
         _ = try service.prepareViewer(documentURL: documentURL, currentPage: 1, zoomScale: 1)
 
         let mapperResponse = try service.resourceResponse(for: URL(string: "\(PDFJSRuntimeService.scheme)://reader/build/dark_color_mapper.mjs")!)
@@ -169,6 +169,33 @@ final class PDFJSRuntimeServiceTests: XCTestCase {
         XCTAssertTrue(viewerScript.contains("paperReaderSetImmersiveMode"))
         XCTAssertTrue(viewerScript.contains("SCROLLBAR_IDLE_HIDE_DELAY_MS"))
         XCTAssertTrue(viewerScript.contains("detectActiveScrollbarAxes"))
+    }
+
+    func testReadersShareStaticAssetsAndKeepSeparatePDFSnapshots() throws {
+        let root = try temporaryDirectory()
+        defer { try? FileManager.default.removeItem(at: root) }
+        let source = root.appendingPathComponent("sample.pdf")
+        let first = PDFJSRuntimeService(temporaryDirectory: root)
+        let second = PDFJSRuntimeService(temporaryDirectory: root)
+        let pdf = try XCTUnwrap(URL(string: "\(PDFJSRuntimeService.scheme)://reader/current.pdf"))
+        let script = try XCTUnwrap(URL(string: "\(PDFJSRuntimeService.scheme)://reader/viewer.js"))
+        let original = Data("%PDF-1.7\nfirst".utf8)
+        let replacement = Data("%PDF-1.7\nsecond".utf8)
+        try original.write(to: source)
+        _ = try first.prepareViewer(documentURL: source, currentPage: 0, zoomScale: 1)
+        try replacement.write(to: source, options: .atomic)
+        _ = try second.prepareViewer(documentURL: source, currentPage: 1, zoomScale: 1)
+        XCTAssertEqual(try first.resourceResponse(for: pdf).data, original)
+        XCTAssertEqual(try second.resourceResponse(for: pdf).data, replacement)
+        let files = try FileManager.default.contentsOfDirectory(atPath: first.runtimeDirectory.path)
+        XCTAssertEqual(files, ["current.pdf"])
+        let viewer = try first.resourceResponse(for: script)
+        first.cleanupRuntimeFiles()
+        XCTAssertThrowsError(try first.resourceResponse(for: script))
+        XCTAssertThrowsError(try first.resourceResponse(for: pdf))
+        XCTAssertEqual(try second.resourceResponse(for: script).data, viewer.data)
+        XCTAssertEqual(try second.resourceResponse(for: pdf).data, replacement)
+        second.cleanupRuntimeFiles()
     }
 
     func testResourceResponseRejectsPathTraversalOutsideRuntimeRoot() throws {

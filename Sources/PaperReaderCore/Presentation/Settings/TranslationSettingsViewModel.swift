@@ -26,6 +26,7 @@ final class TranslationSettingsViewModel: ObservableObject {
 
     // MARK: LLM 翻译配置（全文翻译与划词翻译共用）
     @Published var llmProviderKind: LLMProviderKind = .openAI
+    @Published var llmAPIProtocol: LLMAPIProtocol = .providerDefault
     @Published var llmBaseURL = ""
     @Published var llmModelName = ""
     @Published var llmAPIKey = ""
@@ -144,6 +145,7 @@ final class TranslationSettingsViewModel: ObservableObject {
             hasStoredMicrosoftAPIKey = loadTranslationSettingsUseCase.microsoftAPIKeyExists(for: settings)
             pendingClearMicrosoftAPIKey = false
             llmProviderKind = settings.llmProviderKind
+            llmAPIProtocol = settings.llmAPIProtocol
             llmBaseURL = settings.llmBaseURL ?? ""
             llmModelName = settings.llmModelName
             llmTemperature = settings.llmTemperature ?? 0.2
@@ -181,6 +183,7 @@ final class TranslationSettingsViewModel: ObservableObject {
             )
             serviceKind = settings.serviceKind
             llmProviderKind = settings.llmProviderKind
+            llmAPIProtocol = settings.llmAPIProtocol
             llmBaseURL = settings.llmBaseURL ?? ""
             llmModelName = settings.llmModelName
             llmTemperature = settings.llmTemperature ?? 0.2
@@ -289,6 +292,11 @@ final class TranslationSettingsViewModel: ObservableObject {
         let shouldResetBaseURL = trimmedBaseURL.isEmpty
             || LLMProviderKind.allCases.contains { $0.defaultBaseURL == trimmedBaseURL }
         llmProviderKind = kind
+        if !kind.supportsCustomAPIProtocol {
+            llmAPIProtocol = .providerDefault
+        } else if kind == .localOpenAI && llmAPIProtocol == .providerDefault {
+            llmAPIProtocol = .openAIChatCompletions
+        }
         connectionTestMessage = nil
         if shouldResetBaseURL {
             llmBaseURL = kind.defaultBaseURL
@@ -319,7 +327,8 @@ final class TranslationSettingsViewModel: ObservableObject {
                 llmAPIKey: llmAPIKey,
                 llmTemperature: llmTemperature,
                 glossary: glossary,
-                enableOCRFallback: enableOCRFallback
+                enableOCRFallback: enableOCRFallback,
+                llmAPIProtocol: llmAPIProtocol
             )
             serviceKind = settings.serviceKind
             targetLanguage = settings.targetLanguage
@@ -329,6 +338,7 @@ final class TranslationSettingsViewModel: ObservableObject {
             hasStoredMicrosoftAPIKey = loadTranslationSettingsUseCase.microsoftAPIKeyExists(for: settings)
             pendingClearMicrosoftAPIKey = false
             llmProviderKind = settings.llmProviderKind
+            llmAPIProtocol = settings.llmAPIProtocol
             llmBaseURL = settings.llmBaseURL ?? ""
             llmModelName = settings.llmModelName
             llmTemperature = settings.llmTemperature ?? 0.2
@@ -431,9 +441,12 @@ final class TranslationSettingsViewModel: ObservableObject {
                 let storedSettings = try await loadTranslationSettingsUseCase.execute()
                 resolvedKey = loadTranslationSettingsUseCase.readLLMAPIKey(for: storedSettings)?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
             }
+            let resolvedProtocol = (llmAPIProtocol == .providerDefault && llmProviderKind == .localOpenAI)
+                ? .openAIChatCompletions
+                : llmAPIProtocol
             let result = try await testModelConnectionUseCase.execute(
                 providerKind: llmProviderKind,
-                apiProtocol: llmProviderKind == .localOpenAI ? .openAIChatCompletions : .providerDefault,
+                apiProtocol: resolvedProtocol,
                 baseURL: llmBaseURL,
                 modelName: llmModelName,
                 apiKey: resolvedKey

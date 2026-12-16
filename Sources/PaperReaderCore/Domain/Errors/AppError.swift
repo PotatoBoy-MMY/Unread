@@ -21,7 +21,7 @@ public enum AppError: LocalizedError, Equatable {
         case .missingAttachment:
             return "该论文没有可读取的 PDF 附件。"
         case .invalidPDF:
-            return "所选文件不是 PDF 格式。"
+            return "无法打开 PDF，请检查文件格式、完整性或密码保护。"
         case .notFound(let message):
             return message
         case .validation(let message):

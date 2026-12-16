@@ -55,17 +55,23 @@ public struct PaperTextChunker: Sendable {
         var chunks: [PaperTextChunk] = []
         var offset = document.text.startIndex
         var chunkIndex = 0
+        var offsetPosition = 0
+        var firstSegment = 0
 
         while offset < document.text.endIndex {
             let end = chunkEnd(in: document.text, from: offset)
             if let bodyRange = trimmedBodyRange(in: document.text, range: offset..<end) {
                 let body = String(document.text[bodyRange])
-                let documentCharStart = document.text.distance(from: document.text.startIndex, to: bodyRange.lowerBound)
-                let documentCharEnd = document.text.distance(from: document.text.startIndex, to: bodyRange.upperBound)
-                let pageRange = pageRange(
-                    for: documentCharStart..<documentCharEnd,
-                    segments: document.segments
-                )
+                // 游标只向前移动，避免每个分块从文档开头重新统计字符和遍历所有页面。
+                let documentCharStart = offsetPosition + document.text.distance(from: offset, to: bodyRange.lowerBound)
+                let documentCharEnd = documentCharStart + body.count
+                while firstSegment + 1 < document.segments.count && document.segments[firstSegment].end <= documentCharStart {
+                    firstSegment += 1
+                }
+                var lastSegment = firstSegment
+                while lastSegment + 1 < document.segments.count && document.segments[lastSegment + 1].start < documentCharEnd {
+                    lastSegment += 1
+                }
                 chunks.append(PaperTextChunk(
                     id: UUID().uuidString,
                     paperID: paperID,
@@ -74,8 +80,8 @@ public struct PaperTextChunker: Sendable {
                     chunkIndex: chunkIndex,
                     text: body,
                     searchableText: Self.searchableText(body),
-                    pageStart: pageRange.lowerBound,
-                    pageEnd: pageRange.upperBound,
+                    pageStart: document.segments[firstSegment].pageIndex,
+                    pageEnd: document.segments[lastSegment].pageIndex,
                     documentCharStart: documentCharStart,
                     documentCharEnd: documentCharEnd,
                     tokenEstimate: Self.estimatedTokens(for: body),
@@ -89,7 +95,9 @@ public struct PaperTextChunker: Sendable {
                 break
             }
             let nextOffset = overlapStart(in: document.text, before: end)
-            offset = nextOffset > offset ? nextOffset : end
+            let next = nextOffset > offset ? nextOffset : end
+            offsetPosition += document.text.distance(from: offset, to: next)
+            offset = next
         }
 
         return chunks
@@ -162,9 +170,9 @@ public struct PaperTextChunker: Sendable {
             if !text.isEmpty {
                 text += "\n\n"
             }
-            let start = text.count
+            let start = segments.last.map { $0.end + 2 } ?? 0
             text += pageText
-            segments.append(PageSegment(pageIndex: page.pageIndex, start: start, end: text.count))
+            segments.append(PageSegment(pageIndex: page.pageIndex, start: start, end: start + pageText.count))
         }
 
         return NormalizedDocument(text: text, segments: segments)
@@ -189,16 +197,6 @@ public struct PaperTextChunker: Sendable {
             return nil
         }
         return start..<end
-    }
-
-    private func pageRange(for characterRange: Range<Int>, segments: [PageSegment]) -> ClosedRange<Int> {
-        let matched = segments.filter { segment in
-            segment.end > characterRange.lowerBound && segment.start < characterRange.upperBound
-        }
-        guard let first = matched.first, let last = matched.last else {
-            return 0...0
-        }
-        return first.pageIndex...last.pageIndex
     }
 }
 
@@ -638,15 +636,51 @@ public struct RebuildPaperTextIndexUseCase: Sendable {
     }
 
     @discardableResult
-    public func execute(paperID: String) async throws -> PaperTextIndex? {
+    public func execute(paperID: String, attachmentIDs: Set<String>? = nil) async throws -> PaperTextIndex? {
         guard let paper = try await paperRepository.find(id: paperID) else {
             throw AppError.notFound("未找到指定论文。")
         }
-        let textIndex = try await ensureIndexUseCase.executeAllIndexableAttachments(paper: paper, forceRebuild: true).first
-        if let ragIndexUseCase {
-            _ = try? await ragIndexUseCase.execute(paper: paper, forceRebuild: true, rebuildTextIndex: false)
+        return try await ensureIndexUseCase.indexSources(
+            of: paper, attachmentIDs: attachmentIDs, forceRebuild: true, rag: ragIndexUseCase
+        )
+    }
+}
+
+private extension EnsurePaperTextIndexUseCase {
+    /// 按附件分别处理。坏附件仍会报告错误，同时允许后续来源完成索引。
+    @discardableResult
+    func indexSources(
+        of paper: Paper, attachmentIDs: Set<String>? = nil, forceRebuild: Bool = false,
+        rag: EnsurePaperRAGIndexUseCase?
+    ) async throws -> PaperTextIndex? {
+        let sources = try await indexableAttachments(for: paper)
+        var first: PaperTextIndex?
+        var firstError: Error?
+        for file in sources where attachmentIDs?.contains(file.id) ?? true {
+            try Task.checkCancellation()
+            do {
+                let index = try await execute(paper: paper, attachment: file, forceRebuild: forceRebuild)
+                if first == nil { first = index }
+            } catch is CancellationError {
+                throw CancellationError()
+            } catch {
+                if firstError == nil { firstError = error }
+                continue
+            }
+            if let rag, file.previewKind != .image {
+                do {
+                    _ = try await rag.execute(paper: paper, attachment: file, forceRebuild: forceRebuild, rebuildTextIndex: false)
+                } catch is CancellationError {
+                    throw CancellationError()
+                } catch {
+                    // 词法索引仍可用，向量索引的错误已由执行器记录。
+                    continue
+                }
+            }
         }
-        return textIndex
+        try Task.checkCancellation()
+        if let firstError { throw firstError }
+        return first
     }
 }
 
@@ -702,11 +736,11 @@ public struct WarmPaperTextIndexUseCase: Sendable {
         guard let paper = try await paperRepository.find(id: paperID) else {
             throw AppError.notFound("未找到指定论文。")
         }
-        let textIndex = try await ensureIndexUseCase.executeAllIndexableAttachments(paper: paper).first
-        if let ragIndexUseCase {
-            _ = try? await ragIndexUseCase.execute(paper: paper)
-        }
-        return textIndex
+        return try await ensureIndexUseCase.indexSources(of: paper, rag: ragIndexUseCase)
+    }
+
+    func warmSources(of paper: Paper, attachmentIDs: Set<String>) async throws {
+        try await ensureIndexUseCase.indexSources(of: paper, attachmentIDs: attachmentIDs, rag: ragIndexUseCase)
     }
 
     public func executeBestEffort(paperIDs: [String]) async throws {
@@ -771,18 +805,15 @@ public struct EnsurePaperRAGIndexUseCase: Sendable {
         forceRebuild: Bool = false,
         rebuildTextIndex: Bool = true
     ) async throws -> PaperTextEmbeddingIndex? {
-        guard try await ensureTextIndexUseCase.execute(
+        guard let textIndex = try await ensureTextIndexUseCase.execute(
             paper: paper,
             attachment: attachment,
             forceRebuild: forceRebuild && rebuildTextIndex
-        ) != nil else {
+        ), textIndex.chunkCount > 0 else {
             return nil
         }
-        let chunks = try await indexRepository.chunks(paperID: paper.id, attachmentID: attachment.id)
-        guard !chunks.isEmpty else {
-            return nil
-        }
-
+        // 图片识别结果只在本机建立词法索引，导入图片不触发向量服务上传。
+        guard attachment.previewKind != .image else { return nil }
         let expectedIdentity = await embeddingProvider.activeIdentity()
         if !forceRebuild,
            let existing = try await indexRepository.embeddingIndex(
@@ -793,10 +824,13 @@ public struct EnsurePaperRAGIndexUseCase: Sendable {
                 modelVersion: expectedIdentity.version
            ),
            existing.state == .ready,
-           existing.chunkCount == chunks.count {
+           existing.chunkCount == textIndex.chunkCount {
             return existing
         }
 
+        try Task.checkCancellation()
+        let chunks = try await indexRepository.chunks(paperID: paper.id, attachmentID: attachment.id)
+        guard !chunks.isEmpty else { return nil }
         let now = Date()
         var resolvedIdentity = expectedIdentity
         do {
@@ -809,6 +843,7 @@ public struct EnsurePaperRAGIndexUseCase: Sendable {
                 let end = min(chunks.count, start + Limits.embeddingBatchSize)
                 let batch = Array(chunks[start..<end])
                 let result = try await embeddingProvider.embeddingsWithIdentity(for: batch.map(\.text))
+                try Task.checkCancellation()
                 let embeddings = result.embeddings
                 guard embeddings.count == batch.count else {
                     throw AppError.validation("嵌入服务返回数量与 chunk 数量不一致。")
@@ -870,6 +905,7 @@ public struct EnsurePaperRAGIndexUseCase: Sendable {
                 createdAt: now,
                 updatedAt: now
             )
+            try Task.checkCancellation()
             try await indexRepository.replaceEmbeddingIndex(index, records: records)
             return index
         } catch let error as CancellationError {
@@ -924,15 +960,13 @@ public struct WarmProjectTextIndexesUseCase: Sendable {
         }
 
         let statuses = try await listStatusUseCase.execute(projectID: projectID)
-        var warmedPaperIDs = Set<String>()
-        for status in statuses where status.isIndexable && !status.isExcluded && shouldWarm(status.state, retryFailed: retryFailed) {
-            guard !warmedPaperIDs.contains(status.paper.id) else {
-                continue
-            }
-            warmedPaperIDs.insert(status.paper.id)
+        let pending = statuses.filter { $0.isIndexable && !$0.isExcluded && shouldWarm($0.state, retryFailed: retryFailed) }
+        let grouped = Dictionary(grouping: pending, by: { $0.paper.id })
+        for sources in grouped.values {
+            guard let paper = sources.first?.paper else { continue }
             try Task.checkCancellation()
             do {
-                _ = try await warmIndexUseCase.execute(paperID: status.paper.id)
+                try await warmIndexUseCase.warmSources(of: paper, attachmentIDs: Set(sources.compactMap(\.attachmentID)))
             } catch let error as CancellationError {
                 throw error
             } catch {
@@ -1008,7 +1042,6 @@ public struct RetrievePaperTextChunksUseCase: Sendable {
             papersByID[paper.id] = paper
             let attachments = try await ensureIndexUseCase.indexableAttachments(for: paper)
             for attachment in attachments {
-                try await ensureSearchIndexIfNeeded(paper: paper, attachment: attachment)
                 attachmentsByID[attachment.id] = attachment
                 scopes.append(PaperTextSearchScope(paperID: paper.id, attachmentID: attachment.id))
             }
@@ -1019,6 +1052,12 @@ public struct RetrievePaperTextChunksUseCase: Sendable {
             return []
         }
 
+        for scope in scopes {
+            try Task.checkCancellation()
+            guard let paper = papersByID[scope.paperID], let attachment = attachmentsByID[scope.attachmentID] else { continue }
+            try await ensureSearchIndexIfNeeded(paper: paper, attachment: attachment)
+        }
+        try Task.checkCancellation()
         let initialHits = try await retrieveInitialHits(
             scopes: scopes,
             queryPlan: queryPlan,
@@ -1034,15 +1073,25 @@ public struct RetrievePaperTextChunksUseCase: Sendable {
             sectionKey: queryPlan.requestedSectionKey,
             limit: max(limit * 4, 12)
         )
+        try Task.checkCancellation()
         let queryEmbeddingResult = await resolveQueryEmbedding(query: query)
+        try Task.checkCancellation()
         let semanticCandidates = try await semanticCandidatePoolIfNeeded(
             scopes: scopes,
             queryEmbeddingResult: queryEmbeddingResult,
             existingHits: initialHits,
             limit: max(limit * 8, 48)
         )
-        let directHits = pageHits + sectionHits + initialHits + semanticCandidates
-        let directHitIDs = Set(directHits.filter { $0.score > 0.011 }.map(\.chunk.id))
+        let lexicalHits = pageHits + sectionHits + initialHits
+        var lexicalScoreByID: [String: Double] = [:]
+        for hit in lexicalHits where hit.score > 0.011 {
+            lexicalScoreByID[hit.chunk.id] = max(lexicalScoreByID[hit.chunk.id] ?? 0, hit.score)
+        }
+        let lexicalHitIDs = Set(lexicalScoreByID.keys)
+        let directHits = lexicalHits + semanticCandidates
+        let directHitIDs = lexicalHitIDs.union(
+            semanticCandidates.filter { $0.score > 0.011 }.map(\.chunk.id)
+        )
         let expansion = try await neighborExpandedHits(
             hits: directHits,
             directHitIDs: directHitIDs,
@@ -1052,6 +1101,7 @@ public struct RetrievePaperTextChunksUseCase: Sendable {
         let rankedHits = await rerankedHits(
             expansion.hits,
             directHitIDs: directHitIDs,
+            lexicalScoreByID: lexicalScoreByID,
             neighborSeedByChunkID: expansion.neighborSeedByChunkID,
             queryEmbeddingResult: queryEmbeddingResult,
             queryPlan: queryPlan,
@@ -1288,6 +1338,7 @@ public struct RetrievePaperTextChunksUseCase: Sendable {
     private func rerankedHits(
         _ hits: [PaperTextChunkSearchHit],
         directHitIDs: Set<String>,
+        lexicalScoreByID: [String: Double],
         neighborSeedByChunkID: [String: String],
         queryEmbeddingResult: (identity: TextEmbeddingIdentity, embedding: TextEmbedding)?,
         queryPlan: RetrievalQueryPlan,
@@ -1298,19 +1349,26 @@ public struct RetrievePaperTextChunksUseCase: Sendable {
         let semanticScores = await semanticScores(queryEmbeddingResult: queryEmbeddingResult, hits: hits, scopes: scopes)
         let scopeOrder = scopeOrderByFirstOccurrence(scopes)
 
-        let lexicalRankedIDs = hits
-            .filter { directHitIDs.contains($0.chunk.id) && $0.score > 0.011 }
-            .sorted { $0.score > $1.score }
+        let lexicalRankedIDs = lexicalScoreByID
+            .sorted { lhs, rhs in
+                if lhs.value != rhs.value {
+                    return lhs.value > rhs.value
+                }
+                return lhs.key < rhs.key
+            }
             .enumerated()
             .reduce(into: [String: Int]()) { partial, entry in
-                if partial[entry.element.chunk.id] == nil {
-                    partial[entry.element.chunk.id] = entry.offset
-                }
+                partial[entry.element.key] = entry.offset
             }
 
         let vectorRankedIDs = semanticScores
             .filter { $0.value > 0.05 }
-            .sorted { $0.value > $1.value }
+            .sorted { lhs, rhs in
+                if lhs.value != rhs.value {
+                    return lhs.value > rhs.value
+                }
+                return lhs.key < rhs.key
+            }
             .enumerated()
             .reduce(into: [String: Int]()) { partial, entry in
                 partial[entry.element.key] = entry.offset
@@ -1323,20 +1381,20 @@ public struct RetrievePaperTextChunksUseCase: Sendable {
         for hit in hits {
             let ftsRank = lexicalRankedIDs[hit.chunk.id]
             let vecRank = vectorRankedIDs[hit.chunk.id]
-            if hit.score <= 0.011 && vecRank == nil {
-                primaryReranked.append(hit)
-                rerankedScoreByID[hit.chunk.id] = hit.score
-                continue
-            }
-
-            let isPureNeighbor = !directHitIDs.contains(hit.chunk.id) && vecRank == nil
-            if isPureNeighbor {
-                pureNeighborHits.append(hit)
-                continue
+            if ftsRank == nil && vecRank == nil {
+                if hit.score <= 0.011 {
+                    primaryReranked.append(hit)
+                    rerankedScoreByID[hit.chunk.id] = hit.score
+                    continue
+                }
+                if !directHitIDs.contains(hit.chunk.id) {
+                    pureNeighborHits.append(hit)
+                    continue
+                }
             }
 
             let rrfScore = Self.reciprocalRankFusion(ftsRank: ftsRank, vectorRank: vecRank)
-            let boost = hit.score > 0.011
+            let boost = ftsRank != nil
                 ? lexicalBoost(
                     hit: hit,
                     queryPlan: queryPlan,

@@ -2,11 +2,11 @@
 //  FolderUseCases.swift
 //  PaperReaderCore
 //
-//  作用：提供论文分类文件夹的创建、重命名、删除、移动归档及按文件夹层级聚合加载论文列表（含附件与阅读进度）用例。
-//  运行：由 AppContainer 装配供左侧目录树及论文库使用。
+//  作用：提供论文分类文件夹的创建、重命名、删除、移动归档、单步归属切换（ReassignPaperFolderUseCase）及按文件夹层级聚合加载论文列表（含附件与阅读进度）用例。
+//  运行：由 AppContainer 装配供左侧目录树、论文库及浏览器连接器使用。
 //  输入：文件夹 ID、名称或论文 ID。
 //  输出：Folder 实体或 [PaperLibraryItem] 列表。
-//  注意事项：查询文件夹时自动递归汇总所有子文件夹论文并去重，同时复用 PaperLibraryItemLoader 加载主附件与阅读进度；移除支持按子树清理关联。
+//  注意事项：查询文件夹时自动递归汇总所有子文件夹论文并去重，同时复用 PaperLibraryItemLoader 加载主附件与阅读进度；移除支持按子树清理关联；切换归属会先校验目标文件夹存在后再解除旧关联。
 //
 
 import Foundation
@@ -130,6 +130,50 @@ public struct RemovePaperFromFolderUseCase: Sendable {
         for targetFolderID in FolderHierarchy.subtreeIDs(rootID: folderID, in: allFolders) {
             try await folderRepository.removePaper(folderID: targetFolderID, paperID: paperID)
         }
+    }
+}
+
+// MARK: - 切换单篇论文的文件夹归属（用于浏览器抓取后即时改存目录）
+
+public struct ReassignPaperFolderUseCase: Sendable {
+    private let paperRepository: PaperRepository
+    private let folderRepository: FolderRepository
+
+    public init(paperRepository: PaperRepository, folderRepository: FolderRepository) {
+        self.paperRepository = paperRepository
+        self.folderRepository = folderRepository
+    }
+
+    public func execute(paperID: String, previousFolderID: String?, targetFolderID: String?) async throws {
+        guard try await paperRepository.find(id: paperID) != nil else {
+            throw AppError.notFound("未找到指定论文。")
+        }
+
+        let previousID = normalizeFolderID(previousFolderID)
+        let targetID = normalizeFolderID(targetFolderID)
+
+        if let targetID, try await folderRepository.find(id: targetID) == nil {
+            throw AppError.notFound("所选文件夹不存在，请重新选择。")
+        }
+
+        if previousID == targetID {
+            return
+        }
+
+        if let previousID {
+            try await folderRepository.removePaper(folderID: previousID, paperID: paperID)
+        }
+        if let targetID {
+            try await folderRepository.addPaper(folderID: targetID, paperID: paperID)
+        }
+    }
+
+    private func normalizeFolderID(_ raw: String?) -> String? {
+        guard let trimmed = raw?.trimmingCharacters(in: .whitespacesAndNewlines),
+              !trimmed.isEmpty else {
+            return nil
+        }
+        return trimmed
     }
 }
 

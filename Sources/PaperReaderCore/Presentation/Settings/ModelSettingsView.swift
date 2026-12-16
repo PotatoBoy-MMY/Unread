@@ -52,11 +52,7 @@ struct ModelSettingsView: View {
         }) {
             profileFormSheet(tokens: tokens)
         }
-        .alert("操作失败", isPresented: errorBinding) {
-            Button("确定", role: .cancel) {}
-        } message: {
-            Text(viewModel.errorMessage ?? "")
-        }
+        .paperErrorAlert("操作失败", message: viewModel.errorMessage ?? "", isPresented: errorBinding)
         .destructiveConfirm(
             "删除本地模型",
             message: rowDeleteMessage,

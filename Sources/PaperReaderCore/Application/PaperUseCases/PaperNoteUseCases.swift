@@ -43,8 +43,12 @@ public struct CreatePaperNoteUseCase: Sendable {
 
         // 保存空内容到文件
         try paperNoteStorage.save(content: "", relativePath: relativePath)
-        // 插入数据库记录
-        try await paperNoteRepository.insert(note)
+        do {
+            try await paperNoteRepository.insert(note)
+        } catch {
+            try? paperNoteStorage.delete(relativePath: relativePath)
+            throw error
+        }
         return note
     }
 }
@@ -68,6 +72,21 @@ public struct ListPaperNotesUseCase: Sendable {
 
 /// 更新论文笔记用例 — 更新标题和/或内容
 public struct UpdatePaperNoteUseCase: Sendable {
+    private let writer = ContentWriter()
+
+    /// 同一论文的多个阅读标签共享写入器，将版本比较和文件写入放在同一操作中。
+    private actor ContentWriter {
+        func write(_ content: String, replacing base: String?, at path: String, storage: PaperNoteStorage) throws -> Bool {
+            if let base {
+                let stored = try storage.read(relativePath: path)
+                guard stored != content else { return true }
+                guard stored == base else { return false }
+            }
+            try storage.save(content: content, relativePath: path)
+            return true
+        }
+    }
+
     private let paperNoteRepository: PaperNoteRepository
     private let paperNoteStorage: PaperNoteStorage
 
@@ -85,7 +104,9 @@ public struct UpdatePaperNoteUseCase: Sendable {
     ///   - title: 新标题（传 nil 表示不更新标题）
     ///   - content: 新内容（传 nil 表示不更新内容）
     /// - Returns: 更新后的 PaperNote 实体
-    public func execute(noteID: String, title: String?, content: String?) async throws -> PaperNote {
+    public func execute(
+        noteID: String, title: String?, content: String?, replacing base: String? = nil
+    ) async throws -> PaperNote {
         guard var note = try await paperNoteRepository.find(id: noteID) else {
             throw AppError.notFound("未找到指定笔记。")
         }
@@ -95,8 +116,20 @@ public struct UpdatePaperNoteUseCase: Sendable {
             note.title = title
         }
         // 保存内容到文件（如提供）
-        if let content {
-            try paperNoteStorage.save(content: content, relativePath: note.relativePath)
+        if let content, try await !writer.write(content, replacing: base, at: note.relativePath, storage: paperNoteStorage) {
+            let id = UUID().uuidString
+            let now = Date()
+            let path = paperNoteStorage.defaultRelativePath(paperID: note.paperID, noteID: id)
+            let copy = PaperNote(id: id, paperID: note.paperID, title: "\(note.title)（冲突副本）",
+                                 relativePath: path, createdAt: now, updatedAt: now)
+            try paperNoteStorage.save(content: content, relativePath: path)
+            do {
+                try await paperNoteRepository.insert(copy)
+                return copy
+            } catch {
+                try? paperNoteStorage.delete(relativePath: path)
+                throw error
+            }
         }
         note.updatedAt = Date()
         try await paperNoteRepository.update(note)
@@ -124,10 +157,13 @@ public struct DeletePaperNoteUseCase: Sendable {
         guard let note = try await paperNoteRepository.find(id: noteID) else {
             throw AppError.notFound("未找到指定笔记。")
         }
-        // 删除文件
-        try paperNoteStorage.delete(relativePath: note.relativePath)
-        // 删除数据库记录
         try await paperNoteRepository.delete(id: noteID)
+        do {
+            try paperNoteStorage.delete(relativePath: note.relativePath)
+        } catch {
+            try await paperNoteRepository.insert(note)
+            throw error
+        }
     }
 }
 

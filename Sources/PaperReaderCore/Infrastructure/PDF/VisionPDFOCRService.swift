@@ -11,6 +11,7 @@
 
 import AppKit
 import Foundation
+import ImageIO
 import PDFKit
 import Vision
 
@@ -58,17 +59,34 @@ public enum VisionPDFOCRService {
             return []
         }
 
+        return (try? recognizeLines(in: cgImage, mediaBox: mediaBox)) ?? []
+    }
+
+    /// 只解码第一帧的有界缩略图，应用 EXIF 方向后交给本机 Vision。
+    static func recognizeImage(_ data: Data) throws -> String {
+        let options: [CFString: Any] = [
+            kCGImageSourceCreateThumbnailFromImageAlways: true,
+            kCGImageSourceCreateThumbnailWithTransform: true,
+            kCGImageSourceThumbnailMaxPixelSize: 2400
+        ]
+        guard let source = CGImageSourceCreateWithData(data as CFData, nil),
+              let image = CGImageSourceCreateThumbnailAtIndex(source, 0, options as CFDictionary) else {
+            throw AppError.validation("无法读取图片附件。")
+        }
+        let bounds = CGRect(x: 0, y: 0, width: image.width, height: image.height)
+        return try recognizeLines(in: image, mediaBox: bounds).map(\.text).joined(separator: "\n")
+    }
+
+    private static func recognizeLines(in cgImage: CGImage, mediaBox: CGRect) throws -> [PDFLayoutLine] {
+        try Task.checkCancellation()
         let request = VNRecognizeTextRequest()
         request.recognitionLevel = .accurate
         request.recognitionLanguages = ["zh-Hans", "en-US"]
         request.usesLanguageCorrection = true
 
         let handler = VNImageRequestHandler(cgImage: cgImage, options: [:])
-        do {
-            try handler.perform([request])
-        } catch {
-            return []
-        }
+        try handler.perform([request])
+        try Task.checkCancellation()
 
         guard let observations = request.results, !observations.isEmpty else {
             return []

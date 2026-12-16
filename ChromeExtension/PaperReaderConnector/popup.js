@@ -1,59 +1,561 @@
-const CONNECTOR_BASE_URL = "http://127.0.0.1:23192";
+/*
+ * popup.js — 不读论文 Connector 弹窗交互与本机通信脚本
+ *
+ * 作用：连接 macOS 客户端本地 HTTP 服务，提取当前页面 PDF 论文元数据，提供 Zotero 风格的快速文件夹选择、记住上次保存文件夹及保存后即时改存文件夹。
+ * 运行：由 popup.html 在 Chrome 扩展弹窗打开时加载执行。
+ * 输入：当前激活标签页 DOM/URL 信息，以及本机服务 GET /connector/ping、GET /connector/folders 返回的层级目录与 lastFolderID。
+ * 输出：向 POST /connector/savePaper 或 POST /connector/assignFolder 提交论文抓取及文件夹归属请求。
+ * 注意事项：所有用户可见目录名与论文标题均通过 textContent 写入 DOM 防止 XSS；未点击保存前切换文件夹不会提前覆盖客户端默认目录记忆。
+ */
+
+const DEFAULT_CONNECTOR_PORT = 23192;
+const PORT_STORAGE_KEY = "connectorPort";
+const ROOT_FOLDER_LABEL = "全部论文";
+
+function connectorBaseURL() {
+  return `http://127.0.0.1:${connectorPort}`;
+}
 
 const statusEl = document.getElementById("status");
+const portInputEl = document.getElementById("port-input");
+const portApplyEl = document.getElementById("port-apply");
 const messageEl = document.getElementById("message");
 const saveButton = document.getElementById("save-button");
 const previewEl = document.getElementById("paper-preview");
 const titleEl = document.getElementById("paper-title");
 const urlEl = document.getElementById("paper-url");
+const folderSection = document.getElementById("folder-section");
+const folderTrigger = document.getElementById("folder-trigger");
+const folderTriggerLabel = document.getElementById("folder-trigger-label");
+const folderPanel = document.getElementById("folder-panel");
+const folderSearch = document.getElementById("folder-search");
+const folderList = document.getElementById("folder-list");
 
+let connectorPort = DEFAULT_CONNECTOR_PORT;
 let currentCandidate = null;
+let isConnected = false;
+let folders = [];
+let selectedFolderID = null;
+let savedPaperID = null;
+let savedFolderID = null;
+let isPickerOpen = false;
+let isBusy = false;
+let activeIndex = 0;
+let visibleOptions = [];
 
 document.addEventListener("DOMContentLoaded", async () => {
-  await refreshConnectorStatus();
-  await loadCurrentPageCandidate();
+  await loadSavedPort();
+  bindEvents();
+  syncControls();
+  await Promise.all([
+    initializeConnector(),
+    loadCurrentPageCandidate()
+  ]);
 });
 
-saveButton.addEventListener("click", async () => {
-  if (!currentCandidate?.pdfURL) {
-    setMessage("未找到 PDF 链接。", true);
+function validatePort(value) {
+  const num = Number.parseInt(String(value).trim(), 10);
+  if (!Number.isInteger(num) || num < 1024 || num > 65535) {
+    return null;
+  }
+  return num;
+}
+
+async function loadSavedPort() {
+  try {
+    if (typeof chrome !== "undefined" && chrome.storage?.local) {
+      const stored = await chrome.storage.local.get(PORT_STORAGE_KEY);
+      const valid = validatePort(stored?.[PORT_STORAGE_KEY]);
+      if (valid !== null) {
+        connectorPort = valid;
+      }
+    }
+  } catch {
+    connectorPort = DEFAULT_CONNECTOR_PORT;
+  }
+  if (portInputEl) {
+    portInputEl.value = String(connectorPort);
+  }
+}
+
+async function applyPortFromInput() {
+  const valid = validatePort(portInputEl?.value);
+  if (valid === null) {
+    setMessage("端口必须是 1024-65535 整数。", true);
+    if (portInputEl) {
+      portInputEl.value = String(connectorPort);
+    }
+    return;
+  }
+  connectorPort = valid;
+  portInputEl.value = String(valid);
+  try {
+    if (typeof chrome !== "undefined" && chrome.storage?.local) {
+      await chrome.storage.local.set({ [PORT_STORAGE_KEY]: valid });
+    }
+  } catch {
+    // 即使持久化失败仍按当前端口尝试重连
+  }
+  setMessage("");
+  statusEl.textContent = "正在连接本机服务...";
+  await initializeConnector();
+}
+
+function bindEvents() {
+  portApplyEl?.addEventListener("click", () => {
+    void applyPortFromInput();
+  });
+
+  portInputEl?.addEventListener("keydown", (event) => {
+    if (event.key === "Enter") {
+      event.preventDefault();
+      void applyPortFromInput();
+    }
+  });
+  folderTrigger.addEventListener("click", () => {
+    if (!isConnected || isBusy) {
+      return;
+    }
+    if (isPickerOpen) {
+      closePicker();
+    } else {
+      openPicker();
+    }
+  });
+
+  folderSearch.addEventListener("input", () => {
+    renderFolderList();
+  });
+
+  folderSearch.addEventListener("keydown", (event) => {
+    if (!isPickerOpen) {
+      return;
+    }
+
+    if (event.key === "ArrowDown") {
+      event.preventDefault();
+      if (visibleOptions.length > 0) {
+        activeIndex = Math.min(visibleOptions.length - 1, activeIndex + 1);
+        updateActiveOptionUI({ scrollIntoView: true });
+      }
+      return;
+    }
+
+    if (event.key === "ArrowUp") {
+      event.preventDefault();
+      if (visibleOptions.length > 0) {
+        activeIndex = Math.max(0, activeIndex - 1);
+        updateActiveOptionUI({ scrollIntoView: true });
+      }
+      return;
+    }
+
+    if (event.key === "Enter") {
+      event.preventDefault();
+      const target = visibleOptions[activeIndex];
+      if (target) {
+        void handleFolderSelect(target.id);
+      }
+      return;
+    }
+
+    if (event.key === "Escape") {
+      event.preventDefault();
+      closePicker({ restoreFocus: true });
+    }
+  });
+
+  document.addEventListener("click", (event) => {
+    if (isPickerOpen && !folderSection.contains(event.target)) {
+      closePicker();
+    }
+  });
+
+  document.addEventListener("keydown", (event) => {
+    if (event.key === "Escape" && isPickerOpen) {
+      event.preventDefault();
+      closePicker({ restoreFocus: true });
+      return;
+    }
+
+    if (
+      event.key === "Enter" &&
+      !isPickerOpen &&
+      !saveButton.disabled &&
+      document.activeElement !== folderTrigger
+    ) {
+      event.preventDefault();
+      saveButton.click();
+    }
+  });
+
+  saveButton.addEventListener("click", async () => {
+    if (!currentCandidate?.pdfURL || isBusy || savedPaperID || !isConnected) {
+      if (!currentCandidate?.pdfURL) {
+        setMessage("未找到 PDF 链接。", true);
+      }
+      return;
+    }
+
+    isBusy = true;
+    closePicker();
+    syncControls();
+    setMessage("正在保存...");
+
+    try {
+      const response = await fetch(`${connectorBaseURL()}/connector/savePaper`, {
+        method: "POST",
+        headers: {
+          "Content-Type": "application/json"
+        },
+        body: JSON.stringify({
+          ...currentCandidate,
+          folderID: selectedFolderID
+        })
+      });
+      const result = await response.json().catch(() => ({}));
+
+      if (!response.ok || result.ok === false) {
+        if (response.status === 404) {
+          await loadFolders({ applyDefault: false });
+        }
+        throw new Error(result.error || `保存失败：${response.status}`);
+      }
+
+      savedPaperID = typeof result.paperID === "string" && result.paperID ? result.paperID : null;
+      savedFolderID = normalizeFolderID(result.folderID !== undefined ? result.folderID : selectedFolderID);
+      selectedFolderID = savedFolderID;
+
+      if (typeof result.title === "string" && result.title.trim()) {
+        titleEl.textContent = result.title.trim();
+      }
+      saveButton.textContent = "已保存";
+      renderFolderTrigger();
+      setMessage(
+        `已保存到「${folderDisplayName(savedFolderID)}」：${result.title || currentCandidate.title || "论文"}`
+      );
+    } catch (error) {
+      setMessage(error.message || "保存失败。", true);
+    } finally {
+      isBusy = false;
+      syncControls();
+    }
+  });
+}
+
+async function initializeConnector() {
+  try {
+    const response = await fetch(`${connectorBaseURL()}/connector/ping`);
+    if (!response.ok) {
+      throw new Error("服务未就绪");
+    }
+    isConnected = true;
+    statusEl.textContent = `本机服务已连接 (:${connectorPort})`;
+    await loadFolders({ applyDefault: true });
+  } catch {
+    isConnected = false;
+    folders = [];
+    selectedFolderID = null;
+    statusEl.textContent = "请先打开不读论文";
+    renderFolderTrigger();
+  } finally {
+    syncControls();
+  }
+}
+
+async function loadFolders({ applyDefault }) {
+  try {
+    const response = await fetch(`${connectorBaseURL()}/connector/folders`);
+    if (response.status === 404) {
+      folders = [];
+      if (applyDefault) {
+        selectedFolderID = null;
+      }
+      renderFolderTrigger();
+      if (isPickerOpen) {
+        renderFolderList();
+      }
+      return;
+    }
+
+    const result = await response.json().catch(() => ({}));
+    if (!response.ok || result.ok === false) {
+      throw new Error(result.error || `加载文件夹失败：${response.status}`);
+    }
+
+    folders = Array.isArray(result.folders) ? result.folders : [];
+    const lastFolderID = normalizeFolderID(result.lastFolderID);
+
+    if (applyDefault) {
+      selectedFolderID = lastFolderID && hasFolder(lastFolderID) ? lastFolderID : null;
+    } else if (selectedFolderID && !hasFolder(selectedFolderID)) {
+      selectedFolderID = null;
+    }
+
+    renderFolderTrigger();
+    if (isPickerOpen) {
+      renderFolderList();
+    }
+  } catch {
+    folders = [];
+    if (applyDefault || (selectedFolderID && !hasFolder(selectedFolderID))) {
+      selectedFolderID = null;
+    }
+    renderFolderTrigger();
+    if (isPickerOpen) {
+      renderFolderList();
+    }
+  }
+}
+
+function syncControls() {
+  folderTrigger.disabled = !isConnected || isBusy;
+  saveButton.disabled = isBusy || Boolean(savedPaperID) || !isConnected || !currentCandidate?.pdfURL;
+}
+
+function renderFolderTrigger() {
+  if (!isConnected) {
+    folderTriggerLabel.textContent = "未连接";
+    folderTrigger.title = "";
     return;
   }
 
-  saveButton.disabled = true;
-  setMessage("正在保存...");
+  const folder = folders.find((item) => item.id === selectedFolderID);
+  const label = folder ? folder.name : ROOT_FOLDER_LABEL;
+  folderTriggerLabel.textContent = label;
+  folderTrigger.title = folder?.path || label;
+}
+
+function openPicker() {
+  isPickerOpen = true;
+  folderPanel.hidden = false;
+  folderTrigger.setAttribute("aria-expanded", "true");
+  folderSearch.value = "";
+  renderFolderList();
+  folderSearch.focus();
+}
+
+function closePicker({ restoreFocus = false } = {}) {
+  if (!isPickerOpen) {
+    return;
+  }
+  isPickerOpen = false;
+  folderPanel.hidden = true;
+  folderTrigger.setAttribute("aria-expanded", "false");
+  if (restoreFocus) {
+    folderTrigger.focus();
+  }
+}
+
+function getVisibleOptions(query) {
+  const trimmed = String(query || "").trim().toLowerCase();
+  const rootOption = {
+    id: null,
+    name: ROOT_FOLDER_LABEL,
+    depth: 0,
+    path: ROOT_FOLDER_LABEL,
+    isRoot: true
+  };
+
+  if (!trimmed) {
+    return [
+      rootOption,
+      ...folders.map((folder) => ({
+        id: folder.id,
+        name: folder.name,
+        depth: Number(folder.depth || 0),
+        path: folder.path || folder.name,
+        isRoot: false
+      }))
+    ];
+  }
+
+  const results = [];
+  if (
+    ROOT_FOLDER_LABEL.toLowerCase().includes(trimmed) ||
+    "all".includes(trimmed) ||
+    "root".includes(trimmed)
+  ) {
+    results.push(rootOption);
+  }
+
+  for (const folder of folders) {
+    const name = String(folder.name || "");
+    const path = String(folder.path || name);
+    if (name.toLowerCase().includes(trimmed) || path.toLowerCase().includes(trimmed)) {
+      results.push({
+        id: folder.id,
+        name,
+        depth: Number(folder.depth || 0),
+        path,
+        isRoot: false
+      });
+    }
+  }
+
+  return results;
+}
+
+function renderFolderList() {
+  const query = folderSearch.value;
+  const isSearching = Boolean(query.trim());
+  visibleOptions = getVisibleOptions(query);
+
+  folderList.textContent = "";
+
+  if (visibleOptions.length === 0) {
+    activeIndex = -1;
+    const empty = document.createElement("div");
+    empty.className = "folder-empty";
+    empty.textContent = "未找到匹配文件夹";
+    folderList.appendChild(empty);
+    return;
+  }
+
+  const matchedSelectedIndex = visibleOptions.findIndex((item) => item.id === selectedFolderID);
+  activeIndex = matchedSelectedIndex >= 0 ? matchedSelectedIndex : 0;
+
+  visibleOptions.forEach((option, index) => {
+    const row = document.createElement("button");
+    row.type = "button";
+    row.className = "folder-option";
+    row.setAttribute("role", "option");
+    row.setAttribute("aria-selected", String(option.id === selectedFolderID));
+    row.title = option.path;
+
+    const visualDepth = isSearching ? 0 : Math.min(option.depth, 6);
+    row.style.setProperty("--depth", String(visualDepth));
+
+    if (option.id === selectedFolderID) {
+      row.classList.add("is-selected");
+    }
+    if (index === activeIndex) {
+      row.classList.add("is-active");
+    }
+
+    const main = document.createElement("span");
+    main.className = "folder-option-main";
+
+    const nameEl = document.createElement("span");
+    nameEl.className = "folder-option-name";
+    nameEl.textContent = option.name;
+    main.appendChild(nameEl);
+
+    if (isSearching && option.depth > 0 && option.path) {
+      const pathEl = document.createElement("span");
+      pathEl.className = "folder-option-path";
+      pathEl.textContent = option.path;
+      main.appendChild(pathEl);
+    }
+
+    row.appendChild(main);
+
+    if (option.id === selectedFolderID) {
+      const checkEl = document.createElement("span");
+      checkEl.className = "folder-option-check";
+      checkEl.textContent = "✓";
+      row.appendChild(checkEl);
+    }
+
+    row.addEventListener("mouseenter", () => {
+      activeIndex = index;
+      updateActiveOptionUI({ scrollIntoView: false });
+    });
+
+    row.addEventListener("click", () => {
+      void handleFolderSelect(option.id);
+    });
+
+    folderList.appendChild(row);
+  });
+
+  updateActiveOptionUI({ scrollIntoView: true });
+}
+
+function updateActiveOptionUI({ scrollIntoView }) {
+  const rows = folderList.querySelectorAll(".folder-option");
+  rows.forEach((row, index) => {
+    row.classList.toggle("is-active", index === activeIndex);
+  });
+
+  if (scrollIntoView && activeIndex >= 0 && rows[activeIndex]) {
+    rows[activeIndex].scrollIntoView({ block: "nearest" });
+  }
+}
+
+async function handleFolderSelect(nextFolderID) {
+  const normalizedNext = normalizeFolderID(nextFolderID);
+  closePicker();
+
+  if (!savedPaperID) {
+    selectedFolderID = normalizedNext;
+    renderFolderTrigger();
+    return;
+  }
+
+  if (normalizedNext === savedFolderID) {
+    selectedFolderID = normalizedNext;
+    renderFolderTrigger();
+    return;
+  }
+
+  isBusy = true;
+  syncControls();
+  setMessage(`正在移动到「${folderDisplayName(normalizedNext)}」...`);
 
   try {
-    const response = await fetch(`${CONNECTOR_BASE_URL}/connector/savePaper`, {
+    const response = await fetch(`${connectorBaseURL()}/connector/assignFolder`, {
       method: "POST",
       headers: {
         "Content-Type": "application/json"
       },
-      body: JSON.stringify(currentCandidate)
+      body: JSON.stringify({
+        paperID: savedPaperID,
+        previousFolderID: savedFolderID,
+        targetFolderID: normalizedNext
+      })
     });
     const result = await response.json().catch(() => ({}));
 
     if (!response.ok || result.ok === false) {
-      throw new Error(result.error || `保存失败：${response.status}`);
+      if (response.status === 404) {
+        await loadFolders({ applyDefault: false });
+      }
+      throw new Error(result.error || `移动失败：${response.status}`);
     }
 
-    setMessage(`已保存：${result.title || currentCandidate.title || "论文"}`);
+    savedFolderID = normalizeFolderID(result.folderID !== undefined ? result.folderID : normalizedNext);
+    selectedFolderID = savedFolderID;
+    renderFolderTrigger();
+    setMessage(`已移动至「${folderDisplayName(savedFolderID)}」`);
   } catch (error) {
-    setMessage(error.message || "保存失败。", true);
-    saveButton.disabled = false;
+    selectedFolderID = savedFolderID;
+    renderFolderTrigger();
+    setMessage(error.message || "移动文件夹失败。", true);
+  } finally {
+    isBusy = false;
+    syncControls();
   }
-});
+}
 
-async function refreshConnectorStatus() {
-  try {
-    const response = await fetch(`${CONNECTOR_BASE_URL}/connector/ping`);
-    if (!response.ok) {
-      throw new Error("服务未就绪");
-    }
-    statusEl.textContent = "本机服务已连接";
-  } catch {
-    statusEl.textContent = "请先打开不读论文";
+function normalizeFolderID(value) {
+  if (typeof value !== "string") {
+    return null;
   }
+  const trimmed = value.trim();
+  return trimmed ? trimmed : null;
+}
+
+function hasFolder(folderID) {
+  return folders.some((folder) => folder.id === folderID);
+}
+
+function folderDisplayName(folderID) {
+  if (!folderID) {
+    return ROOT_FOLDER_LABEL;
+  }
+  const found = folders.find((folder) => folder.id === folderID);
+  return found ? found.name : ROOT_FOLDER_LABEL;
 }
 
 async function loadCurrentPageCandidate() {
@@ -92,8 +594,8 @@ async function loadCurrentPageCandidate() {
     titleEl.textContent = currentCandidate.title || "未命名论文";
     urlEl.textContent = currentCandidate.pdfURL;
     previewEl.hidden = false;
-    saveButton.disabled = false;
     setMessage("");
+    syncControls();
   } catch (error) {
     setMessage(error.message || "读取当前页面失败。", true);
   }
@@ -223,7 +725,7 @@ function normalizedArxivURL(url, kind) {
 
 function setMessage(message, isError = false) {
   messageEl.textContent = message;
-  messageEl.style.color = isError ? "#a7352a" : "";
+  messageEl.classList.toggle("is-error", isError);
 }
 
 function collectPaperCandidate() {

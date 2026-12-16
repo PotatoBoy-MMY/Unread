@@ -19,7 +19,7 @@ public struct PDFKitPaperMetadataExtractionService: PaperMetadataExtractionServi
 
     public func metadata(from url: URL) async throws -> PaperMetadata {
         try await Task.detached(priority: .utility) {
-            guard let document = PDFDocument(url: url) else {
+            guard let document = PDFDocument(url: url), !document.isLocked, document.pageCount > 0 else {
                 throw AppError.invalidPDF
             }
 

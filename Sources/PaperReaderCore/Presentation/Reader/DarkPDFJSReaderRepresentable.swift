@@ -48,6 +48,7 @@ struct DarkPDFJSReaderRepresentable: NSViewRepresentable {
     var searchNavigationToken: Int = 0
     var searchDirection: Int = 1
     var isImmersiveMode: Bool = false
+    var snapshotScopeID: String? = nil
     var paperPalette: ReaderResolvedPaperPalette = ReaderAppearanceSettings.default.resolvedPalette(forDarkAppearance: true)
     var onOutlineLoaded: ([PDFOutlineItem]) -> Void = { _ in }
     var onSearchMatchStateChanged: (Int, Int) -> Void = { _, _ in }
@@ -64,13 +65,6 @@ struct DarkPDFJSReaderRepresentable: NSViewRepresentable {
     func makeNSView(context: Context) -> PaperReaderPDFJSWebView {
         let userContentController = WKUserContentController()
         userContentController.add(context.coordinator, name: "paperReader")
-        userContentController.addUserScript(
-            WKUserScript(
-                source: "window.__paperReaderInitialTheme = \(paperPalette.jsPayloadJSON());",
-                injectionTime: .atDocumentStart,
-                forMainFrameOnly: true
-            )
-        )
 
         let configuration = WKWebViewConfiguration()
         configuration.userContentController = userContentController
@@ -91,11 +85,14 @@ struct DarkPDFJSReaderRepresentable: NSViewRepresentable {
             }
         }
         context.coordinator.webView = webView
+        if let snapshotScopeID {
+            webView.setAccessibilityIdentifier(snapshotScopeID)
+        }
 
         context.coordinator.installMagnificationGestureRecognizers(in: webView)
         context.coordinator.installPointerSelectionMonitoringIfNeeded(for: webView)
         DispatchQueue.main.async { [weak webView, weak coordinator = context.coordinator] in
-            guard let webView else {
+            guard let webView, coordinator?.webView === webView else {
                 return
             }
             coordinator?.installMagnificationGestureRecognizers(in: webView)
@@ -108,6 +105,13 @@ struct DarkPDFJSReaderRepresentable: NSViewRepresentable {
     func updateNSView(_ webView: PaperReaderPDFJSWebView, context: Context) {
         context.coordinator.parent = self
         context.coordinator.webView = webView
+        if let snapshotScopeID {
+            if webView.accessibilityIdentifier() != snapshotScopeID {
+                webView.setAccessibilityIdentifier(snapshotScopeID)
+            }
+        } else if !webView.accessibilityIdentifier().isEmpty {
+            webView.setAccessibilityIdentifier(nil)
+        }
         webView.isImmersiveMode = isImmersiveMode
         context.coordinator.scheduleGestureInstallIfNeeded(in: webView)
         context.coordinator.installPointerSelectionMonitoringIfNeeded(for: webView)
@@ -127,7 +131,6 @@ struct DarkPDFJSReaderRepresentable: NSViewRepresentable {
                 webView.load(URLRequest(url: viewerURL))
             } else {
                 context.coordinator.syncStateToWebView(webView)
-                context.coordinator.syncImmersiveModeIfNeeded(webView)
             }
         } catch {
             webView.loadHTMLString(
@@ -142,8 +145,11 @@ struct DarkPDFJSReaderRepresentable: NSViewRepresentable {
     }
 
     static func dismantleNSView(_ webView: PaperReaderPDFJSWebView, coordinator: Coordinator) {
+        coordinator.webView = nil
+        webView.navigationDelegate = nil
         webView.onExitImmersiveMode = nil
         webView.configuration.userContentController.removeScriptMessageHandler(forName: "paperReader")
+        webView.stopLoading()
         coordinator.removeMagnificationGestureRecognizers()
         coordinator.tearDownPointerSelectionMonitoring()
         coordinator.cleanupRuntimeFiles()
@@ -158,12 +164,12 @@ struct DarkPDFJSReaderRepresentable: NSViewRepresentable {
         private var viewerReady = false
         private var lastSentPage: Int?
         private var lastSentZoomScale: Double?
-        private var lastSyncedAnnotations: [PaperAnnotation] = []
+        private var highlights = PDFHighlightIndex()
         private var lastSentSearchQuery = ""
         private var lastSentSearchNavigationToken = 0
         private var lastSelectionClearToken = 0
         private var lastSentImmersiveMode: Bool?
-        private var lastSentThemeJSON: String?
+        private var lastSentPalette: ReaderResolvedPaperPalette?
         private var magnificationRecognizers: [ObjectIdentifier: NSMagnificationGestureRecognizer] = [:]
         private weak var activeMagnificationRecognizer: NSMagnificationGestureRecognizer?
         private var needsGestureInstall = true
@@ -192,14 +198,15 @@ struct DarkPDFJSReaderRepresentable: NSViewRepresentable {
             )
             loadedDocumentURL = documentURL
             viewerReady = false
-            lastSentPage = nil
-            lastSentZoomScale = nil
-            lastSyncedAnnotations = []
+            lastSentPage = parent.currentPage
+            lastSentZoomScale = parent.zoomScale
+            highlights = PDFHighlightIndex()
             lastSentSearchQuery = ""
             lastSentSearchNavigationToken = 0
             lastSelectionClearToken = parent.selectionClearToken
             lastSentImmersiveMode = nil
-            lastSentThemeJSON = nil
+            // 文档启动脚本已经注入本次配色，重复下发会让 PDF.js 再次刷新整份文档。
+            lastSentPalette = parent.paperPalette
             needsGestureInstall = true
             selectionCommitGate = PDFSelectionCommitGate()
             return viewerURL
@@ -207,10 +214,6 @@ struct DarkPDFJSReaderRepresentable: NSViewRepresentable {
 
         func syncImmersiveModeIfNeeded(_ webView: WKWebView) {
             let flag = parent.isImmersiveMode ? "true" : "false"
-            if !viewerReady {
-                webView.evaluateJavaScript("window.paperReaderSetImmersiveMode?.(\(flag));")
-                return
-            }
             guard lastSentImmersiveMode != parent.isImmersiveMode else {
                 return
             }
@@ -219,11 +222,9 @@ struct DarkPDFJSReaderRepresentable: NSViewRepresentable {
         }
 
         func syncPaperThemeIfNeeded(_ webView: WKWebView) {
+            guard lastSentPalette != parent.paperPalette else { return }
+            lastSentPalette = parent.paperPalette
             let json = parent.paperPalette.jsPayloadJSON()
-            if viewerReady && lastSentThemeJSON == json {
-                return
-            }
-            lastSentThemeJSON = json
             webView.evaluateJavaScript("window.paperReaderApplyTheme?.(\(json));")
         }
 
@@ -252,28 +253,18 @@ struct DarkPDFJSReaderRepresentable: NSViewRepresentable {
                 webView.evaluateJavaScript("window.paperReaderClearSelection?.();")
             }
 
-            let filteredAnnotations = parent.annotations.compactMap { item -> PaperAnnotation? in
-                guard parent.attachmentID == nil || item.attachmentID == parent.attachmentID else {
-                    return nil
-                }
-                let sanitizedRects = NormalizedPDFRect.sanitizedHighlightRects(item.rects)
-                guard !sanitizedRects.isEmpty else {
-                    return nil
-                }
-                var copy = item
-                copy.rects = sanitizedRects
-                return copy
-            }
-            if filteredAnnotations != lastSyncedAnnotations {
-                lastSyncedAnnotations = filteredAnnotations
+            let changedPages = highlights.update(parent.annotations, attachmentID: parent.attachmentID)
+            if !changedPages.isEmpty {
                 struct JSAnnotationPayload: Encodable {
                     let id: String
-                    let pageIndex: Int
                     let cssColor: String
                     let rects: [NormalizedPDFRect]
                 }
-                let payloads = filteredAnnotations.map {
-                    JSAnnotationPayload(id: $0.id, pageIndex: $0.pageIndex, cssColor: $0.color.cssRGBA, rects: $0.rects)
+                var payloads: [Int: [JSAnnotationPayload]] = [:]
+                for page in changedPages {
+                    payloads[page] = highlights[page].map {
+                        JSAnnotationPayload(id: $0.id, cssColor: $0.color.cssRGBA, rects: $0.rects)
+                    }
                 }
                 if let data = try? JSONEncoder().encode(payloads),
                    let json = String(data: data, encoding: .utf8) {
@@ -305,8 +296,6 @@ struct DarkPDFJSReaderRepresentable: NSViewRepresentable {
 
         func webView(_ webView: WKWebView, didFinish navigation: WKNavigation!) {
             needsGestureInstall = true
-            lastSentImmersiveMode = nil
-            lastSentThemeJSON = nil
             scheduleGestureInstallIfNeeded(in: webView)
             installPointerSelectionMonitoringIfNeeded(for: webView)
             syncImmersiveModeIfNeeded(webView)
@@ -387,7 +376,7 @@ struct DarkPDFJSReaderRepresentable: NSViewRepresentable {
             needsGestureInstall = false
             installMagnificationGestureRecognizers(in: webView)
             DispatchQueue.main.async { [weak self, weak webView] in
-                guard let self, let webView else {
+                guard let self, let webView, self.webView === webView else {
                     return
                 }
                 self.installMagnificationGestureRecognizers(in: webView)
@@ -462,7 +451,8 @@ struct DarkPDFJSReaderRepresentable: NSViewRepresentable {
                 return
             }
 
-            Task { @MainActor in
+            Task { @MainActor [weak self] in
+                guard let self, self.webView != nil else { return }
                 self.handleScriptMessage(name: name, body: body)
             }
         }
@@ -584,22 +574,22 @@ struct DarkPDFJSReaderRepresentable: NSViewRepresentable {
         private func handleScriptMessage(name: String, body: [String: Any]) {
             switch name {
             case "state":
-                let wasReady = viewerReady
-                viewerReady = true
-                updatePageState(from: body)
-                updateZoomState(from: body)
-                if let webView {
-                    // 仅在文档首次就绪时重置并全量下发高亮批注，避免缩放等高频状态回传反复重建标注 DOM
-                    if !wasReady {
-                        lastSyncedAnnotations = []
-                        lastSentImmersiveMode = nil
-                        lastSentThemeJSON = nil
-                    }
-                    syncStateToWebView(webView)
+                // 加载期间可能收到新的引用跳页或缩放指令，不能被初始位置覆盖。
+                if viewerReady || lastSentPage == parent.currentPage {
+                    updatePageState(from: body)
+                } else if let count = body["pageCount"] as? Int, parent.pageCount != count {
+                    parent.pageCount = count
                 }
+                if viewerReady || lastSentZoomScale == parent.zoomScale {
+                    updateZoomState(from: body)
+                }
+                viewerReady = true
+                if let webView { syncStateToWebView(webView) }
             case "pageChanged":
+                guard viewerReady else { return }
                 updatePageState(from: body)
             case "scaleChanged":
+                guard viewerReady else { return }
                 updateZoomState(from: body)
             case "selectionGestureBegan":
                 let (_, action) = selectionCommitGate.beginPointerSelection(
@@ -676,11 +666,11 @@ struct DarkPDFJSReaderRepresentable: NSViewRepresentable {
         @MainActor
         private func updatePageState(from body: [String: Any]) {
             if let currentPage = body["currentPage"] as? Int {
-                parent.currentPage = currentPage
+                if parent.currentPage != currentPage { parent.currentPage = currentPage }
                 lastSentPage = currentPage
             }
 
-            if let pageCount = body["pageCount"] as? Int {
+            if let pageCount = body["pageCount"] as? Int, parent.pageCount != pageCount {
                 parent.pageCount = pageCount
             }
         }
@@ -688,7 +678,7 @@ struct DarkPDFJSReaderRepresentable: NSViewRepresentable {
         @MainActor
         private func updateZoomState(from body: [String: Any]) {
             if let zoomScale = body["zoomScale"] as? Double {
-                parent.zoomScale = zoomScale
+                if abs(parent.zoomScale - zoomScale) > 0.001 { parent.zoomScale = zoomScale }
                 lastSentZoomScale = zoomScale
             }
         }

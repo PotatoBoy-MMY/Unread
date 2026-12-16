@@ -67,18 +67,49 @@ public final class LocalFileStorageService: FileStorageService, @unchecked Senda
         try pathResolver.resolve(relativePath: relativePath)
     }
 
+    /// 生成阅读器临时快照，不重复计算导入时已生成的校验和。
+    func replaceSnapshot(from source: URL, relativePath: String) throws {
+        let destination = try resolve(relativePath: relativePath)
+        try fileManager.createDirectory(
+            at: destination.deletingLastPathComponent(), withIntermediateDirectories: true,
+            attributes: [.posixPermissions: 0o700]
+        )
+        if fileManager.fileExists(atPath: destination.path) {
+            try fileManager.removeItem(at: destination)
+        }
+        try fileManager.copyItem(at: source, to: destination)
+    }
+
+    func mappedResource(relativePath: String, maximumBytes: UInt64) throws -> (url: URL, data: Data) {
+        let url = try resolve(relativePath: relativePath).resolvingSymlinksInPath()
+        let attributes = try fileManager.attributesOfItem(atPath: url.path)
+        guard attributes[.type] as? FileAttributeType == .typeRegular else {
+            throw CocoaError(.fileReadNoPermission)
+        }
+        guard let size = attributes[.size] as? NSNumber, size.uint64Value <= maximumBytes else {
+            throw CocoaError(.fileReadTooLarge)
+        }
+        return (url, try Data(contentsOf: url, options: .mappedIfSafe))
+    }
+
+    static func readAttachment(at url: URL, limit: Int) throws -> Data {
+        let handle = try FileHandle(forReadingFrom: url)
+        defer { try? handle.close() }
+        guard try handle.seekToEnd() <= UInt64(limit) else { throw CocoaError(.fileReadTooLarge) }
+        try handle.seek(toOffset: 0)
+        let data = try handle.read(upToCount: limit + 1) ?? Data()
+        guard data.count <= limit else { throw CocoaError(.fileReadTooLarge) }
+        return data
+    }
+
     public func computeSHA256(for url: URL) throws -> String {
         let handle = try FileHandle(forReadingFrom: url)
         defer { try? handle.close() }
         var hasher = SHA256()
-        while autoreleasepool(invoking: {
-            let chunk = (try? handle.read(upToCount: 65_536)) ?? nil
-            if let chunk, !chunk.isEmpty {
-                hasher.update(data: chunk)
-                return true
-            }
-            return false
-        }) {}
+        while let chunk = try handle.read(upToCount: 65_536), !chunk.isEmpty {
+            try Task.checkCancellation()
+            hasher.update(data: chunk)
+        }
         let digest = hasher.finalize()
         return digest.map { String(format: "%02x", $0) }.joined()
     }

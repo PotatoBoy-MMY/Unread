@@ -39,5 +39,13 @@ public struct LLMToolExecutionContext: Sendable {
 public protocol LLMToolExecutor: Sendable {
     func getTools() async -> [LLMTool]
 
+    func getTools(for context: LLMToolExecutionContext) async -> [LLMTool]
+
     func execute(call: LLMToolCall, context: LLMToolExecutionContext) async throws -> LLMToolResult
+}
+
+public extension LLMToolExecutor {
+    func getTools(for context: LLMToolExecutionContext) async -> [LLMTool] {
+        await getTools()
+    }
 }

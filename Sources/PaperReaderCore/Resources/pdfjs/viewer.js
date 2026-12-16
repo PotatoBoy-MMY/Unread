@@ -13,6 +13,7 @@ import * as pdfjsLib from "./build/pdf.mjs";
 import { paperReaderSetActiveTheme } from "./build/dark_color_mapper.mjs";
 import {
   EventBus,
+  FindState,
   LinkTarget,
   PDFFindController,
   PDFLinkService,
@@ -77,7 +78,8 @@ const pdfViewer = new PDFViewer({
   findController,
   removePageBorders: true,
   imageResourcesPath: "./web/images/",
-  maxCanvasPixels: -1,
+  // 限制高倍缩放下整页位图的尺寸，单个 RGBA 画布约 32 MiB。
+  maxCanvasPixels: 8 * 1024 * 1024,
   enableHWA: true,
 });
 
@@ -94,7 +96,7 @@ let hasSelectionChangeDuringPointer = false;
 let selectionTextAtPointerDown = "";
 let pageWidthScale = 1;
 let scannedPageSampleCanvas = null;
-let activeAnnotations = [];
+const annotationsByPage = new Map();
 let lastFindQuery = "";
 let pointerDownPoint = null;
 let annotationPopoverOpen = false;
@@ -906,9 +908,23 @@ window.paperReaderGoToPage = pageIndex => {
   pdfViewer.currentPageNumber = Math.max(1, Math.min(pdfDocument?.numPages ?? 1, pageIndex + 1));
 };
 
-window.paperReaderSetAnnotations = annotations => {
-  activeAnnotations = Array.isArray(annotations) ? annotations : [];
-  renderAllPageAnnotationOverlays();
+// Swift 只下发变更页，空数组表示移除该页的最后一条高亮。
+window.paperReaderSetAnnotations = pages => {
+  for (const [key, annotations] of Object.entries(pages)) {
+    const index = Number(key);
+    if (!Number.isInteger(index) || index < 0 || !Array.isArray(annotations)) {
+      continue;
+    }
+    if (annotations.length) {
+      annotationsByPage.set(index, annotations);
+    } else {
+      annotationsByPage.delete(index);
+    }
+    const pageView = pdfViewer.getPageView(index);
+    if (pageView?.div?.hasAttribute("data-loaded")) {
+      renderPageAnnotationOverlay(pageView);
+    }
+  }
 };
 
 window.paperReaderClearSelection = () => {
@@ -1054,7 +1070,12 @@ function renderPageAnnotationOverlay(pageView) {
     return;
   }
   const pageIndex = Math.max(0, Number(pageElement.dataset.pageNumber) - 1);
+  const matches = annotationsByPage.get(pageIndex);
   let layer = pageElement.querySelector(".pr-highlight-layer");
+  if (!matches) {
+    layer?.remove();
+    return;
+  }
   if (!layer) {
     layer = document.createElement("div");
     layer.className = "pr-highlight-layer";
@@ -1062,7 +1083,6 @@ function renderPageAnnotationOverlay(pageView) {
   }
   layer.innerHTML = "";
 
-  const matches = activeAnnotations.filter(item => item && item.pageIndex === pageIndex && Array.isArray(item.rects));
   for (const annotation of matches) {
     const cssColor = annotation.cssColor || "rgba(250, 204, 56, 0.34)";
     for (const rect of annotation.rects) {
@@ -1078,13 +1098,6 @@ function renderPageAnnotationOverlay(pageView) {
       div.style.height = `${(rect.height * 100).toFixed(3)}%`;
       layer.appendChild(div);
     }
-  }
-}
-
-function renderAllPageAnnotationOverlays() {
-  const pageElements = viewerElement.querySelectorAll(".page[data-page-number]");
-  for (const pageElement of pageElements) {
-    renderPageAnnotationOverlay(pageElement);
   }
 }
 
@@ -1147,8 +1160,8 @@ eventBus.on("updatefindmatchescount", ({ matchesCount }) => {
   });
 });
 
-eventBus.on("updatefindcontrolstate", ({ matchesCount }) => {
-  if (!matchesCount) {
+eventBus.on("updatefindcontrolstate", ({ matchesCount, state }) => {
+  if (!matchesCount || state === FindState.PENDING) {
     return;
   }
   const total = Number(matchesCount.total ?? 0);
@@ -1175,14 +1188,13 @@ eventBus.on("pagesinit", () => {
       setScale(initialZoomScale);
     } else {
       syncImmersiveScrollbars({ allowFlash: false });
-      reportState();
     }
+    reportState();
   });
 });
 
 eventBus.on("pagesloaded", () => {
   syncImmersiveScrollbars({ allowFlash: false });
-  reportState();
 });
 
 eventBus.on("pagechanging", ({ pageNumber }) => {
@@ -1403,8 +1415,8 @@ function hitTestAnnotationAtPoint(clientX, clientY) {
   let bestHit = null;
   let bestArea = Infinity;
 
-  for (const annotation of activeAnnotations) {
-    if (!annotation || !annotation.id || annotation.pageIndex !== pageIndex || !Array.isArray(annotation.rects)) {
+  for (const annotation of annotationsByPage.get(pageIndex) ?? []) {
+    if (!annotation?.id || !Array.isArray(annotation.rects)) {
       continue;
     }
     const validRects = annotation.rects.filter(rect => !isOversizedHighlightRect(rect));

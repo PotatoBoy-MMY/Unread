@@ -226,14 +226,15 @@ final class SendChatMessageUseCaseTests: XCTestCase {
         XCTAssertEqual(gateway.lastRequest?.thinkingEnabled, true)
         let events = collector.events
         XCTAssertEqual(events.progressEvents, [.preparingContext, .submittingToModel, .thinking])
-        XCTAssertEqual(events.count, 7)
-        guard case .assistantStarted(let draft) = events[3] else {
+        XCTAssertEqual(events.count, 8)
+        XCTAssertEqual(events.first, .userMessageSaved(messageID: userMessage.id))
+        guard case .assistantStarted(let draft) = events[4] else {
             return XCTFail("Expected assistant started event.")
         }
         XCTAssertTrue(draft.content.isEmpty)
-        XCTAssertEqual(events[4], .assistantDelta(messageID: draft.id, delta: "Assistant "))
-        XCTAssertEqual(events[5], .assistantDelta(messageID: draft.id, delta: "reply"))
-        XCTAssertEqual(events[6], .assistantCompleted(chatRepository.appendedMessages.last!))
+        XCTAssertEqual(events[5], .assistantDelta(messageID: draft.id, delta: "Assistant "))
+        XCTAssertEqual(events[6], .assistantDelta(messageID: draft.id, delta: "reply"))
+        XCTAssertEqual(events[7], .assistantCompleted(chatRepository.appendedMessages.last!))
     }
 
     func testStreamingSendPersistsPartialAssistantMessageOnCancellation() async throws {
@@ -282,6 +283,89 @@ final class SendChatMessageUseCaseTests: XCTestCase {
             return XCTFail("Expected completed event for partial assistant message.")
         }
         XCTAssertEqual(message.content, "Partial reply")
+    }
+
+    func testRetryRequiresCompletedAnswerBeforeReplacingHistory() async throws {
+        let now = Date()
+        let session = ChatSession(
+            id: UUID().uuidString, paperID: UUID().uuidString, title: "测试", createdAt: now, updatedAt: now
+        )
+        func message(_ role: ChatRole, _ content: String) -> ChatMessage {
+            ChatMessage(id: UUID().uuidString, sessionID: session.id, role: role, content: content, createdAt: now)
+        }
+        let history = [message(.user, "问题"), message(.assistant, "原答案"), message(.user, "追问")]
+        let repository = SendUseCaseChatRepository(session: session)
+        repository.appendedMessages = history
+        let gateway = SendUseCaseLLMGateway()
+        let builder = SendUseCaseContextBuilder()
+        let useCase = SendChatMessageUseCase(chatRepository: repository, contextBuilder: builder, llmGateway: gateway)
+        let collector = SendStreamEventCollector()
+        func retry() async throws {
+            try await useCase.executeStreaming(
+                session: session, currentMessages: [], userMessage: message(.user, "修改后"),
+                currentPage: 0, projectID: nil, replacingMessageIDs: history.map(\.id),
+                onEvent: { collector.append($0) }
+            )
+        }
+        gateway.streamEvents = [.textDelta("未完成的正文")]
+        gateway.streamErrorAfterEvents = CancellationError()
+        try await retry()
+        XCTAssertEqual(repository.appendedMessages, history)
+        XCTAssertEqual(builder.lastRequest?.includeStoredSummaries, false)
+        XCTAssertEqual(builder.lastRequest?.recentMessages, [])
+
+        gateway.streamErrorAfterEvents = nil
+        let failedStreams: [[LLMStreamEvent]] = [
+            [.textDelta("没有结束事件")],
+            [.completed(LLMResponse(content: ""))],
+            [.textDelta("未配置"), .completed(LLMResponse(content: "未配置", finishReason: "missing_api_configuration"))],
+            [.textDelta("截断"), .completed(LLMResponse(content: "截断", finishReason: "length"))]
+        ]
+        for events in failedStreams {
+            gateway.streamEvents = events
+            do {
+                try await retry()
+                XCTFail("Incomplete answers must leave the original conversation intact")
+            } catch is AppError {}
+            XCTAssertEqual(repository.appendedMessages, history)
+        }
+        XCTAssertFalse(collector.events.contains {
+            if case .assistantCompleted = $0 { return true }
+            return false
+        })
+        gateway.streamEvents = [.completed(LLMResponse(content: "新答案", finishReason: "stop"))]
+        try await retry()
+        XCTAssertEqual(repository.appendedMessages.map(\.content), ["修改后", "新答案"])
+        XCTAssertEqual(repository.replacements, 1)
+    }
+
+    func testAssistantStorageFailureDoesNotEmitCompletionOrAttemptAnotherInsert() async throws {
+        let now = Date()
+        let session = ChatSession(
+            id: UUID().uuidString, paperID: UUID().uuidString, title: "写入失败", createdAt: now, updatedAt: now
+        )
+        let repository = SendUseCaseChatRepository(session: session)
+        repository.rejectAssistant = true
+        let gateway = SendUseCaseLLMGateway()
+        gateway.streamEvents = [.textDelta("正文"), .completed(LLMResponse(content: "正文"))]
+        let useCase = SendChatMessageUseCase(
+            chatRepository: repository, contextBuilder: SendUseCaseContextBuilder(), llmGateway: gateway
+        )
+        let collector = SendStreamEventCollector()
+        let user = ChatMessage(id: UUID().uuidString, sessionID: session.id, role: .user, content: "问题", createdAt: now)
+        do {
+            try await useCase.executeStreaming(
+                session: session, currentMessages: [], userMessage: user, currentPage: 0,
+                projectID: nil, onEvent: { collector.append($0) }
+            )
+            XCTFail("Expected the write error")
+        } catch AppError.database {}
+        XCTAssertEqual(repository.assistantAttempts, 1)
+        XCTAssertEqual(repository.appendedMessages, [user])
+        XCTAssertFalse(collector.events.contains {
+            if case .assistantCompleted = $0 { return true }
+            return false
+        })
     }
 
     func testSendMessageRunsToolLoopBeforePersistingAssistant() async throws {
@@ -414,6 +498,7 @@ final class SendChatMessageUseCaseTests: XCTestCase {
             LLMResponse(content: "Answer after tool result", finishReason: "stop")
         ]
         let toolExecutor = SendUseCaseToolExecutor()
+        toolExecutor.toolName = toolCall.name
         toolExecutor.resultContent = #"{"query":"paper","results":[{"chunkIndex":2,"pageEnd":4,"pageStart":4,"paperID":"paper-1","rank":1,"score":0.9,"text":"tool evidence","title":"Tool Paper"}],"schemaVersion":"paper-reader.tool.v1","scope":"current","tool":"search_paper_text"}"#
         let useCase = SendChatMessageUseCase(
             chatRepository: chatRepository,
@@ -521,7 +606,7 @@ final class SendChatMessageUseCaseTests: XCTestCase {
         let chatRepository = SendUseCaseChatRepository(session: session)
         let contextBuilder = SendUseCaseContextBuilder()
         let gateway = SendUseCaseLLMGateway()
-        let toolCalls = (1...4).map { index in
+        let toolCalls = (1...6).map { index in
             LLMToolCall(id: "call-limit-\(index)", name: "test_tool", arguments: ["query": .string("paper \(index)")])
         }
         gateway.completeResponses = toolCalls.map {
@@ -547,11 +632,12 @@ final class SendChatMessageUseCaseTests: XCTestCase {
         )
 
         XCTAssertEqual(assistant.content, "Answer from existing evidence")
-        XCTAssertEqual(gateway.completeCallCount, 5)
+        XCTAssertEqual(gateway.completeCallCount, 7)
         XCTAssertEqual(gateway.requests.last?.tools, [])
         XCTAssertEqual(gateway.requests.last?.context.messages.last?.role, .user)
         XCTAssertTrue(gateway.requests.last?.context.messages.last?.content.contains("请不要继续调用任何工具") == true)
         XCTAssertEqual(toolExecutor.calls, toolCalls)
+        XCTAssertEqual(assistant.contextTrace?.toolSteps.count, 6)
         XCTAssertFalse(assistant.content.contains("工具调用次数过多"))
     }
 
@@ -628,13 +714,17 @@ final class SendChatMessageUseCaseTests: XCTestCase {
             .submittingToModel,
             .thinking
         ])
-        XCTAssertEqual(events.count, 11)
-        guard case .assistantStarted(let draft) = events[7] else {
+        XCTAssertEqual(events.count, 14)
+        XCTAssertEqual(events.toolStepEvents.map(\.status), [.running, .succeeded])
+        XCTAssertEqual(events.toolStepEvents.last?.toolName, "test_tool")
+        XCTAssertEqual(chatRepository.appendedMessages.last?.contextTrace?.toolSteps.count, 1)
+        XCTAssertEqual(chatRepository.appendedMessages.last?.contextTrace?.toolSteps.first?.status, .succeeded)
+        guard case .assistantStarted(let draft) = events[10] else {
             return XCTFail("Expected assistant started event.")
         }
-        XCTAssertEqual(events[8], .assistantDelta(messageID: draft.id, delta: "Tool-assisted "))
-        XCTAssertEqual(events[9], .assistantDelta(messageID: draft.id, delta: "streamed answer"))
-        XCTAssertEqual(events[10], .assistantCompleted(chatRepository.appendedMessages.last!))
+        XCTAssertEqual(events[11], .assistantDelta(messageID: draft.id, delta: "Tool-assisted "))
+        XCTAssertEqual(events[12], .assistantDelta(messageID: draft.id, delta: "streamed answer"))
+        XCTAssertEqual(events[13], .assistantCompleted(chatRepository.appendedMessages.last!))
     }
 
     func testStreamingToolLoopPersistsFallbackWhenFinalAnswerIsEmpty() async throws {
@@ -793,7 +883,7 @@ final class SendChatMessageUseCaseTests: XCTestCase {
         let chatRepository = SendUseCaseChatRepository(session: session)
         let contextBuilder = SendUseCaseContextBuilder()
         let gateway = SendUseCaseLLMGateway()
-        let toolCalls = (1...4).map { index in
+        let toolCalls = (1...6).map { index in
             LLMToolCall(id: "call-stream-limit-\(index)", name: "test_tool", arguments: ["query": .string("paper \(index)")])
         }
         gateway.streamEventBatches = toolCalls.map {
@@ -825,13 +915,14 @@ final class SendChatMessageUseCaseTests: XCTestCase {
             }
         )
 
-        XCTAssertEqual(gateway.streamCallCount, 5)
+        XCTAssertEqual(gateway.streamCallCount, 7)
         XCTAssertEqual(gateway.requests.last?.tools, [])
         XCTAssertEqual(gateway.requests.last?.context.messages.last?.role, .user)
         XCTAssertTrue(gateway.requests.last?.context.messages.last?.content.contains("请不要继续调用任何工具") == true)
         XCTAssertEqual(toolExecutor.calls, toolCalls)
         XCTAssertEqual(chatRepository.appendedMessages.last?.content, "Answer after forced final request")
-        XCTAssertEqual(collector.events.progressEvents.filter { $0 == .readingContext }.count, 4)
+        XCTAssertEqual(chatRepository.appendedMessages.last?.contextTrace?.toolSteps.count, 6)
+        XCTAssertEqual(collector.events.progressEvents.filter { $0 == .readingContext }.count, 6)
         XCTAssertFalse(chatRepository.appendedMessages.last?.content.contains("工具调用次数过多") == true)
     }
 
@@ -888,13 +979,13 @@ final class SendChatMessageUseCaseTests: XCTestCase {
         XCTAssertEqual(chatRepository.appendedMessages.last?.content, "Direct answer")
         let events = collector.events
         XCTAssertEqual(events.progressEvents, [.preparingContext, .submittingToModel, .thinking])
-        XCTAssertEqual(events.count, 7)
-        guard case .assistantStarted(let draft) = events[3] else {
+        XCTAssertEqual(events.count, 8)
+        guard case .assistantStarted(let draft) = events[4] else {
             return XCTFail("Expected assistant started event.")
         }
-        XCTAssertEqual(events[4], .assistantDelta(messageID: draft.id, delta: "Direct "))
-        XCTAssertEqual(events[5], .assistantDelta(messageID: draft.id, delta: "answer"))
-        XCTAssertEqual(events[6], .assistantCompleted(chatRepository.appendedMessages.last!))
+        XCTAssertEqual(events[5], .assistantDelta(messageID: draft.id, delta: "Direct "))
+        XCTAssertEqual(events[6], .assistantDelta(messageID: draft.id, delta: "answer"))
+        XCTAssertEqual(events[7], .assistantCompleted(chatRepository.appendedMessages.last!))
     }
 
     func testStreamingSendExposesAndExecutesToolsByDefault() async throws {
@@ -954,9 +1045,72 @@ final class SendChatMessageUseCaseTests: XCTestCase {
         XCTAssertEqual(chatRepository.appendedMessages.map(\.role), [.user, .assistant])
         XCTAssertEqual(chatRepository.appendedMessages.last?.content, "Stream answer after default tool")
     }
+
+    func testSendMessageSanitizesToolErrorAndRecordsFailedToolStep() async throws {
+        let now = Date()
+        let session = ChatSession(
+            id: "session-stream-tool-error",
+            paperID: "paper-1",
+            title: "Chat",
+            createdAt: now,
+            updatedAt: now
+        )
+        let userMessage = ChatMessage(
+            id: "message-user-stream-tool-error",
+            sessionID: session.id,
+            role: .user,
+            content: "Trigger tool failure",
+            createdAt: now
+        )
+        let chatRepository = SendUseCaseChatRepository(session: session)
+        let contextBuilder = SendUseCaseContextBuilder()
+        let gateway = SendUseCaseLLMGateway()
+        let failingToolCall = LLMToolCall(id: "call-fail-1", name: "test_tool", arguments: ["query": .string("secret")])
+        gateway.streamEventBatches = [
+            [
+                .completed(LLMResponse(content: "", finishReason: "tool_calls", toolCalls: [failingToolCall]))
+            ],
+            [
+                .textDelta("Recovered response"),
+                .completed(LLMResponse(content: "Recovered response", finishReason: "stop"))
+            ]
+        ]
+        let toolExecutor = SendUseCaseToolExecutor()
+        toolExecutor.errorToThrow = AppError.database("HTTP 500 Authorization: Bearer sk-secret-token-1234567890")
+        let useCase = SendChatMessageUseCase(
+            chatRepository: chatRepository,
+            contextBuilder: contextBuilder,
+            llmGateway: gateway,
+            toolExecutor: toolExecutor
+        )
+        let collector = SendStreamEventCollector()
+
+        try await useCase.executeStreaming(
+            session: session,
+            currentMessages: [],
+            userMessage: userMessage,
+            currentPage: 1,
+            projectID: nil,
+            allowToolCalls: true,
+            onEvent: { event in
+                collector.append(event)
+            }
+        )
+
+        XCTAssertEqual(collector.events.toolStepEvents.map(\.status), [.running, .failed])
+        let toolResultMessage = gateway.requests.last?.context.messages.last(where: { $0.role == .tool })
+        XCTAssertEqual(toolResultMessage?.toolResultIsError, true)
+        XCTAssertFalse(toolResultMessage?.content.contains("sk-secret-token") == true)
+        let savedStep = chatRepository.appendedMessages.last?.contextTrace?.toolSteps.first
+        XCTAssertEqual(savedStep?.status, .failed)
+        XCTAssertFalse(savedStep?.errorMessage?.contains("sk-secret-token") == true)
+    }
 }
 
 private final class SendUseCaseChatRepository: ChatRepository, @unchecked Sendable {
+    var replacements = 0
+    var assistantAttempts = 0
+    var rejectAssistant = false
     var session: ChatSession
     var appendedMessages: [ChatMessage] = []
     var updatedModelProfileID: String?
@@ -999,7 +1153,20 @@ private final class SendUseCaseChatRepository: ChatRepository, @unchecked Sendab
     }
 
     func appendMessage(_ message: ChatMessage) async throws {
+        if message.role == .assistant {
+            assistantAttempts += 1
+            if rejectAssistant { throw AppError.database("测试写入失败") }
+        }
         appendedMessages.append(message)
+    }
+
+    func replaceTurn(expectedSuffix: [String], user: ChatMessage, assistant: ChatMessage) async throws {
+        guard appendedMessages.suffix(expectedSuffix.count).map(\.id) == expectedSuffix else {
+            throw AppError.validation("会话已更改")
+        }
+        replacements += 1
+        appendedMessages.removeLast(expectedSuffix.count)
+        appendedMessages += [user, assistant]
     }
 }
 
@@ -1060,13 +1227,15 @@ private final class SendUseCaseLLMGateway: LLMGateway, @unchecked Sendable {
 }
 
 private final class SendUseCaseToolExecutor: LLMToolExecutor, @unchecked Sendable {
+    var toolName = "test_tool"
     var calls: [LLMToolCall] = []
     var resultContent = #"{"ok":true}"#
+    var errorToThrow: Error?
 
     func getTools() async -> [LLMTool] {
         [
             LLMTool(
-                name: "test_tool",
+                name: toolName,
                 description: "Test tool.",
                 parameters: .object(["type": .string("object")])
             )
@@ -1075,6 +1244,9 @@ private final class SendUseCaseToolExecutor: LLMToolExecutor, @unchecked Sendabl
 
     func execute(call: LLMToolCall, context: LLMToolExecutionContext) async throws -> LLMToolResult {
         calls.append(call)
+        if let errorToThrow {
+            throw errorToThrow
+        }
         return LLMToolResult(
             toolCallID: call.id,
             toolName: call.name,
@@ -1107,6 +1279,15 @@ private extension Array where Element == SendChatMessageStreamEvent {
                 return nil
             }
             return progress
+        }
+    }
+
+    var toolStepEvents: [AgentToolStep] {
+        compactMap { event in
+            guard case .toolStepUpdated(let step) = event else {
+                return nil
+            }
+            return step
         }
     }
 }

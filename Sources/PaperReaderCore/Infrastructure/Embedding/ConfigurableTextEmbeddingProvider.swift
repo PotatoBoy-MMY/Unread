@@ -54,16 +54,28 @@ public struct ConfigurableTextEmbeddingProvider: TextEmbeddingProvider {
         case .openAICompatible:
             do {
                 let vectors = try await fetchOpenAIEmbeddings(texts: texts, settings: settings)
+                try Task.checkCancellation()
                 return (identity(for: settings), vectors)
+            } catch is CancellationError {
+                throw CancellationError()
+            } catch let error as URLError where error.code == .cancelled {
+                throw CancellationError()
             } catch {
+                try Task.checkCancellation()
                 return (localIdentity, try await localFallback.embeddings(for: texts))
             }
 
         case .gemini:
             do {
                 let vectors = try await fetchGeminiEmbeddings(texts: texts, settings: settings)
+                try Task.checkCancellation()
                 return (identity(for: settings), vectors)
+            } catch is CancellationError {
+                throw CancellationError()
+            } catch let error as URLError where error.code == .cancelled {
+                throw CancellationError()
             } catch {
+                try Task.checkCancellation()
                 return (localIdentity, try await localFallback.embeddings(for: texts))
             }
         }

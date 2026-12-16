@@ -56,12 +56,24 @@ struct PaperMetadataEditorSheet: View {
     var body: some View {
         let tokens = themeManager.tokens(for: colorScheme)
 
-        VStack(alignment: .leading, spacing: 14) {
-            HStack {
+        VStack(alignment: .leading, spacing: PaperSpacing.lg) {
+            HStack(spacing: PaperSpacing.md) {
+                Image(systemName: "doc.text")
+                    .font(.system(size: 14, weight: .semibold))
+                    .foregroundStyle(tokens.textPrimary)
+                    .frame(width: 32, height: 32)
+                    .background(tokens.accentSoft.opacity(colorScheme == .dark ? 0.42 : 0.56), in: Circle())
+                    .overlay {
+                        LiquidGlassRimStroke(shape: Circle(), base: tokens.borderDefault)
+                    }
+                    .accessibilityHidden(true)
+
                 Text("论文题录与引用")
                     .font(.headline)
                     .foregroundStyle(tokens.textPrimary)
+
                 Spacer()
+
                 PaperMenuButton(
                     tokens: tokens,
                     title: "复制引用",
@@ -81,9 +93,11 @@ struct PaperMetadataEditorSheet: View {
                 }
             }
 
-            HStack(spacing: 8) {
-                TextField("DOI / arXiv ID / 标题…", text: $enrichQuery)
-                    .textFieldStyle(.roundedBorder)
+            HStack(spacing: PaperSpacing.sm) {
+                PaperTextFieldSurface(tokens: tokens) {
+                    PaperPasteableTextField("DOI / arXiv ID / 标题…", text: $enrichQuery)
+                }
+
                 Button {
                     Task {
                         isEnriching = true
@@ -104,32 +118,68 @@ struct PaperMetadataEditorSheet: View {
                 .disabled(isEnriching)
             }
 
-            Form {
-                TextField("标题", text: $title)
-                TextField("作者（逗号分隔）", text: $authorsText)
-                HStack {
-                    TextField("年份", text: $yearText)
-                        .frame(width: 90)
-                    TextField("期刊 / 会议", text: $venue)
-                }
-                TextField("DOI", text: $doi)
-                TextField("标签（逗号分隔）", text: $tagsText)
-                Picker("阅读状态", selection: $readingStatus) {
-                    ForEach(PaperReadingStatus.allCases, id: \.self) { status in
-                        Text(status.displayName).tag(status)
+            PaperCard(tokens: tokens, padding: PaperSpacing.md) {
+                VStack(alignment: .leading, spacing: 0) {
+                    PaperSettingsRow(tokens: tokens, title: "标题", labelWidth: 84) {
+                        PaperPasteableTextField("论文标题", text: $title)
                     }
-                }
-                VStack(alignment: .leading, spacing: 4) {
-                    Text("摘要")
-                        .font(.caption)
-                        .foregroundStyle(tokens.textSecondary)
-                    TextEditor(text: $abstractText)
-                        .font(.body)
-                        .frame(height: 92)
-                        .overlay {
-                            RoundedRectangle(cornerRadius: 6)
-                                .strokeBorder(tokens.borderSubtle, lineWidth: 1)
+                    PaperSettingsRowDivider(tokens: tokens, labelWidth: 84)
+
+                    PaperSettingsRow(tokens: tokens, title: "作者", labelWidth: 84) {
+                        PaperPasteableTextField("作者（逗号分隔）", text: $authorsText)
+                    }
+                    PaperSettingsRowDivider(tokens: tokens, labelWidth: 84)
+
+                    PaperSettingsRow(tokens: tokens, title: "年份与期刊", labelWidth: 84) {
+                        HStack(spacing: PaperSpacing.sm) {
+                            PaperPasteableTextField("年份", text: $yearText)
+                                .frame(width: 72)
+
+                            PaperDivider(tokens: tokens, strength: .subtle, isVertical: true)
+                                .frame(height: 18)
+
+                            PaperPasteableTextField("期刊 / 会议", text: $venue)
                         }
+                    }
+                    PaperSettingsRowDivider(tokens: tokens, labelWidth: 84)
+
+                    PaperSettingsRow(tokens: tokens, title: "DOI", labelWidth: 84) {
+                        PaperPasteableTextField("DOI", text: $doi)
+                    }
+                    PaperSettingsRowDivider(tokens: tokens, labelWidth: 84)
+
+                    PaperSettingsRow(tokens: tokens, title: "标签", labelWidth: 84) {
+                        PaperPasteableTextField("标签（逗号分隔）", text: $tagsText)
+                    }
+                    PaperSettingsRowDivider(tokens: tokens, labelWidth: 84)
+
+                    PaperSettingsRow(tokens: tokens, title: "阅读状态", labelWidth: 84) {
+                        PaperReadingStatusSlider(status: readingStatus, tokens: tokens) { status in
+                            readingStatus = status
+                        }
+                    }
+                    PaperSettingsRowDivider(tokens: tokens, labelWidth: 84)
+
+                    VStack(alignment: .leading, spacing: 6) {
+                        Text("摘要")
+                            .font(.body.weight(.semibold))
+                            .foregroundStyle(tokens.textPrimary)
+
+                        TextEditor(text: $abstractText)
+                            .font(.body)
+                            .scrollContentBackground(.hidden)
+                            .padding(6)
+                            .frame(height: 92)
+                            .background(
+                                tokens.backgroundSecondary.opacity(0.6),
+                                in: RoundedRectangle(cornerRadius: PaperRadius.sm, style: .continuous)
+                            )
+                            .overlay {
+                                RoundedRectangle(cornerRadius: PaperRadius.sm, style: .continuous)
+                                    .strokeBorder(tokens.borderDefault, lineWidth: 1)
+                            }
+                    }
+                    .padding(.top, PaperSpacing.sm)
                 }
             }
 
@@ -145,10 +195,12 @@ struct PaperMetadataEditorSheet: View {
                     .foregroundStyle(tokens.success)
             }
 
-            HStack {
+            HStack(spacing: PaperSpacing.sm) {
                 Spacer()
                 Button("取消") { dismiss() }
                     .buttonStyle(PaperGlassButtonStyle(.secondary))
+                    .keyboardShortcut(.cancelAction)
+
                 Button {
                     let trimmedYear = yearText.trimmingCharacters(in: .whitespacesAndNewlines)
                     let year: Int?
@@ -182,8 +234,9 @@ struct PaperMetadataEditorSheet: View {
                 .disabled(isSaving || title.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
             }
         }
-        .padding(20)
-        .frame(width: 560)
+        .padding(22)
+        .frame(width: 580)
+        .background(tokens.backgroundPrimary)
     }
 
     private func splitList(_ raw: String) -> [String] {

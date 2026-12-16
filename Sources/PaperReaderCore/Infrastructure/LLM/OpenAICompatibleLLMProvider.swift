@@ -117,22 +117,26 @@ public final class OpenAILLMProvider: LLMProvider, @unchecked Sendable {
                     var accumulatedContent = ""
                     var accumulatedReasoning = ""
                     var completedResponse: LLMResponse?
+                    var streamToolAccumulator = OpenAIResponsesStreamToolAccumulator()
 
                     try await ServerSentEventParser.forEachEvent(in: bytes) { event in
                         try Self.handleStreamEvent(
                             event,
                             accumulatedContent: &accumulatedContent,
                             accumulatedReasoning: &accumulatedReasoning,
+                            streamToolAccumulator: &streamToolAccumulator,
                             completedResponse: &completedResponse,
                             continuation: continuation
                         )
                     }
 
-                    if completedResponse == nil, !accumulatedContent.isEmpty {
+                    if completedResponse == nil, (!accumulatedContent.isEmpty || !streamToolAccumulator.toolCalls.isEmpty) {
                         continuation.yield(.completed(LLMResponse(
                             content: accumulatedContent,
-                            finishReason: "stream_finished",
-                            reasoningContent: accumulatedReasoning.trimmingCharacters(in: .whitespacesAndNewlines).emptyAsNil
+                            finishReason: streamToolAccumulator.toolCalls.isEmpty ? "stream_finished" : "requires_action",
+                            toolCalls: streamToolAccumulator.toolCalls,
+                            reasoningContent: accumulatedReasoning.trimmingCharacters(in: .whitespacesAndNewlines).emptyAsNil,
+                            providerPayloads: streamToolAccumulator.providerPayloads
                         )))
                     }
                     continuation.finish()
@@ -169,6 +173,7 @@ public final class OpenAILLMProvider: LLMProvider, @unchecked Sendable {
         _ event: ServerSentEvent,
         accumulatedContent: inout String,
         accumulatedReasoning: inout String,
+        streamToolAccumulator: inout OpenAIResponsesStreamToolAccumulator,
         completedResponse: inout LLMResponse?,
         continuation: LLMStream.Continuation
     ) throws {
@@ -196,30 +201,61 @@ public final class OpenAILLMProvider: LLMProvider, @unchecked Sendable {
                 try LLMProviderSafety.appendAssistantOutput(delta, to: &accumulatedContent)
                 continuation.yield(.textDelta(delta))
             }
+        case "response.output_item.added":
+            if let item = decoded.item {
+                streamToolAccumulator.handleOutputItemAdded(item, outputIndex: decoded.outputIndex)
+            }
+        case "response.function_call_arguments.delta":
+            if let delta = decoded.delta {
+                streamToolAccumulator.appendArgumentsDelta(
+                    delta,
+                    itemID: decoded.itemID,
+                    outputIndex: decoded.outputIndex
+                )
+            }
+        case "response.function_call_arguments.done":
+            if let arguments = decoded.arguments {
+                streamToolAccumulator.setFinalArguments(
+                    arguments,
+                    itemID: decoded.itemID,
+                    outputIndex: decoded.outputIndex
+                )
+            }
+        case "response.output_item.done":
+            if let item = decoded.item {
+                streamToolAccumulator.handleOutputItemDone(item, outputIndex: decoded.outputIndex)
+            }
         case "response.completed":
             if let responsePayload = decoded.response {
                 var response = try response(from: responsePayload)
                 let fallbackContent = response.content.isEmpty ? accumulatedContent : response.content
                 let fallbackReasoning = response.reasoningContent ?? accumulatedReasoning.trimmingCharacters(in: .whitespacesAndNewlines).emptyAsNil
-                if fallbackContent != response.content || fallbackReasoning != response.reasoningContent {
+                let fallbackToolCalls = response.toolCalls.isEmpty ? streamToolAccumulator.toolCalls : response.toolCalls
+                let fallbackPayloads = response.providerPayloads.isEmpty ? streamToolAccumulator.providerPayloads : response.providerPayloads
+                if fallbackContent != response.content
+                    || fallbackReasoning != response.reasoningContent
+                    || fallbackToolCalls != response.toolCalls
+                    || fallbackPayloads != response.providerPayloads {
                     response = LLMResponse(
                         content: fallbackContent,
                         finishReason: response.finishReason,
                         usage: response.usage,
                         providerMessageID: response.providerMessageID,
                         rawModel: response.rawModel,
-                        toolCalls: response.toolCalls,
+                        toolCalls: fallbackToolCalls,
                         reasoningContent: fallbackReasoning,
-                        providerPayloads: response.providerPayloads
+                        providerPayloads: fallbackPayloads
                     )
                 }
                 completedResponse = response
                 continuation.yield(.completed(response))
-            } else if !accumulatedContent.isEmpty {
+            } else if !accumulatedContent.isEmpty || !streamToolAccumulator.toolCalls.isEmpty {
                 let response = LLMResponse(
                     content: accumulatedContent,
-                    finishReason: "completed",
-                    reasoningContent: accumulatedReasoning.trimmingCharacters(in: .whitespacesAndNewlines).emptyAsNil
+                    finishReason: streamToolAccumulator.toolCalls.isEmpty ? "completed" : "requires_action",
+                    toolCalls: streamToolAccumulator.toolCalls,
+                    reasoningContent: accumulatedReasoning.trimmingCharacters(in: .whitespacesAndNewlines).emptyAsNil,
+                    providerPayloads: streamToolAccumulator.providerPayloads
                 )
                 completedResponse = response
                 continuation.yield(.completed(response))
@@ -227,7 +263,7 @@ public final class OpenAILLMProvider: LLMProvider, @unchecked Sendable {
         case "response.failed", "response.incomplete":
             if let responsePayload = decoded.response {
                 let response = try response(from: responsePayload)
-                if !response.content.isEmpty {
+                if !response.content.isEmpty || !response.toolCalls.isEmpty {
                     completedResponse = response
                     continuation.yield(.completed(response))
                 } else {
@@ -424,10 +460,11 @@ private struct OpenAIResponseTool: Encodable {
     let strict: Bool
 
     init(tool: LLMTool) {
+        let normalizedParams = LLMToolSchemaNormalizer.normalizedObjectSchema(tool.parameters)
         name = tool.name
         description = tool.description
-        parameters = tool.parameters
-        strict = tool.strict
+        parameters = normalizedParams
+        strict = tool.strict && LLMToolSchemaNormalizer.isOpenAIStrictCompatible(normalizedParams)
     }
 }
 
@@ -595,8 +632,123 @@ private struct OpenAIResponsesResponse: Decodable {
 private struct OpenAIStreamEvent: Decodable {
     let type: String?
     let delta: String?
+    let arguments: String?
+    let itemID: String?
+    let outputIndex: Int?
+    let item: OpenAIOutputItem?
     let response: OpenAIResponsesResponse?
     let error: OpenAIErrorBody?
+
+    enum CodingKeys: String, CodingKey {
+        case type
+        case delta
+        case arguments
+        case itemID = "item_id"
+        case outputIndex = "output_index"
+        case item
+        case response
+        case error
+    }
+}
+
+private struct OpenAIResponsesStreamToolAccumulator {
+    private struct Entry {
+        var id: String?
+        var callID: String?
+        var name: String
+        var arguments: String
+    }
+
+    private var entries: [Int: Entry] = [:]
+    private var idToIndex: [String: Int] = [:]
+    private var reasoningItems: [LLMJSONValue] = []
+
+    var toolCalls: [LLMToolCall] {
+        entries.keys.sorted().compactMap { index in
+            guard let entry = entries[index], !entry.name.isEmpty else {
+                return nil
+            }
+            let callID = entry.callID ?? entry.id ?? "openai-call-\(index)"
+            return LLMToolCall(
+                id: callID,
+                name: entry.name,
+                arguments: LLMToolCall.decodeArguments(entry.arguments)
+            )
+        }
+    }
+
+    var providerPayloads: [String: [LLMJSONValue]] {
+        reasoningItems.isEmpty ? [:] : [OpenAIProviderPayload.responsesInputItems: reasoningItems]
+    }
+
+    mutating func handleOutputItemAdded(_ item: OpenAIOutputItem, outputIndex: Int?) {
+        guard item.type == "function_call" else {
+            return
+        }
+        let slot = outputIndex ?? (entries.keys.max().map { $0 + 1 } ?? 0)
+        let entry = Entry(
+            id: item.id,
+            callID: item.callID,
+            name: item.name ?? "",
+            arguments: item.arguments ?? ""
+        )
+        entries[slot] = entry
+        if let itemID = item.id, !itemID.isEmpty {
+            idToIndex[itemID] = slot
+        }
+    }
+
+    mutating func appendArgumentsDelta(_ delta: String, itemID: String?, outputIndex: Int?) {
+        guard let slot = resolveSlot(itemID: itemID, outputIndex: outputIndex) else {
+            return
+        }
+        entries[slot]?.arguments += delta
+    }
+
+    mutating func setFinalArguments(_ arguments: String, itemID: String?, outputIndex: Int?) {
+        guard let slot = resolveSlot(itemID: itemID, outputIndex: outputIndex) else {
+            return
+        }
+        entries[slot]?.arguments = arguments
+    }
+
+    mutating func handleOutputItemDone(_ item: OpenAIOutputItem, outputIndex: Int?) {
+        if item.type == "reasoning" {
+            reasoningItems.append(item.rawValue)
+            return
+        }
+        guard item.type == "function_call" else {
+            return
+        }
+        let slot = resolveSlot(itemID: item.id, outputIndex: outputIndex)
+            ?? outputIndex
+            ?? (entries.keys.max().map { $0 + 1 } ?? 0)
+        var entry = entries[slot] ?? Entry(id: item.id, callID: item.callID, name: item.name ?? "", arguments: "")
+        if let id = item.id, !id.isEmpty {
+            entry.id = id
+            idToIndex[id] = slot
+        }
+        if let callID = item.callID, !callID.isEmpty {
+            entry.callID = callID
+        }
+        if let name = item.name, !name.isEmpty {
+            entry.name = name
+        }
+        if let arguments = item.arguments, !arguments.isEmpty {
+            entry.arguments = arguments
+        }
+        entries[slot] = entry
+    }
+
+    private func resolveSlot(itemID: String?, outputIndex: Int?) -> Int? {
+        if let itemID, let mapped = idToIndex[itemID] {
+            return mapped
+        }
+        if let outputIndex, entries[outputIndex] != nil {
+            return outputIndex
+        }
+        return entries.keys.sorted().last
+    }
 }
 
 private struct OpenAIOutputItem: Decodable {

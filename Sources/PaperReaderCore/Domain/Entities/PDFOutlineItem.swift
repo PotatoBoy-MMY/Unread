@@ -38,7 +38,16 @@ public struct PDFOutlineItem: Identifiable, Equatable, Hashable, Sendable {
 }
 
 public struct PDFSearchState: Equatable, Sendable {
-    public var query: String
+    public var query: String {
+        didSet {
+            let term = query.trimmingCharacters(in: .whitespacesAndNewlines)
+            guard term != oldValue.trimmingCharacters(in: .whitespacesAndNewlines) else { return }
+            currentMatchIndex = 0
+            totalMatches = 0
+            isSearching = !term.isEmpty
+        }
+    }
+    public private(set) var isSearching = false
     public var currentMatchIndex: Int
     public var totalMatches: Int
     public var isVisible: Bool
@@ -60,6 +69,7 @@ public struct PDFSearchState: Equatable, Sendable {
         guard !trimmed.isEmpty else {
             return ""
         }
+        if isSearching { return "查找中…" }
         guard totalMatches > 0 else {
             return "无匹配"
         }

@@ -529,6 +529,8 @@ private struct ChatCompletionRequestMessage: Encodable {
                 ]))
             }
             content = .array(parts)
+        } else if message.role == .tool {
+            content = .string(message.content.isEmpty ? "(empty)" : message.content)
         } else {
             content = message.content.emptyAsNil.map(LLMJSONValue.string)
         }
@@ -575,7 +577,7 @@ private struct ChatCompletionTool: Encodable {
         function = ChatCompletionToolFunction(
             name: tool.name,
             description: tool.description,
-            parameters: tool.parameters
+            parameters: LLMToolSchemaNormalizer.normalizedObjectSchema(tool.parameters)
         )
     }
 }
@@ -715,15 +717,33 @@ private struct ChatCompletionStreamState {
 
     var toolCalls: [LLMToolCall] {
         toolCallAccumulators.keys.sorted().compactMap { key in
-            toolCallAccumulators[key]?.toolCall
+            toolCallAccumulators[key]?.toolCall(slotIndex: key)
         }
     }
 
     mutating func appendToolCallDeltas(_ deltas: [ChatCompletionStreamToolCallDelta]) {
-        for delta in deltas {
-            var accumulator = toolCallAccumulators[delta.index] ?? ChatCompletionStreamToolCallAccumulator()
+        for (offset, delta) in deltas.enumerated() {
+            let incomingID = delta.id?.trimmingCharacters(in: .whitespacesAndNewlines)
+            let nonEmptyID = (incomingID?.isEmpty == false) ? incomingID : nil
+
+            var targetIndex: Int
+            if let nonEmptyID,
+               let matchedIndex = toolCallAccumulators.first(where: { $0.value.id == nonEmptyID })?.key {
+                targetIndex = matchedIndex
+            } else {
+                targetIndex = delta.index ?? offset
+                if let existing = toolCallAccumulators[targetIndex], let nonEmptyID {
+                    let hasDifferentID = existing.id != nil && existing.id != nonEmptyID
+                    let alreadyStartedUnnamedCall = existing.id == nil && (!existing.name.isEmpty || !existing.arguments.isEmpty)
+                    if hasDifferentID || alreadyStartedUnnamedCall {
+                        targetIndex = (toolCallAccumulators.keys.max() ?? -1) + 1
+                    }
+                }
+            }
+
+            var accumulator = toolCallAccumulators[targetIndex] ?? ChatCompletionStreamToolCallAccumulator()
             accumulator.append(delta)
-            toolCallAccumulators[delta.index] = accumulator
+            toolCallAccumulators[targetIndex] = accumulator
         }
     }
 
@@ -746,21 +766,24 @@ private struct ChatCompletionStreamToolCallAccumulator {
     var arguments = ""
 
     mutating func append(_ delta: ChatCompletionStreamToolCallDelta) {
-        id = delta.id ?? id
+        if let incomingID = delta.id?.trimmingCharacters(in: .whitespacesAndNewlines), !incomingID.isEmpty {
+            id = incomingID
+        }
         name += delta.function?.name ?? ""
         arguments += delta.function?.arguments ?? ""
     }
 
-    var toolCall: LLMToolCall? {
-        guard let id, !name.isEmpty else {
+    func toolCall(slotIndex: Int) -> LLMToolCall? {
+        guard !name.isEmpty else {
             return nil
         }
-        return LLMToolCall(id: id, name: name, arguments: LLMToolCall.decodeArguments(arguments))
+        let resolvedID = (id?.isEmpty == false) ? id! : "call_\(slotIndex)"
+        return LLMToolCall(id: resolvedID, name: name, arguments: LLMToolCall.decodeArguments(arguments))
     }
 }
 
 private struct ChatCompletionStreamToolCallDelta: Decodable {
-    let index: Int
+    let index: Int?
     let id: String?
     let function: ChatCompletionStreamToolFunctionDelta?
 }

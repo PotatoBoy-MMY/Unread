@@ -18,6 +18,7 @@ struct BrowserConnectorSettingsView: View {
     @EnvironmentObject private var themeManager: ThemeManager
     @Environment(\.colorScheme) private var colorScheme
     @State private var portInput = ""
+    @State private var isRestartingPort = false
     @State private var isTestingHealth = false
     @State private var healthResultMessage: String?
     @State private var healthResultSucceeded = false
@@ -82,6 +83,15 @@ struct BrowserConnectorSettingsView: View {
             }
             bannerErrorMessage = container.browserConnectorServer?.lastErrorMessage
         }
+        .onReceive(NotificationCenter.default.publisher(for: .paperReaderBrowserConnectorDidChange)) { _ in
+            refreshNonce &+= 1
+            if !isRestartingPort {
+                bannerErrorMessage = container.browserConnectorServer?.lastErrorMessage
+                if let activePort = container.browserConnectorServer?.port {
+                    portInput = String(activePort)
+                }
+            }
+        }
     }
 
     private func localServiceCard(
@@ -102,7 +112,9 @@ struct BrowserConnectorSettingsView: View {
                     SettingsPillBadge(
                         text: serviceStatus,
                         tokens: tokens,
-                        tint: server == nil ? nil : tokens.success
+                        tint: (server?.isRunning == true)
+                            ? tokens.success
+                            : (server?.lastErrorMessage != nil ? tokens.danger : nil)
                     )
                 }
 
@@ -131,7 +143,7 @@ struct BrowserConnectorSettingsView: View {
                                 restartWithCurrentPort()
                             }
                             .buttonStyle(PaperGlassButtonStyle(.primary, compact: true))
-                            .disabled(server == nil)
+                            .disabled(server == nil || isRestartingPort)
 
                             Button {
                                 Task { await testHealthEndpoint() }
@@ -194,10 +206,17 @@ struct BrowserConnectorSettingsView: View {
     }
 
     private func restartWithCurrentPort() {
+        Task {
+            await restartPortAsync()
+        }
+    }
+
+    private func restartPortAsync() async {
         guard let server = container.browserConnectorServer else {
             bannerErrorMessage = "浏览器连接器实例尚未初始化。"
             return
         }
+        guard !isRestartingPort else { return }
         statusFeedbackMessage = nil
         bannerErrorMessage = nil
         let trimmed = portInput.trimmingCharacters(in: .whitespacesAndNewlines)
@@ -205,15 +224,18 @@ struct BrowserConnectorSettingsView: View {
             bannerErrorMessage = "端口号必须是整数（1024-65535）。"
             return
         }
+        isRestartingPort = true
+        defer { isRestartingPort = false }
         do {
             let validPort = try LocalBrowserConnectorHTTPServer.validatePort(parsed)
-            try server.restart(port: validPort)
+            try await server.restartAndVerify(port: validPort)
             portInput = String(validPort)
             statusFeedbackMessage = "已在 127.0.0.1:\(validPort) 重启"
-            refreshNonce += 1
+            refreshNonce &+= 1
         } catch {
+            portInput = String(server.port)
             bannerErrorMessage = error.localizedDescription
-            refreshNonce += 1
+            refreshNonce &+= 1
         }
     }
 

@@ -41,6 +41,7 @@ final class BlockEditorController: ObservableObject {
             return
         }
         self.webView = nil
+        pendingMarkdown = nil
         isReady = false
     }
 
@@ -73,18 +74,6 @@ final class BlockEditorController: ObservableObject {
         guard let jsonData = try? JSONEncoder().encode(markdown),
               let jsString = String(data: jsonData, encoding: .utf8) else { return }
         webView.evaluateJavaScript("loadMarkdown(\(jsString))")
-    }
-
-    /// 从编辑器获取当前 Markdown 内容
-    /// - Parameter completion: 返回当前 Markdown 文本
-    func getContent(completion: @escaping @Sendable (String) -> Void) {
-        guard let webView else {
-            completion("")
-            return
-        }
-        webView.evaluateJavaScript("getMarkdown()") { result, _ in
-            completion((result as? String) ?? "")
-        }
     }
 
     /// 编辑器就绪时读取实时 Markdown；未就绪或执行异常时返回 nil，避免用空串覆盖有效内容。

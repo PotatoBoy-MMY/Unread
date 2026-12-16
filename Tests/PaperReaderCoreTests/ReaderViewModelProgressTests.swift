@@ -19,7 +19,7 @@ final class ReaderViewModelProgressTests: XCTestCase {
         XCTAssertEqual(SendChatMessageProgress.preparingContext.readerProgressText, "正在整理上下文")
         XCTAssertEqual(SendChatMessageProgress.submittingToModel.readerProgressText, "正在提交给模型")
         XCTAssertEqual(SendChatMessageProgress.thinking.readerProgressText, "正在思考")
-        XCTAssertEqual(SendChatMessageProgress.readingContext.readerProgressText, "正在构建论文知识库")
+        XCTAssertEqual(SendChatMessageProgress.readingContext.readerProgressText, "正在调用工具检索")
         XCTAssertEqual(SendChatMessageProgress.organizingAnswer.readerProgressText, "正在组织回答")
     }
 }

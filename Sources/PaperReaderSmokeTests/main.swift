@@ -12,6 +12,7 @@
 
 import AppKit
 import CryptoKit
+import Darwin
 import Foundation
 import CoreGraphics
 import CoreText
@@ -23,6 +24,15 @@ import WebKit
 @main
 struct PaperReaderSmokeTests {
     static func main() async throws {
+        if ProcessInfo.processInfo.environment["PAPERREADER_SMOKE_ONLY"] == "library-workflow" {
+            try await testWave3DeduplicationCitationsSearchAndExport()
+            try await testReaderDraftRecovery()
+            if ProcessInfo.processInfo.environment["PAPERREADER_EDITOR_LIVE"] == "1" {
+                try await testLiveEditorRoundTrip()
+            }
+            print("PaperReader library workflow passed.")
+            return
+        }
         if ProcessInfo.processInfo.environment["PAPERREADER_SMOKE_ONLY"] == "highlight" {
             try await testHighlightRectSanitizationAndToggleRemoval()
             print("PaperReader highlight smoke test passed.")
@@ -63,6 +73,11 @@ struct PaperReaderSmokeTests {
             print("PaperReader app-update smoke test passed.")
             return
         }
+        if ProcessInfo.processInfo.environment["PAPERREADER_SMOKE_ONLY"] == "connector-folders" {
+            try await testBrowserConnectorFolderSelectionAndLastFolderPersistence()
+            print("PaperReader connector-folders smoke test passed.")
+            return
+        }
         if ProcessInfo.processInfo.environment["PAPERREADER_SMOKE_ONLY"] == "immersive-menu" {
             try testReaderImmersiveContextMenu()
             print("PaperReader immersive-menu smoke test passed.")
@@ -76,6 +91,51 @@ struct PaperReaderSmokeTests {
         if ProcessInfo.processInfo.environment["PAPERREADER_SMOKE_ONLY"] == "engine-autoinstall" {
             try await testUVBootstrapAndEngineAutoInstallManager()
             print("PaperReader engine-autoinstall smoke test passed.")
+            return
+        }
+        if ProcessInfo.processInfo.environment["PAPERREADER_SMOKE_ONLY"] == "agent" {
+            try await testAgentSystemEndToEndRegressions()
+            print("PaperReader agent smoke test passed.")
+            return
+        }
+        if ProcessInfo.processInfo.environment["PAPERREADER_SMOKE_ONLY"] == "reading-status-slider" {
+            try await testReadingStatusSliderGeometryPaletteAndViewModel()
+            print("PaperReader reading-status-slider smoke test passed.")
+            return
+        }
+        if ProcessInfo.processInfo.environment["PAPERREADER_SMOKE_ONLY"] == "reader-tabs" {
+            try testReaderTabBarLayoutBrowserSizing()
+            print("PaperReader reader-tabs smoke test passed.")
+            return
+        }
+        if ProcessInfo.processInfo.environment["PAPERREADER_SMOKE_ONLY"] == "paper-dialog" {
+            try testPaperDialogPolicyAndThemeTokens()
+            print("PaperReader paper-dialog smoke test passed.")
+            return
+        }
+        if ProcessInfo.processInfo.environment["PAPERREADER_SMOKE_ONLY"] == "chat-title" {
+            try await testChatSessionAutoTitleAndLegacyBackfill()
+            print("PaperReader chat-title smoke test passed.")
+            return
+        }
+        if ProcessInfo.processInfo.environment["PAPERREADER_SMOKE_ONLY"] == "chat-layout" {
+            try await testChatPanelMessageListLayoutAndScrollBounds()
+            print("PaperReader chat-layout smoke test passed.")
+            return
+        }
+        if ProcessInfo.processInfo.environment["PAPERREADER_SMOKE_ONLY"] == "chat-math" {
+            try await testChatMarkdownAndMathRendering()
+            print("PaperReader chat-math smoke test passed.")
+            return
+        }
+        if ProcessInfo.processInfo.environment["PAPERREADER_SMOKE_ONLY"] == "resize-handle" {
+            try await testHorizontalResizeHandleStateAndAppKitCursorContract()
+            print("PaperReader resize-handle smoke test passed.")
+            return
+        }
+        if ProcessInfo.processInfo.environment["PAPERREADER_SMOKE_ONLY"] == "bugfix-regressions" {
+            try await testSystemBugfixRegressions()
+            print("PaperReader bugfix-regressions smoke test passed.")
             return
         }
         try await testAppContainerDefaultsToLocalOpenSourceRuntime()
@@ -129,6 +189,7 @@ struct PaperReaderSmokeTests {
         try testNoteImageDataURIEncoderProducesValidDataURI()
         try await testWave1SchemaKeylessLocalAndSessionManagement()
         try await testWave3DeduplicationCitationsSearchAndExport()
+        try await testReaderDraftRecovery()
         try await testWave4AnnotationsContextAndReferencePreview()
         try await testHighlightRectSanitizationAndToggleRemoval()
         try await testWave5MultimodalEmbeddingRRFAndStreamingSkillNote()
@@ -148,6 +209,16 @@ struct PaperReaderSmokeTests {
         try testAppBrandIconResourceLoading()
         try await testProjectBugFixesAndLifecycleRegressions()
         try await testUVBootstrapAndEngineAutoInstallManager()
+        try await testAgentSystemEndToEndRegressions()
+        try await testBrowserConnectorFolderSelectionAndLastFolderPersistence()
+        try await testReadingStatusSliderGeometryPaletteAndViewModel()
+        try testReaderTabBarLayoutBrowserSizing()
+        try testPaperDialogPolicyAndThemeTokens()
+        try await testChatSessionAutoTitleAndLegacyBackfill()
+        try await testChatPanelMessageListLayoutAndScrollBounds()
+        try await testHorizontalResizeHandleStateAndAppKitCursorContract()
+        try await testChatMarkdownAndMathRendering()
+        try await testSystemBugfixRegressions()
         print("PaperReader smoke tests passed.")
     }
 
@@ -3434,6 +3505,245 @@ extension PaperReaderSmokeTests {
         )
         let filteredIDs = filtered.items.map { $0.paper.id }
         try expect(filteredIDs == [citablePaper.id], "SearchLibraryUseCase should filter by query and reading status")
+
+        try await verifyLargeLibrarySearchAndPageOffsets(papers: paperRepo, attachments: attachmentRepo, index: indexRepo)
+        let brokenPDF = baseURL.appendingPathComponent("broken.pdf")
+        try "not a PDF".write(to: brokenPDF, atomically: true, encoding: .utf8)
+        let validatedImport = ImportPaperUseCase(
+            paperRepository: paperRepo, attachmentRepository: attachmentRepo, fileStorageService: storage,
+            metadataExtractionService: PDFKitPaperMetadataExtractionService()
+        )
+        do {
+            _ = try await validatedImport.execute(sourceURL: brokenPDF)
+            throw SmokeTestFailure("Unreadable PDF must not be imported")
+        } catch AppError.invalidPDF {}
+
+        let exportedFile = try expectUnwrapped(exportedFiles.first, "Expected Markdown")
+        try "my existing edits".write(to: exportedFile, atomically: true, encoding: .utf8)
+        _ = try await exportUseCase.exportObsidianVault(papers: [citablePaper], to: obsidianDir)
+        let existingText = try String(contentsOf: exportedFile, encoding: .utf8)
+        let filesAfter = try FileManager.default.contentsOfDirectory(atPath: obsidianDir.path)
+        try expect(existingText == "my existing edits" && filesAfter.count == 2, "Export should preserve a user's existing note")
+        let brokenNote = try await CreatePaperNoteUseCase(
+            paperNoteRepository: noteRepo, paperNoteStorage: paperNoteStorage, paperRepository: paperRepo
+        ).execute(paperID: imported.id, title: "missing note")
+        try paperNoteStorage.delete(relativePath: brokenNote.relativePath)
+        let missingDir = baseURL.appendingPathComponent("failed-export")
+        do {
+            _ = try await exportUseCase.exportObsidianVault(papers: [unreadPaper, citablePaper], to: missingDir)
+            throw SmokeTestFailure("Missing note should make export fail")
+        } catch AppError.validation(let message) {
+            try expect(message.contains("missing note"), "Error should identify the problem note")
+        }
+        let remaining = try FileManager.default.contentsOfDirectory(atPath: missingDir.path)
+        try expect(remaining.isEmpty, "A note read failure must not publish a partial vault")
+        let projectDir = baseURL.appendingPathComponent("project-export")
+        let emptyProject = try await exportUseCase.exportObsidianVault(
+            papers: [], to: projectDir, projectSummary: (String(repeating: "长标题", count: 80), "standalone note")
+        )
+        let summaryFiles = try FileManager.default.contentsOfDirectory(atPath: projectDir.path)
+        try expect(emptyProject == 0 && summaryFiles.count == 1, "Project summary must export even without papers")
+        var sameKey = unreadPaper
+        sameKey.title = citablePaper.title
+        sameKey.authors = citablePaper.authors
+        sameKey.year = citablePaper.year
+        let keys = CitationFormatter.citeKeys(for: [sameKey, citablePaper])
+        let reversedKeys = CitationFormatter.citeKeys(for: [citablePaper, sameKey])
+        try expect(keys[0] != keys[1] && keys == Array(reversedKeys.reversed()), "Batch cite keys must be stable and distinct")
+        let source = try expectUnwrapped(try await attachmentRepo.mainAttachment(for: imported), "Imported PDF missing")
+        let pages = [
+            PaperTextPage(pageIndex: 0, text: String(repeating: "intro ", count: 90)),
+            PaperTextPage(pageIndex: 2, text: "RareCafé 论文里的特征提取")
+        ]
+        let chunks = PaperTextChunker().chunks(pages: pages, paperID: imported.id, attachmentID: source.id)
+        try await indexRepo.replaceIndex(PaperTextIndex(
+            paperID: imported.id, attachmentID: source.id, sourceFileSize: source.fileSize,
+            chunkCount: chunks.count, createdAt: Date(), updatedAt: Date()
+        ), chunks: chunks)
+        let mainItem = PaperLibraryItem(paper: citablePaper, paperAttachment: source, supplementaryAttachments: [])
+        for term in ["nonexistent", "不存在的检索词", "intro unavailable", "*", "%"] {
+            let result = try await searchUseCase.execute(
+                items: [mainItem], criteria: .init(searchQuery: term, includeFullTextSearch: true)
+            )
+            try expect(result.items.isEmpty && result.matches.isEmpty, "Chat fallback must never appear as a library match")
+        }
+        let matched = try await searchUseCase.execute(
+            items: [mainItem], criteria: .init(searchQuery: "RARECAFE 特征", includeFullTextSearch: true)
+        )
+        let match = try expectUnwrapped(matched.matches[imported.id], "Expected a mixed-language search hit")
+        try expect(match.pageIndex == 2 && match.snippet.contains("RareCafé"), "Preview and jump should use the actual hit page")
+        let textURL = baseURL.appendingPathComponent("appendix.MD")
+        let markdown = "# Appendix\n\n补充推导 Δε"
+        try markdown.write(to: textURL, atomically: true, encoding: .utf16)
+        let addFile = ImportSupplementaryAttachmentUseCase(
+            paperRepository: paperRepo, attachmentRepository: attachmentRepo, fileStorageService: storage
+        )
+        let file = try await addFile.execute(paperID: imported.id, sourceURL: textURL)
+        let extractor = DefaultTextExtractionService(pdfTextExtractionService: PDFKitTextExtractionService())
+        let reader = LoadPaperForReadingUseCase(
+            paperRepository: paperRepo, attachmentRepository: attachmentRepo,
+            readerStateRepository: SQLiteReaderStateRepository(database: database),
+            fileStorageService: storage, sourceTextExtractionService: extractor
+        )
+        let passive = try await reader.execute(paperID: imported.id, recordOpen: false)
+        try expect(passive.paper.readingStatus == .unread && passive.paper.lastOpenedAt == nil, "Background refresh cannot mark a paper read")
+        try await paperRepo.update(citablePaper)
+        let recorded = try await paperRepo.recordOpen(paper: imported, at: Date())
+        try expect(recorded.title == citablePaper.title && recorded.readingStatus == .finished && recorded.lastOpenedAt != nil,
+                   "A stale reader snapshot must not overwrite edited metadata or status")
+        let preview = try await reader.previewText(for: file)
+        try expect(file.previewKind == .text && preview == markdown, "Text preview must preserve UTF-16 and Markdown source")
+        let ensure = EnsurePaperTextIndexUseCase(
+            attachmentRepository: attachmentRepo, fileStorageService: storage, textExtractionService: PDFKitTextExtractionService(),
+            sourceTextExtractionService: extractor, indexRepository: indexRepo
+        )
+        _ = try await ensure.execute(paper: imported, attachment: file)
+        let appendix = try await searchUseCase.execute(
+            items: [PaperLibraryItem(paper: imported, paperAttachment: source, supplementaryAttachments: [file])],
+            criteria: .init(searchQuery: "补充推导", includeFullTextSearch: true)
+        )
+        try expect(appendix.matches[imported.id]?.attachmentID == file.id, "Result should open the matching supplementary file")
+        var image = file
+        image.fileName = "figure.PNG"
+        let descriptor = extractor.descriptor(for: image)
+        try expect(descriptor.sourceKind == .ocr && descriptor.isIndexable, "Image OCR should be included in the index")
+        do {
+            _ = try await extractor.pages(from: textURL, attachment: image)
+            throw SmokeTestFailure("Corrupt image should not be marked as successfully indexed")
+        } catch AppError.validation {}
+        if ProcessInfo.processInfo.environment["PAPERREADER_VISION_LIVE"] == "1" {
+            let canvas = try expectUnwrapped(CGContext(data: nil, width: 960, height: 240, bitsPerComponent: 8, bytesPerRow: 0,
+                space: CGColorSpaceCreateDeviceRGB(), bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue), "OCR canvas")
+            canvas.setFillColor(CGColor(gray: 1, alpha: 1))
+            canvas.fill(CGRect(x: 0, y: 0, width: 960, height: 240))
+            canvas.textPosition = CGPoint(x: 70, y: 90)
+            let line = NSAttributedString(string: "Research Methods", attributes: [
+                .font: NSFont.systemFont(ofSize: 78), .foregroundColor: NSColor.black
+            ])
+            CTLineDraw(CTLineCreateWithAttributedString(line), canvas)
+            let cgImage = try expectUnwrapped(canvas.makeImage(), "OCR test image")
+            let png = try expectUnwrapped(NSBitmapImageRep(cgImage: cgImage).representation(using: .png, properties: [:]), "PNG")
+            let pngURL = baseURL.appendingPathComponent(image.fileName)
+            try png.write(to: pngURL)
+            let result = try await extractor.pages(from: pngURL, attachment: image)
+            try expect(result.first?.text.lowercased().contains("research") == true, "Vision should recognize rasterized text")
+            print("· Vision OCR passed.")
+        }
+    }
+
+    private static func verifyLargeLibrarySearchAndPageOffsets(
+        papers: SQLitePaperRepository, attachments: SQLiteAttachmentRepository, index: SQLitePaperTextIndexRepository
+    ) async throws {
+        var items: [PaperLibraryItem] = []
+        let now = Date()
+        for n in 0..<83 {
+            let id = UUID().uuidString
+            let fileID = UUID().uuidString
+            let paper = Paper(id: id, title: "Study \(n)", authors: [], year: nil, venue: nil, doi: nil, abstract: nil,
+                              tags: [], mainAttachmentID: fileID, createdAt: now, updatedAt: now)
+            let file = Attachment(id: fileID, paperID: id, fileName: "study.pdf", fileType: .pdf,
+                                  relativePath: "Library/papers/\(id)/study.pdf", fileSize: 1, checksum: nil, createdAt: now)
+            try await papers.insert(paper)
+            try await attachments.insert(file)
+            let chunks = PaperTextChunker().chunks(text: "case-insensitive marker", paperID: id, attachmentID: fileID)
+            try await index.replaceIndex(PaperTextIndex(
+                paperID: id, attachmentID: fileID, sourceFileSize: 1, chunkCount: chunks.count,
+                createdAt: now, updatedAt: now
+            ), chunks: chunks)
+            items.append(PaperLibraryItem(paper: paper, paperAttachment: file, supplementaryAttachments: []))
+        }
+        let result = try await SearchLibraryUseCase(textIndexRepository: index).execute(
+            items: items, criteria: .init(searchQuery: "MARKER", includeFullTextSearch: true)
+        )
+        try expect(result.matches.count == items.count, "Full-text search must not drop documents beyond the first 80 hits")
+
+        let pages = (0..<70).map {
+            PaperTextPage(pageIndex: $0 * 2, text: "段落 \($0) " + String(repeating: "café 🧑‍💻 检索 ", count: 12))
+        }
+        let pageTexts = pages.map { $0.text.trimmingCharacters(in: .whitespacesAndNewlines) }
+        let flat = Array(pageTexts.joined(separator: "\n\n"))
+        let chunker = PaperTextChunker(maxCharacters: 265, overlapCharacters: 35)
+        let output = chunker.chunks(pages: pages, paperID: UUID().uuidString, attachmentID: UUID().uuidString)
+        for chunk in output {
+            let slice = String(flat[chunk.documentCharStart..<chunk.documentCharEnd])
+            try expect(slice == chunk.text && chunk.pageStart <= chunk.pageEnd && chunk.pageEnd % 2 == 0,
+                       "Overlapping Unicode text must preserve offsets and sparse page numbering")
+        }
+        try expect(output.last?.pageEnd == pages.last?.pageIndex, "Chunking must include the last page")
+        print("· 83 篇文献正文搜索与跨页 Unicode 分块通过")
+    }
+
+    @MainActor
+    private static func testLiveEditorRoundTrip() async throws {
+        final class Handler: NSObject, WKScriptMessageHandler {
+            var ready = false
+            var lastEdit: String?
+            func userContentController(_ userContentController: WKUserContentController, didReceive message: WKScriptMessage) {
+                if message.name == "editorReady" { ready = true }
+                if let body = message.body as? [String: String] { lastEdit = body["markdown"] }
+            }
+        }
+        _ = NSApplication.shared
+        let config = WKWebViewConfiguration()
+        config.websiteDataStore = .nonPersistent()
+        let handler = Handler()
+        config.userContentController.add(handler, name: "editorReady")
+        config.userContentController.add(handler, name: "contentChange")
+        let web = WKWebView(frame: CGRect(x: 0, y: 0, width: 480, height: 360), configuration: config)
+        let url = URL(fileURLWithPath: #filePath).deletingLastPathComponent().deletingLastPathComponent()
+            .appendingPathComponent("PaperReaderCore/Resources/block-editor/editor.html")
+        web.loadFileURL(url, allowingReadAccessTo: url.deletingLastPathComponent())
+        for _ in 0..<150 where !handler.ready { try await Task.sleep(for: .milliseconds(50)) }
+        try expect(handler.ready, "WKWebView did not load the note editor")
+        func run(_ script: String) async throws -> String {
+            try await withCheckedThrowingContinuation { continuation in
+                web.evaluateJavaScript(script) { result, error in
+                    if let error { continuation.resume(throwing: error) }
+                    else { continuation.resume(returning: result as? String ?? "<invalid>") }
+                }
+            }
+        }
+        let original = "# Original\n\n\n  * Test\n\n$x^2$\n\n"
+        let encoded = String(decoding: try JSONEncoder().encode(original), as: UTF8.self)
+        let roundTrip = try await run("window.loadMarkdown(\(encoded)); window.getMarkdown()")
+        try expect(roundTrip == original && handler.lastEdit == nil, "Opening an untouched note must not rewrite Markdown")
+        let updated = try await run("editor.commands.insertContent('edited'); window.getMarkdown()")
+        try expect(updated.contains("edited"), "Live editor must return changed text")
+        let deleted = try await run("editor.commands.clearContent(true); window.getMarkdown()")
+        try expect(deleted.isEmpty, "Deleting all content must not return old Markdown")
+        print("· WebKit 笔记原文保留、编辑与清空通过")
+    }
+
+    @MainActor
+    private static func testReaderDraftRecovery() async throws {
+        let root = temporaryDirectory()
+        defer { try? FileManager.default.removeItem(at: root) }
+        let (reader, paper, _) = try await makeSmokeReader(baseURL: root, llmGateway: SmokeStreamingNoteGateway())
+        let saved = await reader.saveMessageToCurrentNote("first reply")
+        try expect(saved, "Saving a chat reply should create a note")
+        let originalID = try expectUnwrapped(reader.selectedNoteID, "A note should be selected")
+        let notes = LocalPaperNoteStorage(baseURL: root)
+        let originalPath = notes.defaultRelativePath(paperID: paper.id, noteID: originalID)
+        let original = try notes.read(relativePath: originalPath)
+        try notes.delete(relativePath: originalPath)
+        reader.syncLiveNoteContentIfNeeded("unsaved draft")
+        await reader.closeNoteEditor()
+        try expect(reader.selectedNoteID == originalID && reader.noteContent == "unsaved draft", "Saving failure must leave the draft open")
+        try notes.save(content: original, relativePath: originalPath)
+        await reader.closeNoteEditor()
+        let restored = try notes.read(relativePath: originalPath)
+        try expect(reader.selectedNoteID == nil && restored == "unsaved draft", "Retry should persist the draft before closing")
+        let reloaded = await reader.saveMessageToCurrentNote("reply")
+        try expect(reloaded, "Appending should use the saved contents")
+        try notes.save(content: "edited in a different tab", relativePath: originalPath)
+        reader.syncLiveNoteContentIfNeeded("second tab draft")
+        let appended = await reader.saveMessageToCurrentNote("different reply")
+        let copyID = try expectUnwrapped(reader.selectedNoteID, "Conflict should select a copy")
+        let copied = try notes.read(relativePath: notes.defaultRelativePath(paperID: paper.id, noteID: copyID))
+        let untouched = try notes.read(relativePath: originalPath)
+        try expect(appended && copyID != originalID && copied.contains("second tab draft") && copied.contains("different reply")
+                   && untouched == "edited in a different tab", "Two tabs must retain both versions")
+        print("· 笔记失败重试与跨标签冲突保护通过")
     }
 
     private static func testWave4AnnotationsContextAndReferencePreview() async throws {
@@ -5520,10 +5830,8 @@ extension PaperReaderSmokeTests {
         }
 
         // 2. 若宿主存在 Node 运行时，直接导入运行期分发的 dark_color_mapper.mjs 验证数值与对比度契约
-        let mapperFileURL = runtimeService.runtimeDirectory
-            .appendingPathComponent("pdfjs", isDirectory: true)
-            .appendingPathComponent("build", isDirectory: true)
-            .appendingPathComponent("dark_color_mapper.mjs")
+        let mapperFileURL = tempRoot.appendingPathComponent("dark_color_mapper.mjs")
+        try mapperResp.data.write(to: mapperFileURL)
 
         let nodeExecutable: String? = {
             let candidates = ["/opt/homebrew/bin/node", "/usr/local/bin/node"]
@@ -5759,10 +6067,11 @@ extension PaperReaderSmokeTests {
         quickToggle.syncMasterSwitch(enabled: false)
         try expect(!quickToggle.isTemporarilyPaused && !quickToggle.isQuickToggleVisible, "关闭总开关应复位快捷状态")
 
-        let mapperFileURL = runtimeService.runtimeDirectory
-            .appendingPathComponent("pdfjs", isDirectory: true)
-            .appendingPathComponent("build", isDirectory: true)
-            .appendingPathComponent("dark_color_mapper.mjs")
+        let mapperFileURL = tempRoot.appendingPathComponent("dark_color_mapper.mjs")
+        let mapperResponse = try runtimeService.resourceResponse(
+            for: URL(string: "\(PDFJSRuntimeService.scheme)://reader/build/dark_color_mapper.mjs")!
+        )
+        try mapperResponse.data.write(to: mapperFileURL)
 
         let nodeExecutable: String? = {
             let candidates = ["/opt/homebrew/bin/node", "/usr/local/bin/node"]
@@ -6180,10 +6489,9 @@ extension PaperReaderSmokeTests {
     }
 
     @MainActor
-    private static func testReaderFullTextTranslationCompletionAutoDismiss() async throws {
-        let baseURL = temporaryDirectory()
-        defer { try? FileManager.default.removeItem(at: baseURL) }
-
+    private static func makeSmokeReader(
+        baseURL: URL, llmGateway: LLMGateway
+    ) async throws -> (ReaderViewModel, Paper, SQLiteChatRepository) {
         let database = try SQLiteDatabase(url: baseURL.appendingPathComponent("paperreader.sqlite"))
         let storage = LocalFileStorageService(baseURL: baseURL)
         let paperRepo = SQLitePaperRepository(database: database)
@@ -6240,7 +6548,6 @@ extension PaperReaderSmokeTests {
             warmIndexUseCase: warmPaper
         )
         let contextBuilder = SmokeToolLoopContextBuilder()
-        let llmGateway = SmokeStreamingNoteGateway()
         let importSupplementary = ImportSupplementaryAttachmentUseCase(
             paperRepository: paperRepo,
             attachmentRepository: attachmentRepo,
@@ -6327,6 +6634,14 @@ extension PaperReaderSmokeTests {
         )
 
         await viewModel.load()
+        return (viewModel, paper, chatRepo)
+    }
+
+    @MainActor
+    private static func testReaderFullTextTranslationCompletionAutoDismiss() async throws {
+        let baseURL = temporaryDirectory()
+        defer { try? FileManager.default.removeItem(at: baseURL) }
+        let (viewModel, paper, _) = try await makeSmokeReader(baseURL: baseURL, llmGateway: SmokeStreamingNoteGateway())
         try expect(viewModel.allAttachments.count == 1, "Initial paper should have 1 attachment before full-text translation")
 
         viewModel.startFullTextTranslation()
@@ -6373,6 +6688,69 @@ extension PaperReaderSmokeTests {
         try expect(viewModel.fullTextTranslationState == .idle, "cancelFullTextTranslation should immediately reset .completed to .idle")
 
         print("· 全文翻译完成状态栏内提示自动消失与取消清理冒烟检查通过")
+    }
+
+    @MainActor
+    private static func testReaderChatInteraction() async throws {
+        let baseURL = temporaryDirectory()
+        defer { try? FileManager.default.removeItem(at: baseURL) }
+        let (reader, _, repository) = try await makeSmokeReader(baseURL: baseURL, llmGateway: SmokeChatInteractionGateway())
+        let originalID = try expectUnwrapped(reader.chatSessionID, "Reader should have an initial session")
+        func waitFor(_ description: String, until predicate: () -> Bool) async throws {
+            for _ in 0..<250 {
+                if predicate() { return }
+                try await Task.sleep(nanoseconds: 10_000_000)
+            }
+            throw SmokeTestFailure("Timeout waiting for \(description)")
+        }
+
+        reader.chatInput = "Before saving"
+        reader.sendMessage()
+        reader.stopSending()
+        try await waitFor("immediate cancellation") { !reader.isSending }
+        try expect(reader.messages.isEmpty && reader.chatInput == "Before saving", "Early stop should restore input")
+
+        reader.chatInput = "Question"
+        reader.sendMessage()
+        reader.chatInput = "Original draft"
+        reader.sendMessage()
+        try await waitFor("reasoning") { reader.messages.last?.reasoningContent == "Thinking" }
+        try expect(reader.isSending && reader.messages.count == 2, "Duplicate send must not stop the active turn")
+        reader.stopSending()
+        reader.stopSending()
+        try await waitFor("reasoning cancellation") { !reader.isSending }
+        try expect(reader.messages.map(\.content) == ["Question"], "No empty assistant after stopping")
+        let unanswered = try expectUnwrapped(reader.messages.last, "Expected a retryable user turn")
+        await reader.regenerateAssistantMessage(unanswered.id)
+        try await waitFor("retry") { !reader.isSending }
+        try expect(reader.messages.map(\.content) == ["Question", "Answer"], "Retry should leave one complete turn")
+        let beforeEdit = reader.messages
+        await reader.editAndResendUserMessage(beforeEdit[0].id, newContent: "Fail")
+        try await waitFor("failed edit") { !reader.isSending }
+        let onDisk = try await repository.messages(for: originalID)
+        try expect(reader.messages == beforeEdit && onDisk.map(\.id) == beforeEdit.map(\.id),
+                   "A failed edit must restore the original conversation in memory and on disk")
+        await reader.editAndResendUserMessage(beforeEdit[0].id, newContent: "Edited")
+        try await waitFor("successful edit") { !reader.isSending }
+        try expect(reader.messages.map(\.content) == ["Edited", "Answer"], "A successful edit should replace the turn")
+        try expect(reader.chatInput == "Original draft", "Retry or edit must not consume another draft")
+
+        reader.chatInput = "Partial"
+        reader.sendMessage()
+        try await waitFor("partial reply") { reader.messages.last?.content == "Partial answer" }
+        reader.chatInput = "First draft"
+        await reader.startNewChatSession()
+        let newID = try expectUnwrapped(reader.chatSessionID, "Expected a new session")
+        try expect(newID != originalID && reader.messages.isEmpty && reader.chatInput.isEmpty,
+                   "New session must not inherit previous output or draft")
+        reader.chatInput = "Second draft"
+        await reader.switchToSession(originalID)
+        try expect(reader.chatInput == "First draft" && !reader.isSending, "Original draft should be restored")
+        try expect(reader.messages.map(\.content) == ["Edited", "Answer", "Partial", "Partial answer"],
+                   "Session change must flush partial text exactly once")
+        await reader.switchToSession(newID)
+        try expect(reader.messages.isEmpty && reader.chatInput == "Second draft", "Drafts must be isolated by session")
+        print("· 阅读页发送、停止、重试、编辑回滚与会话草稿隔离冒烟检查通过")
     }
 
     private static func testTranslationLayoutAndAuditFixes() async throws {
@@ -7356,6 +7734,2073 @@ extension PaperReaderSmokeTests {
 
         print("· uv 自动引导与全文翻译引擎首次启动后台静默安装冒烟检查通过")
     }
+
+    private static func testAgentSystemEndToEndRegressions() async throws {
+        try await testReaderChatInteraction()
+        let now = Date()
+
+        // 1. LLMToolSchemaNormalizer 校验
+        let emptyNormalized = LLMToolSchemaNormalizer.normalizedObjectSchema(.object(["type": .string("object")]))
+        try expect(emptyNormalized.objectValue?["type"] == .string("object"), "Normalized object schema should ensure type=object")
+        try expect(emptyNormalized.objectValue?["properties"]?.objectValue != nil, "Normalized object schema should always include properties")
+
+        let strictCompatibleSchema = LLMJSONValue.object([
+            "type": .string("object"),
+            "properties": .object(["query": .object(["type": .string("string")])]),
+            "required": .array([.string("query")]),
+            "additionalProperties": .bool(false)
+        ])
+        let optionalFieldSchema = LLMJSONValue.object([
+            "type": .string("object"),
+            "properties": .object(["query": .object(["type": .string("string")]), "limit": .object(["type": .string("integer")])]),
+            "required": .array([.string("query")]),
+            "additionalProperties": .bool(false)
+        ])
+        let unionSchema = LLMJSONValue.object([
+            "oneOf": .array([.object(["type": .string("string")]), .object(["type": .string("null")])]),
+            "$schema": .string("https://json-schema.org/draft/2020-12/schema"),
+            "default": .string("x")
+        ])
+        try expect(LLMToolSchemaNormalizer.isOpenAIStrictCompatible(strictCompatibleSchema), "All-required object should be OpenAI strict compatible")
+        try expect(!LLMToolSchemaNormalizer.isOpenAIStrictCompatible(optionalFieldSchema), "Optional property should downgrade OpenAI strict")
+        try expect(!LLMToolSchemaNormalizer.isOpenAIStrictCompatible(unionSchema), "oneOf schema should downgrade OpenAI strict")
+        let geminiSanitized = LLMToolSchemaNormalizer.sanitizedGeminiSchema(LLMJSONValue.object([
+            "type": .string("object"),
+            "$schema": .string("https://json-schema.org/draft/2020-12/schema"),
+            "additionalProperties": .bool(false),
+            "default": .string("foo"),
+            "properties": .object(["a": .object(["type": .string("string"), "default": .string("bar")])])
+        ]))
+        let geminiObj = geminiSanitized.objectValue ?? [:]
+        try expect(geminiObj["$schema"] == nil && geminiObj["additionalProperties"] == nil && geminiObj["default"] == nil, "Gemini sanitizer should strip unsupported keywords")
+        try expect(geminiObj["properties"]?.objectValue?["a"]?.objectValue?["default"] == nil, "Gemini sanitizer should strip nested defaults")
+        try expect(LLMToolSchemaNormalizer.isValidLLMToolName("srv_tool-v1"), "Valid LLM tool names support letters, digits, underscore and hyphen")
+        try expect(!LLMToolSchemaNormalizer.isValidLLMToolName("srv.tool:v1"), "LLM tool names with dots or colons require sanitization")
+        try expect(LLMToolSchemaNormalizer.isValidLLMToolName(LLMToolSchemaNormalizer.sanitizedToolName(serverSlug: "bad server", toolName: "bad tool!@#")), "Sanitized tool name should be valid")
+
+        // 2. LLM Provider 工具协议与流式 delta 增量回归
+        let urlConfig = URLSessionConfiguration.ephemeral
+        urlConfig.protocolClasses = [SmokeModelConfigURLProtocol.self]
+        let stubSession = URLSession(configuration: urlConfig)
+        defer { SmokeModelConfigURLProtocol.handler = nil }
+
+        // 2a. OpenAI Responses API: 自动 strict 降级 + 流式 function_call 增量拼装
+        let mcpLooseTool = LLMTool(name: "loose_mcp_tool", description: "Loose tool", parameters: optionalFieldSchema)
+        SmokeModelConfigURLProtocol.handler = { request in
+            let body = try smokeRequestBodyData(from: request)
+            let json = try JSONSerialization.jsonObject(with: body) as? [String: Any]
+            let tools = json?["tools"] as? [[String: Any]]
+            let firstStrict = tools?.first?["strict"] as? Bool
+            try expect(firstStrict == false, "OpenAI Responses should auto-downgrade non-strict MCP tool schema to strict=false")
+            let sse = """
+            event: response.output_item.added
+            data: {"type":"response.output_item.added","output_index":0,"item":{"type":"function_call","id":"fc_1","call_id":"call_oai_1","name":"loose_mcp_tool"}}
+
+            event: response.function_call_arguments.delta
+            data: {"type":"response.function_call_arguments.delta","output_index":0,"delta":"{\\"query\\":\\"att"}
+
+            event: response.function_call_arguments.delta
+            data: {"type":"response.function_call_arguments.delta","output_index":0,"delta":"ention\\"}"}
+
+            event: response.output_item.done
+            data: {"type":"response.output_item.done","output_index":0,"item":{"type":"function_call","id":"fc_1","call_id":"call_oai_1","name":"loose_mcp_tool","arguments":"{\\"query\\":\\"attention\\"}"}}
+
+            event: response.completed
+            data: {"type":"response.completed","response":{"id":"resp_1","status":"completed","output":[{"type":"function_call","call_id":"call_oai_1","name":"loose_mcp_tool","arguments":"{\\"query\\":\\"attention\\"}"}],"usage":{"input_tokens":10,"output_tokens":5}}}
+
+            """
+            let resp = HTTPURLResponse(url: request.url!, statusCode: 200, httpVersion: nil, headerFields: ["Content-Type": "text/event-stream"])!
+            return (resp, Data(sse.utf8))
+        }
+        let openAIProvider = OpenAILLMProvider(baseURL: URL(string: "https://oai.test/v1")!, apiKey: "k", urlSession: stubSession)
+        var openAICompleted: LLMResponse?
+        for try await ev in try await openAIProvider.stream(request: LLMRequest(
+            model: "gpt-4.1",
+            messages: [LLMMessage(role: .user, content: "hi")],
+            tools: [mcpLooseTool]
+        )) {
+            if case .completed(let r) = ev { openAICompleted = r }
+        }
+        try expect(openAICompleted?.toolCalls.first?.id == "call_oai_1", "OpenAI streaming should keep call_id")
+        try expect(openAICompleted?.toolCalls.first?.arguments["query"]?.stringValue == "attention", "OpenAI streaming should assemble arguments")
+
+        // 2b. ChatCompletions (Qwen) / DeepSeek / MiniMax: 空 tool content -> "(empty)" 且流式缺少 index/空 id/冲突 id 正常分离
+        for providerKind in ["qwen", "deepseek", "minimax"] {
+            SmokeModelConfigURLProtocol.handler = { request in
+                let body = try smokeRequestBodyData(from: request)
+                let json = try JSONSerialization.jsonObject(with: body) as? [String: Any]
+                let msgs = json?["messages"] as? [[String: Any]]
+                let toolMsg = msgs?.first(where: { ($0["role"] as? String) == "tool" })
+                let contentStr = toolMsg?["content"] as? String
+                try expect(contentStr == "(empty)", "\(providerKind) must send non-empty (empty) for empty .tool content")
+                let sse = """
+                data: {"choices":[{"delta":{"tool_calls":[{"id":"","function":{"name":"t1","arguments":"{\\"a\\":"}}]}}]}
+
+                data: {"choices":[{"delta":{"tool_calls":[{"id":"call_second","function":{"name":"t2","arguments":"{\\"b\\":2}"}}]},"finish_reason":"tool_calls"}]}
+
+                data: {"choices":[{"delta":{"tool_calls":[{"index":0,"id":"","function":{"arguments":"1}"}}]},"finish_reason":"tool_calls"}]}
+
+                data: [DONE]
+
+                """
+                let resp = HTTPURLResponse(url: request.url!, statusCode: 200, httpVersion: nil, headerFields: ["Content-Type": "text/event-stream"])!
+                return (resp, Data(sse.utf8))
+            }
+            let toolMessages: [LLMMessage] = [
+                LLMMessage(role: .user, content: "q"),
+                LLMMessage(role: .assistant, content: "", toolCalls: [LLMToolCall(id: "c0", name: "t0", arguments: [:])]),
+                LLMMessage(role: .tool, content: "", toolCallID: "c0", toolName: "t0")
+            ]
+            let req = LLMRequest(model: "m", messages: toolMessages, tools: [mcpLooseTool])
+            let stream: LLMStream
+            switch providerKind {
+            case "deepseek":
+                stream = try await DeepSeekLLMProvider(baseURL: URL(string: "https://ds.test/v1")!, apiKey: "k", urlSession: stubSession).stream(request: req)
+            case "minimax":
+                stream = try await MiniMaxLLMProvider(baseURL: URL(string: "https://mm.test/v1")!, apiKey: "k", urlSession: stubSession).stream(request: req)
+            default:
+                stream = try await QwenLLMProvider(baseURL: URL(string: "https://qw.test/v1")!, apiKey: "k", urlSession: stubSession).stream(request: req)
+            }
+            var completed: LLMResponse?
+            for try await ev in stream {
+                if case .completed(let r) = ev { completed = r }
+            }
+            try expect(completed?.toolCalls.count == 2, "\(providerKind) should split conflicting toolCall ids into 2 calls")
+            try expect(completed?.toolCalls[0].arguments["a"]?.intValue == 1, "\(providerKind) first call args should complete with index=0 delta")
+            try expect(completed?.toolCalls[1].id == "call_second" && completed?.toolCalls[1].arguments["b"]?.intValue == 2, "\(providerKind) second call should merge cleanly")
+        }
+
+        // 2c. Gemini schema sanitization in serialized request
+        SmokeModelConfigURLProtocol.handler = { request in
+            let bodyText = String(data: try smokeRequestBodyData(from: request), encoding: .utf8) ?? ""
+            try expect(!bodyText.contains("additionalProperties") && !bodyText.contains("$schema"), "Gemini request must strip unsupported JSON schema fields")
+            let resp = HTTPURLResponse(url: request.url!, statusCode: 200, httpVersion: nil, headerFields: ["Content-Type": "application/json"])!
+            let payload = Data(#"{"candidates":[{"content":{"parts":[{"text":"ok"}]},"finishReason":"STOP"}]}"#.utf8)
+            return (resp, payload)
+        }
+        let geminiResp = try await GeminiLLMProvider(baseURL: URL(string: "https://gem.test/v1beta")!, apiKey: "k", urlSession: stubSession).complete(
+            request: LLMRequest(model: "gemini-2.5-flash", messages: [LLMMessage(role: .user, content: "hi")], tools: [mcpLooseTool])
+        )
+        try expect(geminiResp.content == "ok", "Gemini should return parsed content")
+
+        // 3. MCPServerSecurityPolicy 检查
+        let parsedArgs = try MCPServerSecurityPolicy.parseArguments(#"-y @scope/pkg --token "hello \"world\"" 'single arg' plain"#)
+        try expect(parsedArgs == ["-y", "@scope/pkg", "--token", #"hello "world""#, "single arg", "plain"], "parseArguments should respect quotes and quoted escapes")
+        let validToolNameServer = MCPServer(id: "tn-ok", name: "TN", transportType: .stdio, command: "npx", arguments: "--help", preferredToolName: "server.search:v1", isEnabled: true, createdAt: now, updatedAt: now)
+        try MCPServerSecurityPolicy.validateForSave(validToolNameServer)
+        for allowedCmd in ["node", "npx", "uv", "uvx", "bun", "bunx", "deno", "docker"] {
+            let s = MCPServer(id: "cmd-\(allowedCmd)", name: allowedCmd, transportType: .stdio, command: allowedCmd, arguments: "--help", isEnabled: true, createdAt: now, updatedAt: now)
+            try MCPServerSecurityPolicy.validateForSave(s)
+        }
+        for blockedCmd in ["bash", "sh", "python3"] {
+            let s = MCPServer(id: "bad-\(blockedCmd)", name: blockedCmd, transportType: .stdio, command: blockedCmd, arguments: "-c id", isEnabled: true, createdAt: now, updatedAt: now)
+            var didReject = false
+            do { try MCPServerSecurityPolicy.validateForSave(s) } catch { didReject = true }
+            try expect(didReject, "MCPServerSecurityPolicy must reject shell/python command \(blockedCmd)")
+        }
+        let sseServerCfg = MCPServer(id: "sse-valid", name: "SSE Server", transportType: .sse, url: "https://sse.test/events", isEnabled: true, createdAt: now, updatedAt: now)
+        try MCPServerSecurityPolicy.validateForEnable(sseServerCfg)
+
+        // 4. MCPClient 非文本抽取、Streamable HTTP 404 会话恢复 + tools/list 分页、Legacy HTTP+SSE 双通道
+        let richContent = MCPClient.extractToolResultText(from: [
+            "content": .array([
+                .object(["type": .string("text"), "text": .string("hello")]),
+                .object(["type": .string("resource"), "resource": .object(["uri": .string("file:///a.txt"), "text": .string("res-body")])]),
+                .object(["type": .string("resource_link"), "name": .string("Spec"), "uri": .string("https://spec.test")]),
+                .object(["type": .string("image"), "mimeType": .string("image/png"), "data": .string("AAAA")])
+            ])
+        ])
+        try expect(richContent.contains("hello") && richContent.contains("res-body") && richContent.contains("[Spec](https://spec.test)") && richContent.contains("[Image attachment (image/png)]"), "extractToolResultText should flatten rich MCP payloads")
+        let structuredOnly = MCPClient.extractToolResultText(from: ["structuredContent": .object(["count": .number(42)])])
+        try expect(structuredOnly.contains("42"), "extractToolResultText should fall back to structuredContent")
+
+        var streamableInitCount = 0
+        var streamableCallAttempts = 0
+        SmokeModelConfigURLProtocol.handler = { request in
+            let body = try smokeRequestBodyData(from: request)
+            let reqObj = try JSONSerialization.jsonObject(with: body) as? [String: Any]
+            let method = reqObj?["method"] as? String ?? ""
+            let reqID = reqObj?["id"] ?? 1
+            if method == "initialize" {
+                streamableInitCount += 1
+                let sid = streamableInitCount == 1 ? "sess-1" : "sess-2"
+                let resp = HTTPURLResponse(url: request.url!, statusCode: 200, httpVersion: nil, headerFields: ["Content-Type": "application/json", "Mcp-Session-Id": sid])!
+                let bodyObj: [String: Any] = ["jsonrpc": "2.0", "id": reqID, "result": ["protocolVersion": "2025-03-26"]]
+                return (resp, try JSONSerialization.data(withJSONObject: bodyObj))
+            } else if method == "notifications/initialized" {
+                let resp = HTTPURLResponse(url: request.url!, statusCode: 404, httpVersion: nil, headerFields: nil)!
+                return (resp, Data())
+            } else if method == "tools/list" {
+                try expect(request.value(forHTTPHeaderField: "MCP-Protocol-Version") == "2025-03-26", "Streamable HTTP should send MCP-Protocol-Version")
+                let params = reqObj?["params"] as? [String: Any]
+                let cursor = params?["cursor"] as? String
+                let result: [String: Any]
+                if cursor == nil {
+                    result = ["tools": [["name": "page1_tool", "description": "P1", "inputSchema": ["type": "object"]]], "nextCursor": "c2"]
+                } else {
+                    result = ["tools": [["name": "page2_tool", "description": "P2", "inputSchema": ["type": "object"]]]]
+                }
+                let resp = HTTPURLResponse(url: request.url!, statusCode: 200, httpVersion: nil, headerFields: ["Content-Type": "application/json"])!
+                return (resp, try JSONSerialization.data(withJSONObject: ["jsonrpc": "2.0", "id": reqID, "result": result]))
+            } else if method == "tools/call" {
+                streamableCallAttempts += 1
+                let sid = request.value(forHTTPHeaderField: "Mcp-Session-Id")
+                if sid == "sess-1" {
+                    let resp = HTTPURLResponse(url: request.url!, statusCode: 404, httpVersion: nil, headerFields: nil)!
+                    return (resp, Data())
+                }
+                try expect(sid == "sess-2", "404 recovery should retry tools/call with new session id")
+                let resp = HTTPURLResponse(url: request.url!, statusCode: 200, httpVersion: nil, headerFields: ["Content-Type": "application/json"])!
+                let resObj: [String: Any] = ["jsonrpc": "2.0", "id": reqID, "result": ["content": [["type": "text", "text": "recovered-ok"]], "isError": false]]
+                return (resp, try JSONSerialization.data(withJSONObject: resObj))
+            }
+            let resp = HTTPURLResponse(url: request.url!, statusCode: 400, httpVersion: nil, headerFields: nil)!
+            return (resp, Data())
+        }
+        let httpServer = MCPServer(id: "mcp-http-rec", name: "HTTP Rec", transportType: .streamableHTTP, url: "https://rec.test/mcp", isEnabled: true, createdAt: now, updatedAt: now)
+        let httpClient = MCPClient(server: httpServer, urlSession: stubSession)
+        try await httpClient.connect()
+        let httpTools = await httpClient.toolsList
+        try expect(httpTools.map(\.name) == ["page1_tool", "page2_tool"], "Streamable HTTP should paginate tools/list")
+        let recoveredResult = try await httpClient.executeTool(name: "page1_tool", arguments: [:])
+        try expect(recoveredResult.content == "recovered-ok" && streamableInitCount == 2 && streamableCallAttempts == 2, "Streamable HTTP 404 should re-handshake and retry callTool")
+        await httpClient.shutdown()
+
+        // 4b. Legacy HTTP+SSE handshake & tools/call
+        let sseConfig = URLSessionConfiguration.ephemeral
+        sseConfig.protocolClasses = [SmokeAgentLegacySSEURLProtocol.self]
+        let sseSession = URLSession(configuration: sseConfig)
+        defer { SmokeAgentLegacySSEURLProtocol.reset() }
+        let sseClient = MCPClient(server: sseServerCfg, urlSession: sseSession)
+        try await sseClient.connect()
+        let sseStatus = await sseClient.runtimeStatus()
+        try expect(sseStatus.state == .connected && sseStatus.discoveredTools.map(\.name) == ["sse_echo"], "Legacy SSE should connect and list tools")
+        let sseCallRes = try await sseClient.executeTool(name: "sse_echo", arguments: ["msg": LLMJSONValue.string("ping")])
+        try expect(sseCallRes.content == "sse-pong:ping", "Legacy SSE tools/call should resolve through SSE message event")
+        await sseClient.shutdown()
+
+        // 5. DefaultMCPService 并行连接 + 同名/内置冲突确定性命名空间路由
+        let tempDir = temporaryDirectory()
+        defer { try? FileManager.default.removeItem(at: tempDir) }
+        let db = try SQLiteDatabase(url: tempDir.appendingPathComponent("agent-smoke.sqlite"))
+        let paperRepo = SQLitePaperRepository(database: db)
+        let attachmentRepo = SQLiteAttachmentRepository(database: db)
+        let projectRepo = SQLiteProjectRepository(database: db)
+        let projectNoteRepo = SQLiteProjectNoteRepository(database: db)
+        let sourcePrefRepo = SQLiteProjectSourcePreferenceRepository(database: db)
+        let textIndexRepo = SQLitePaperTextIndexRepository(database: db)
+        let annotationRepo = SQLitePaperAnnotationRepository(database: db)
+        let paperNoteRepo = SQLitePaperNoteRepository(database: db)
+        let skillRepo = SQLiteSkillRepository(database: db)
+        let mcpRepo = SQLiteMCPServerRepository(database: db)
+        let chatRepo = SQLiteChatRepository(database: db)
+        let storage = LocalFileStorageService(baseURL: tempDir)
+        let paperNoteStorage = LocalPaperNoteStorage(fileStorageService: storage)
+        let projectNoteStorage = LocalProjectNoteStorage(fileStorageService: storage)
+        let keychain = SmokeKeychainService()
+
+        SmokeModelConfigURLProtocol.handler = { request in
+            let host = request.url?.host ?? ""
+            let body = try smokeRequestBodyData(from: request)
+            let reqObj = try JSONSerialization.jsonObject(with: body) as? [String: Any]
+            let method = reqObj?["method"] as? String ?? ""
+            let reqID = reqObj?["id"] ?? 1
+            if method == "initialize" {
+                let resp = HTTPURLResponse(url: request.url!, statusCode: 200, httpVersion: nil, headerFields: ["Content-Type": "application/json"])!
+                return (resp, try JSONSerialization.data(withJSONObject: ["jsonrpc": "2.0", "id": reqID, "result": ["protocolVersion": "2025-03-26"]]))
+            } else if method == "notifications/initialized" {
+                return (HTTPURLResponse(url: request.url!, statusCode: 200, httpVersion: nil, headerFields: nil)!, Data())
+            } else if method == "tools/list" {
+                let toolsPayload: [[String: Any]] = [
+                    ["name": "search_paper_text", "description": "Collision with built-in", "inputSchema": ["type": "object"]],
+                    ["name": "lookup", "description": "Duplicate across servers", "inputSchema": ["type": "object"]]
+                ]
+                return (HTTPURLResponse(url: request.url!, statusCode: 200, httpVersion: nil, headerFields: ["Content-Type": "application/json"])!,
+                        try JSONSerialization.data(withJSONObject: ["jsonrpc": "2.0", "id": reqID, "result": ["tools": toolsPayload]]))
+            } else if method == "tools/call" {
+                let name = (reqObj?["params"] as? [String: Any])?["name"] as? String ?? ""
+                return (HTTPURLResponse(url: request.url!, statusCode: 200, httpVersion: nil, headerFields: ["Content-Type": "application/json"])!,
+                        try JSONSerialization.data(withJSONObject: ["jsonrpc": "2.0", "id": reqID, "result": ["content": [["type": "text", "text": "\(host):\(name)"]], "isError": false]]))
+            }
+            return (HTTPURLResponse(url: request.url!, statusCode: 400, httpVersion: nil, headerFields: nil)!, Data())
+        }
+
+        let srvA = MCPServer(id: "srv-alpha-1", name: "Alpha", transportType: .streamableHTTP, url: "https://alpha.test/mcp", isEnabled: true, createdAt: now, updatedAt: now)
+        let srvB = MCPServer(id: "srv-beta-2", name: "Beta", transportType: .streamableHTTP, url: "https://beta.test/mcp", isEnabled: true, createdAt: now.addingTimeInterval(1), updatedAt: now.addingTimeInterval(1))
+        try await mcpRepo.save(srvA)
+        try await mcpRepo.save(srvB)
+        let mcpService = DefaultMCPService(serverRepository: mcpRepo, keychainService: keychain, urlSession: stubSession)
+        try await mcpService.reloadServers()
+        let routedTools = await mcpService.activeTools(capability: .generic)
+        try expect(routedTools.count == 4, "DefaultMCPService should expose all 4 colliding tools with distinct namespaced names")
+        try expect(Set(routedTools.map(\.name)).count == 4, "Routed tool names must be unique")
+        try expect(!routedTools.contains(where: { $0.name == "search_paper_text" }), "Built-in tool name collision must be namespaced")
+        let betaTools = routedTools.filter { $0.name.hasPrefix("Beta__") }
+        try expect(betaTools.count == 2, "Beta colliding tools should be namespaced with Beta__ prefix")
+        for tool in betaTools {
+            let res = try await mcpService.executeTool(name: tool.name, arguments: [:], capability: .generic)
+            try expect(res.content.hasPrefix("beta.test:"), "Routed Beta call should hit beta.test with original tool name, got \(res.content)")
+        }
+
+        // 6. SaveMCPServerUseCase create-enabled & preservedSecretKeys + ImportMCPServersFromJSONUseCase + Skill Import/Export
+        let saveMCP = SaveMCPServerUseCase(repository: mcpRepo, mcpService: mcpService, keychainService: keychain)
+        let savedEnabled = try await saveMCP.execute(
+            id: "created-enabled-stdio",
+            name: "Preserved Secrets",
+            transportType: .stdio,
+            command: "npx",
+            arguments: "-y @modelcontextprotocol/server-everything",
+            url: nil,
+            preferredToolName: nil,
+            environmentSecrets: ["KEEP_KEY": "secret-keep", "DROP_KEY": "secret-drop"],
+            isEnabled: false
+        )
+        let disabledCheck = try await mcpRepo.find(id: savedEnabled.id)
+        try expect(disabledCheck?.isEnabled == false, "Explicit isEnabled=false should persist")
+        let keepAccount = try expectUnwrapped(savedEnabled.environmentSecretRefs["KEEP_KEY"] as String?, "KEEP_KEY account expected")
+        let dropAccount = try expectUnwrapped(savedEnabled.environmentSecretRefs["DROP_KEY"] as String?, "DROP_KEY account expected")
+
+        _ = try await saveMCP.execute(
+            id: savedEnabled.id,
+            name: "Preserved Secrets",
+            transportType: .stdio,
+            command: "npx",
+            arguments: "-y @modelcontextprotocol/server-everything",
+            url: nil,
+            preferredToolName: nil,
+            environmentSecrets: [:],
+            preservedSecretKeys: Set(["KEEP_KEY"]),
+            isEnabled: false
+        )
+        let keepSecretAfterUpdate = try keychain.readSecret(service: KeychainConstants.mcpEnvironmentService, account: keepAccount)
+        let dropSecretAfterUpdate = try keychain.readSecret(service: KeychainConstants.mcpEnvironmentService, account: dropAccount)
+        try expect(keepSecretAfterUpdate == "secret-keep", "preservedSecretKeys must retain untouched secret")
+        try expect(dropSecretAfterUpdate == nil, "Unpreserved secret key must be deleted from keychain")
+
+        let createdEnabledDirect = try await saveMCP.execute(
+            id: nil,
+            name: "Enabled On Create",
+            transportType: .streamableHTTP,
+            command: nil,
+            arguments: nil,
+            url: "https://alpha.test/mcp",
+            preferredToolName: nil,
+            isEnabled: true
+        )
+        let foundCreatedEnabled = try await mcpRepo.find(id: createdEnabledDirect.id)
+        try expect(foundCreatedEnabled?.isEnabled == true, "SaveMCPServerUseCase must honor isEnabled=true when creating a new server")
+
+        let importMCPJSON = ImportMCPServersFromJSONUseCase(repository: mcpRepo, mcpService: mcpService, keychainService: keychain)
+        let importedServers = try await importMCPJSON.execute(jsonString: #"""
+        {"mcpServers":{"docs":{"command":"uvx","args":["mcp-server-fetch"],"env":{"API_TOKEN":"tok-123"},"disabled":true}}}
+        """#)
+        try expect(importedServers.count == 1 && importedServers[0].isEnabled == false && importedServers[0].command == "uvx", "ImportMCPServersFromJSONUseCase should parse Claude/Cursor JSON")
+        let importedSecretAcc = try expectUnwrapped(importedServers[0].environmentSecretRefs["API_TOKEN"] as String?, "Imported env secret should save to keychain")
+        let importedSecretValue = try keychain.readSecret(service: KeychainConstants.mcpEnvironmentService, account: importedSecretAcc)
+        try expect(importedSecretValue == "tok-123", "Imported secret value must match")
+
+        try expect(BuiltInSkillTemplates.all.count == 5, "Should provide 5 built-in Skill templates")
+        let saveSkill = SaveSkillUseCase(repository: skillRepo)
+        let importSkill = ImportSkillUseCase(saveSkillUseCase: saveSkill)
+        let exportSkills = ExportSkillsUseCase()
+        let batchSkills = try await importSkill.executeBatch(
+            content: #"[{"name":"JSON Skill","description":"desc","system_prompt":"Analyze equations."}]"#,
+            fileExtension: "json"
+        )
+        let mdSkill = try await importSkill.executeBatch(
+            content: """
+            ---
+            name: Markdown Critique
+            description: Review assumptions
+            ---
+            Critique every claim systematically.
+            """,
+            fileExtension: "md"
+        )
+        try expect(batchSkills.count == 1 && batchSkills[0].systemPrompt == "Analyze equations.", "ImportSkillUseCase should support JSON batch and system_prompt alias")
+        try expect(mdSkill.count == 1 && mdSkill[0].name == "Markdown Critique" && mdSkill[0].description == "Review assumptions", "ImportSkillUseCase should support SKILL.md frontmatter")
+        let exportedJSON = try exportSkills.execute(skills: batchSkills + mdSkill)
+        try expect(exportedJSON.contains("JSON Skill") && exportedJSON.contains("Markdown Critique"), "ExportSkillsUseCase should serialize selected skills")
+
+        // 7. DefaultLLMToolExecutor 新增学术工具 + exact page 检索不丢命中 + 自适应视觉参数
+        let pMain = Paper(id: "agent-p1", title: "Attention Is All You Need", authors: ["Vaswani"], year: 2017, venue: "NeurIPS", doi: nil, abstract: "Transformer architecture", tags: ["transformer"], mainAttachmentID: "agent-att1", createdAt: now, updatedAt: now)
+        let pLib = Paper(id: "agent-p2", title: "Retrieval-Augmented Generation for Knowledge Tasks", authors: ["Lewis"], year: 2020, venue: nil, doi: nil, abstract: "RAG overview", tags: ["rag"], mainAttachmentID: nil, createdAt: now, updatedAt: now)
+        try await paperRepo.insert(pMain)
+        try await paperRepo.insert(pLib)
+        let attMain = Attachment(id: "agent-att1", paperID: pMain.id, fileName: "attention.pdf", fileType: .pdf, role: .paper, relativePath: "Papers/nonexistent.pdf", fileSize: 100, checksum: nil, createdAt: now)
+        try await attachmentRepo.insert(attMain)
+        try await textIndexRepo.replaceIndex(
+            PaperTextIndex(
+                paperID: pMain.id,
+                attachmentID: attMain.id,
+                sourceKind: .paperPDF,
+                sourceFileSize: 100,
+                sourceSignature: "metadata:size=100",
+                extractorVersion: "full-document-text.v1",
+                chunkerVersion: PaperTextChunker().version,
+                chunkCount: 2,
+                state: .ready,
+                createdAt: now,
+                updatedAt: now
+            ),
+            chunks: [
+                PaperTextChunk(id: "c0", paperID: pMain.id, attachmentID: attMain.id, chunkIndex: 0, text: "Page 1 scaled dot-product attention baseline.", searchableText: "page 1 scaled dot product attention baseline", pageStart: 0, pageEnd: 0, createdAt: now, updatedAt: now),
+                PaperTextChunk(id: "c1", paperID: pMain.id, attachmentID: attMain.id, chunkIndex: 1, text: "Page 2 multi-head self-attention table results.", searchableText: "page 2 multi head self attention table results", pageStart: 1, pageEnd: 1, createdAt: now, updatedAt: now)
+            ],
+            sections: [
+                PaperTextSection(id: "sec1", paperID: pMain.id, attachmentID: attMain.id, sourceKind: .paperPDF, sectionKey: "s3", title: "3 Model Architecture", level: 1, pageStart: 1, pageEnd: 3, documentCharStart: 0, documentCharEnd: 100, chunkStartIndex: 0, chunkEndIndex: 1, createdAt: now, updatedAt: now)
+            ]
+        )
+        try await annotationRepo.insert(PaperAnnotation(
+            id: "ann1", paperID: pMain.id, attachmentID: attMain.id, kind: .highlight, color: .yellow, pageIndex: 1,
+            rects: [NormalizedPDFRect(x: 0.1, y: 0.2, width: 0.3, height: 0.05)], quote: "Multi-Head Attention", comment: "Key block", createdAt: now, updatedAt: now
+        ))
+        try paperNoteStorage.save(content: "# 精读笔记\n\n重点关注公式(1)。", relativePath: "Notes/agent-n1.md")
+        try await paperNoteRepo.insert(PaperNote(id: "note1", paperID: pMain.id, title: "Transformer 笔记", relativePath: "Notes/agent-n1.md", createdAt: now, updatedAt: now))
+
+        let ensureIndex = EnsurePaperTextIndexUseCase(attachmentRepository: attachmentRepo, fileStorageService: storage, textExtractionService: SmokePDFTextExtractionService(text: ""), indexRepository: textIndexRepo)
+        let retrieveChunks = RetrievePaperTextChunksUseCase(paperRepository: paperRepo, attachmentRepository: attachmentRepo, indexRepository: textIndexRepo, ensureIndexUseCase: ensureIndex)
+        let buildProjCtx = BuildProjectContextUseCase(projectRepository: projectRepo, attachmentRepository: attachmentRepo, fileStorageService: storage, textExtractionService: SmokePDFTextExtractionService(text: ""), projectNoteRepository: projectNoteRepo, projectNoteStorage: projectNoteStorage, sourcePreferenceRepository: sourcePrefRepo)
+        let visionMockMCP = SmokeAgentVisionMockMCPService()
+        let executor = DefaultLLMToolExecutor(
+            retrievePaperTextChunksUseCase: retrieveChunks,
+            buildProjectContextUseCase: buildProjCtx,
+            mcpService: visionMockMCP,
+            visualContextProvider: SmokeAgentVisualProvider(tempDir: tempDir),
+            fileStorageService: storage,
+            paperRepository: paperRepo,
+            attachmentRepository: attachmentRepo,
+            paperTextIndexRepository: textIndexRepo,
+            pdfTextExtractionService: SmokePDFTextExtractionService(text: ""),
+            paperAnnotationRepository: annotationRepo,
+            paperNoteRepository: paperNoteRepo,
+            paperNoteStorage: paperNoteStorage,
+            projectNoteRepository: projectNoteRepo,
+            projectNoteStorage: projectNoteStorage
+        )
+
+        let noProjectTools = await executor.getTools(for: LLMToolExecutionContext(
+            session: ChatSession(id: "s-np", paperID: pMain.id, title: "S", createdAt: now, updatedAt: now),
+            currentPage: 0, projectID: nil, contextRefs: []
+        ))
+        try expect(!noProjectTools.contains(where: { $0.name == "get_project_outline" }), "getTools(for:) without projectID must omit get_project_outline")
+        try expect(noProjectTools.contains(where: { $0.name == "read_paper_pages" }) && noProjectTools.contains(where: { $0.name == "get_paper_outline" }), "getTools(for:) must expose new reading tools")
+
+        let toolCtx = LLMToolExecutionContext(session: ChatSession(id: "s-p", paperID: pMain.id, title: "S", createdAt: now, updatedAt: now), currentPage: 1, currentAttachmentID: attMain.id, projectID: nil, contextRefs: [])
+        let outlineRes = try await executor.execute(call: LLMToolCall(id: "t-out", name: "get_paper_outline", arguments: [:]), context: toolCtx)
+        try expect(!outlineRes.isError && outlineRes.content.contains("3 Model Architecture"), "get_paper_outline should include indexed section titles")
+
+        let readPagesRes = try await executor.execute(call: LLMToolCall(id: "t-pg", name: "read_paper_pages", arguments: ["start_page": .number(1), "end_page": .number(2)]), context: toolCtx)
+        try expect(!readPagesRes.isError && readPagesRes.content.contains("indexed_chunks") && readPagesRes.content.contains("scaled dot-product"), "read_paper_pages should fall back to indexed chunks when PDF file missing")
+
+        let notesRes = try await executor.execute(call: LLMToolCall(id: "t-note", name: "get_paper_notes_and_annotations", arguments: [:]), context: toolCtx)
+        try expect(!notesRes.isError && notesRes.content.contains("Multi-Head Attention") && notesRes.content.contains("重点关注公式"), "get_paper_notes_and_annotations should return annotations and markdown notes")
+
+        let libRes = try await executor.execute(call: LLMToolCall(id: "t-lib", name: "search_library_papers", arguments: ["query": .string("Knowledge")]), context: toolCtx)
+        try expect(!libRes.isError && libRes.content.contains("Retrieval-Augmented Generation"), "search_library_papers should match papers in library")
+
+        let pageSearchRes = try await executor.execute(call: LLMToolCall(id: "t-ps", name: "search_paper_text", arguments: ["query": .string("zzzzunmatchedtoken"), "page": .number(1)]), context: toolCtx)
+        try expect(!pageSearchRes.isError && pageSearchRes.content.contains("scaled dot-product"), "search_paper_text with explicit page must keep page chunk despite low lexical score")
+
+        let visRes = try await executor.execute(call: LLMToolCall(id: "t-vis", name: "analyze_current_visual", arguments: ["question": .string("读出图中数字")]), context: toolCtx)
+        try expect(!visRes.isError && visionMockMCP.lastArgs["imagePath"] != nil && visionMockMCP.lastArgs["question"]?.stringValue == "读出图中数字", "analyze_current_visual should adapt arguments to vision MCP schema")
+
+        // 8. GeneratePaperNoteWithSkillUseCase 缺失模型配置护栏 + LoadAgentToolsStatusUseCase + SendChatMessageUseCase + ChatContextTrace 兼容
+        let skill = Skill(id: "sk-note", name: "Note", description: "d", systemPrompt: "Extract the main research question.", createdAt: now, updatedAt: now)
+        try await skillRepo.save(skill)
+        let missingConfigNoteUC = GeneratePaperNoteWithSkillUseCase(
+            paperRepository: paperRepo,
+            paperNoteRepository: paperNoteRepo,
+            paperNoteStorage: paperNoteStorage,
+            skillRepository: skillRepo,
+            contextBuilder: SmokeToolLoopContextBuilder(),
+            llmGateway: SmokeAgentMissingConfigGateway()
+        )
+        var threwSyncMissingConfig = false
+        do {
+            _ = try await missingConfigNoteUC.execute(paperID: pMain.id, skillID: skill.id, currentPage: 0, projectID: nil, modelProfileID: nil, thinkingEnabled: true)
+        } catch {
+            threwSyncMissingConfig = error.localizedDescription.contains("设置")
+        }
+        var threwStreamMissingConfig = false
+        do {
+            _ = try await missingConfigNoteUC.executeStreaming(paperID: pMain.id, skillID: skill.id, currentPage: 0, projectID: nil, modelProfileID: nil, thinkingEnabled: true, onChunk: { _ in })
+        } catch {
+            threwStreamMissingConfig = error.localizedDescription.contains("设置")
+        }
+        try expect(threwSyncMissingConfig && threwStreamMissingConfig, "GeneratePaperNoteWithSkillUseCase should throw validation error on missing_api_configuration")
+
+        let statusUC = LoadAgentToolsStatusUseCase(toolExecutor: executor, mcpService: visionMockMCP)
+        let toolsSummary = await statusUC.execute(context: toolCtx)
+        try expect(toolsSummary.availableTools.map(\.name) == noProjectTools.map(\.name),
+                   "Mention list must use the same routed tools as the executor")
+        try expect(toolsSummary.builtInToolCount >= 6 && toolsSummary.hasActiveVisionMCP && toolsSummary.connectedMCPServerCount == 1, "LoadAgentToolsStatusUseCase should summarize built-in and MCP status")
+
+        let chatSession = ChatSession(id: "agent-chat-s1", paperID: pMain.id, title: "Agent", createdAt: now, updatedAt: now)
+        try await chatRepo.createSession(chatSession)
+        let streamGateway = SmokeAgentStreamLoopGateway()
+        let mentionContext = DefaultContextBuilder(
+            paperRepository: paperRepo, attachmentRepository: attachmentRepo, fileStorageService: storage,
+            textExtractionService: SmokePDFTextExtractionService(text: ""), buildProjectContextUseCase: buildProjCtx,
+            skillRepository: skillRepo
+        )
+        try await testChatMentions(context: mentionContext, session: chatSession)
+        let sendUC = SendChatMessageUseCase(chatRepository: chatRepo, contextBuilder: mentionContext, llmGateway: streamGateway, toolExecutor: executor)
+        try await testUnavailableChatTool(
+            send: sendUC, session: chatSession, repository: chatRepo, previouslyOffered: routedTools
+        )
+        try expect(streamGateway.requests.isEmpty, "Unavailable tool mentions must not reach the model")
+        let stepRecorder = SmokeAgentStepRecorder()
+        try await sendUC.executeStreaming(
+            session: chatSession,
+            currentMessages: [],
+            userMessage: ChatMessage(id: "u1", sessionID: chatSession.id, role: .user, content: "$Note @get_paper_outline Check outline", createdAt: now),
+            currentPage: 1,
+            projectID: nil,
+            includeAutomaticContext: false,
+            allowToolCalls: true,
+            onEvent: { event in
+                stepRecorder.append(event)
+            }
+        )
+        let finalSaved = try await chatRepo.messages(for: chatSession.id).last
+        try expect(streamGateway.requests.count == 2 && streamGateway.requests.allSatisfy {
+            $0.tools.map(\.name) == ["get_paper_outline"]
+        }, "Only the explicitly mentioned tool should be offered in every model round")
+        try expect(streamGateway.requests.first?.context.messages.first?.content.contains(skill.systemPrompt) == true,
+                   "The mentioned saved skill must reach the model's system message")
+        try expect(stepRecorder.steps.contains(where: { $0.status == .running && $0.toolName == "get_paper_outline" }), "Stream should emit running AgentToolStep")
+        try expect(stepRecorder.steps.contains(where: { $0.status == .succeeded && $0.toolName == "get_paper_outline" }), "Stream should emit succeeded AgentToolStep")
+        try expect(finalSaved?.contextTrace?.toolSteps.count == 1 && finalSaved?.contextTrace?.toolSteps.first?.status == .succeeded, "Persisted ChatContextTrace should store completed toolSteps")
+        try await testChatRetryAndSessionIsolation(repository: chatRepo, session: chatSession)
+
+        let legacyTraceData = Data(#"{"contextWindowTokens":4096,"inputTokenBudget":2048,"reservedResponseTokens":512,"totalInputTokens":256,"entries":[]}"#.utf8)
+        let decodedLegacyTrace = try JSONDecoder().decode(ChatContextTrace.self, from: legacyTraceData)
+        try expect(decodedLegacyTrace.toolSteps.isEmpty, "ChatContextTrace should backward-compatibly default missing toolSteps to empty")
+
+        await mcpService.shutdown()
+        print("· Agent 全链路（Schema/Provider/MCP/内置工具/Skill/UI状态/对话轨迹）冒烟检查通过")
+    }
+
+    private static func testUnavailableChatTool(
+        send: SendChatMessageUseCase, session: ChatSession, repository: SQLiteChatRepository,
+        previouslyOffered: [LLMTool]
+    ) async throws {
+        let missing = try expectUnwrapped(
+            previouslyOffered.first { $0.name.hasPrefix("Beta__") }, "Expected a routed MCP tool"
+        )
+        let catalog = Set(previouslyOffered.map(\.name) + ["get_paper_outline"])
+        for enabled in [true, false] {
+            let message = ChatMessage(
+                id: UUID().uuidString, sessionID: session.id, role: .user,
+                content: "@get_paper_outline @\(missing.name) 查询", createdAt: Date()
+            )
+            do {
+                try await send.executeStreaming(
+                    session: session, currentMessages: [], userMessage: message, currentPage: 0,
+                    projectID: nil, allowToolCalls: enabled, previouslyOfferedTools: catalog, onEvent: { _ in }
+                )
+                throw SmokeTestFailure("An offline or disabled tool must not silently fall back to automatic routing")
+            } catch AppError.validation(let error) {
+                try expect(error.contains(enabled ? missing.name : "已关闭"), "Expected a specific tool availability error")
+            }
+        }
+        let messages = try await repository.messages(for: session.id)
+        try expect(messages.isEmpty, "A rejected tool selection must not leave a phantom user message")
+    }
+
+    private static func testChatMentions(context: DefaultContextBuilder, session: ChatSession) async throws {
+        func query(_ text: String) -> ChatMentionQuery? {
+            ChatMentionQuery(text: text, selection: NSRange(location: text.utf16.count, length: 0))
+        }
+        try expect(query("$")?.trigger == "$" && query("@")?.trigger == "@", "Both mention lists should open")
+        for text in ["/Note", "user@example.com", "$5", "$$x", "$x$", "$均值$", "\\$escaped", "已完成 @tool "] {
+            try expect(query(text) == nil, "No mention query expected for \(text)")
+        }
+        let prefix = "📄 请用@目录"
+        let text = prefix + " 总结章节"
+        let partial = try expectUnwrapped(
+            ChatMentionQuery(text: text, selection: NSRange(location: prefix.utf16.count, length: 0)),
+            "Chinese tool search after emoji should be detected"
+        )
+        let insertion = try expectUnwrapped(partial.inserting("@get_paper_outline", in: text), "Should insert at caret")
+        try expect(partial.filter == "目录" && insertion.text == "📄 请用@get_paper_outline 总结章节"
+                   && insertion.selection.location == "📄 请用@get_paper_outline ".utf16.count,
+                   "Insertion must preserve prefix, suffix and the UTF-16 caret")
+        let ranges = ChatMention.matches(in: insertion.text, tokens: ["@get_paper_outline"]).map(\.range)
+        let removal = try expectUnwrapped(
+            ChatMentionQuery.deletionRange(in: insertion.text, selection: insertion.selection, mentions: ranges),
+            "Backspace after a completed mention should remove the whole token"
+        )
+        try expect((insertion.text as NSString).replacingCharacters(in: removal, with: "") == "📄 请用总结章节",
+                   "Backspace should preserve surrounding text")
+        try expect(ChatMentionQuery.deletionRange(
+            in: insertion.text, selection: NSRange(location: removal.location + 3, length: 0), mentions: ranges
+        ) == nil, "Backspace inside a token must remain a normal edit")
+        let tokens = ["$Paper", "$Paper review", "@docs_search", "@docs_search_v2"]
+        let matches = ChatMention.matches(in: "$Paper review @docs_search_v2，name@docs_search $Paper$", tokens: tokens)
+        try expect(matches.map(\.token) == ["$Paper review", "@docs_search_v2"], "Prefer exact names and avoid math/email")
+
+        func prompt(_ content: String) async throws -> String {
+            let message = ChatMessage(
+                id: UUID().uuidString, sessionID: session.id, role: .user, content: content, createdAt: Date()
+            )
+            let result = try await context.buildContext(request: ContextBuildRequest(
+                session: session, userMessage: message, recentMessages: [], contextRefs: [], currentPage: 0,
+                projectID: nil, modelProfile: nil, automaticContextEnabled: false
+            ))
+            return result.messages.first?.content ?? ""
+        }
+        let template = try expectUnwrapped(BuiltInSkillTemplates.all.first, "Expected built-in template")
+        let withSkill = try await prompt("$" + template.name + " 总结")
+        let withoutSkill = try await prompt("继续")
+        try expect(withSkill.contains(template.systemPrompt) && !withoutSkill.contains(template.systemPrompt),
+                   "Built-in mention must work for one turn without persisting a selection")
+        print("· @ 工具和 $ 技能的触发、光标插入、名称匹配与单轮提示词检查通过")
+    }
+
+    private static func testChatRetryAndSessionIsolation(
+        repository: SQLiteChatRepository, session: ChatSession
+    ) async throws {
+        let switchSession = SwitchChatSessionUseCase(chatRepository: repository)
+        let original = try await switchSession.execute(
+            sessionID: session.id, scope: .paper, paperID: session.paperID, projectID: session.projectID
+        )
+        try expect(original.messages.count == 2, "Expected one completed turn before retry")
+        do {
+            _ = try await switchSession.execute(
+                sessionID: session.id, scope: .project, paperID: "", projectID: UUID().uuidString
+            )
+            throw SmokeTestFailure("Opening a paper chat from project chat must fail")
+        } catch AppError.notFound {}
+
+        let now = Date()
+        let oldQuestion = ChatMessage(
+            id: UUID().uuidString, sessionID: session.id, role: .user, content: "Original", createdAt: now
+        )
+        let oldAnswer = ChatMessage(
+            id: UUID().uuidString, sessionID: session.id, role: .assistant, content: "Original answer", createdAt: now
+        )
+        try await repository.appendMessage(oldQuestion)
+        try await repository.appendMessage(oldAnswer)
+        let replacement = ChatMessage(
+            id: UUID().uuidString, sessionID: session.id, role: .user, content: "Edited", createdAt: now
+        )
+        let suffix = [oldQuestion.id, oldAnswer.id]
+        let before = try await repository.messages(for: session.id)
+        let missingModel = SendChatMessageUseCase(
+            chatRepository: repository, contextBuilder: SmokeToolLoopContextBuilder(),
+            llmGateway: SmokeAgentMissingConfigGateway()
+        )
+        do {
+            try await missingModel.executeStreaming(
+                session: session, currentMessages: original.messages, userMessage: replacement,
+                currentPage: 0, projectID: session.projectID, replacingMessageIDs: suffix, onEvent: { _ in }
+            )
+            throw SmokeTestFailure("Missing model configuration must fail a retry")
+        } catch AppError.validation {}
+        let unchanged = try await repository.messages(for: session.id)
+        try expect(unchanged == before, "A failed retry must keep both original messages")
+
+        // 同时间戳的消息按 rowid 排序。冲突和第二次 INSERT 失败都必须保留原记录。
+        let duplicate = ChatMessage(
+            id: original.messages[0].id, sessionID: session.id, role: .assistant, content: "Collision", createdAt: now
+        )
+        do {
+            try await repository.replaceTurn(expectedSuffix: [oldQuestion.id], user: replacement, assistant: duplicate)
+            throw SmokeTestFailure("Retry must reject a changed suffix")
+        } catch AppError.validation {}
+        do {
+            try await repository.replaceTurn(expectedSuffix: suffix, user: replacement, assistant: duplicate)
+            throw SmokeTestFailure("Duplicate ID must roll back the whole transaction")
+        } catch AppError.database {}
+        let afterRollback = try await repository.messages(for: session.id)
+        try expect(afterRollback == before, "Retry transaction must restore the deleted suffix on failure")
+
+        let retry = SendChatMessageUseCase(
+            chatRepository: repository, contextBuilder: SmokeToolLoopContextBuilder(),
+            llmGateway: SmokeAgentStreamLoopGateway(), toolExecutor: SmokeToolLoopExecutor()
+        )
+        try await retry.executeStreaming(
+            session: session, currentMessages: original.messages, userMessage: replacement,
+            currentPage: 0, projectID: session.projectID, replacingMessageIDs: suffix, onEvent: { _ in }
+        )
+        let reloaded = try await repository.messages(for: session.id)
+        try expect(reloaded.count == 4 && Array(reloaded.prefix(2)) == original.messages,
+                   "Successful retry must preserve the prefix and replace just one turn")
+        try expect(reloaded[2].id == replacement.id && reloaded.last?.content == "Outline summarized.",
+                   "Reopening the conversation should show the edited question and final answer")
+    }
+
+    private static func testBrowserConnectorFolderSelectionAndLastFolderPersistence() async throws {
+        let dir = temporaryDirectory()
+        defer { try? FileManager.default.removeItem(at: dir) }
+
+        let suiteName = "PaperReaderSmokeConnectorFolders-\(UUID().uuidString)"
+        let tempDefaults = try expectUnwrapped(UserDefaults(suiteName: suiteName), "Should create isolated UserDefaults suite")
+        defer { tempDefaults.removePersistentDomain(forName: suiteName) }
+
+        let db = try SQLiteDatabase(url: dir.appendingPathComponent("connector-folders.sqlite"))
+        let paperRepo = SQLitePaperRepository(database: db)
+        let attachmentRepo = SQLiteAttachmentRepository(database: db)
+        let folderRepo = SQLiteFolderRepository(database: db)
+        let storage = LocalFileStorageService(baseURL: dir)
+
+        let now = Date()
+        let folderParent = Folder(id: "cf-parent", name: "Research", parentFolderID: nil, sortOrder: 0, createdAt: now, updatedAt: now)
+        let folderA = Folder(id: "cf-a", name: "Agents", parentFolderID: "cf-parent", sortOrder: 0, createdAt: now, updatedAt: now)
+        let folderB = Folder(id: "cf-b", name: "Systems", parentFolderID: nil, sortOrder: 1, createdAt: now, updatedAt: now)
+        try await folderRepo.insert(folderParent)
+        try await folderRepo.insert(folderA)
+        try await folderRepo.insert(folderB)
+
+        let pdf1 = dir.appendingPathComponent("connector-one.pdf")
+        let pdf2 = dir.appendingPathComponent("connector-two.pdf")
+        try writeTextPDF(to: pdf1, lines: ["Connector Paper One"], metadataTitle: "Connector Paper One")
+        try writeTextPDF(to: pdf2, lines: ["Connector Paper Two"], metadataTitle: "Connector Paper Two")
+
+        let importPaperUC = ImportPaperUseCase(
+            paperRepository: paperRepo,
+            attachmentRepository: attachmentRepo,
+            fileStorageService: storage,
+            folderRepository: folderRepo
+        )
+        let connectorImportUC = ImportPaperFromBrowserConnectorUseCase(
+            downloadService: SmokeMappedPaperAssetDownloadService(mapping: [
+                "https://example.org/one.pdf": pdf1,
+                "https://example.org/two.pdf": pdf2
+            ]),
+            importPaperUseCase: importPaperUC,
+            folderRepository: folderRepo
+        )
+        let listFoldersUC = ListFoldersUseCase(folderRepository: folderRepo)
+        let reassignFolderUC = ReassignPaperFolderUseCase(paperRepository: paperRepo, folderRepository: folderRepo)
+
+        let server = LocalBrowserConnectorHTTPServer(
+            userDefaults: tempDefaults,
+            listFoldersHandler: { try await listFoldersUC.execute() },
+            assignFolderHandler: { paperID, previousFolderID, targetFolderID in
+                try await reassignFolderUC.execute(
+                    paperID: paperID,
+                    previousFolderID: previousFolderID,
+                    targetFolderID: targetFolderID
+                )
+            },
+            importHandler: { capture in
+                try await connectorImportUC.execute(capture: capture)
+            }
+        )
+
+        func makeReq(method: String, path: String, jsonObject: Any? = nil) throws -> Data {
+            var header = "\(method) \(path) HTTP/1.1\r\nHost: 127.0.0.1\r\nOrigin: chrome-extension://smoke\r\n"
+            let body: Data
+            if let jsonObject {
+                body = try JSONSerialization.data(withJSONObject: jsonObject)
+                header += "Content-Type: application/json\r\nContent-Length: \(body.count)\r\n"
+            } else {
+                body = Data()
+            }
+            header += "\r\n"
+            var data = Data(header.utf8)
+            data.append(body)
+            return data
+        }
+
+        func parseResp(_ raw: Data) throws -> (status: Int, json: [String: Any]) {
+            let separator = Data("\r\n\r\n".utf8)
+            guard let range = raw.range(of: separator),
+                  let headerText = String(data: raw[..<range.lowerBound], encoding: .utf8),
+                  let statusLine = headerText.components(separatedBy: "\r\n").first,
+                  let statusCode = statusLine.split(separator: " ").dropFirst().first.flatMap({ Int($0) }) else {
+                throw SmokeTestFailure("Invalid HTTP response payload")
+            }
+            let json = try JSONSerialization.jsonObject(with: raw[range.upperBound...]) as? [String: Any] ?? [:]
+            return (statusCode, json)
+        }
+
+        // 1. 首次查询文件夹列表应返回完整嵌套路径且 lastFolderID 为 null
+        let folders1 = try parseResp(await server.handleHTTPRequestData(try makeReq(method: "GET", path: "/connector/folders")))
+        try expect(folders1.status == 200, "GET /connector/folders should return 200")
+        try expect(folders1.json["lastFolderID"] is NSNull, "Initial lastFolderID should be null")
+        let items1 = try expectUnwrapped(folders1.json["folders"] as? [[String: Any]], "folders array missing")
+        try expect(items1.count == 3 && (items1[1]["path"] as? String) == "Research / Agents" && (items1[1]["depth"] as? Int) == 1,
+                   "GET /connector/folders should include nested folder path and depth")
+
+        // 2. 指定 folderID 保存论文并记住上次文件夹
+        let save1 = try parseResp(await server.handleHTTPRequestData(try makeReq(
+            method: "POST",
+            path: "/connector/savePaper",
+            jsonObject: [
+                "pdfURL": "https://example.org/one.pdf",
+                "title": "Connector Paper One",
+                "folderID": folderA.id
+            ]
+        )))
+        try expect(save1.status == 201 && (save1.json["folderID"] as? String) == folderA.id,
+                   "savePaper should persist paper into selected folder")
+        let paper1ID = try expectUnwrapped(save1.json["paperID"] as? String, "paperID missing")
+        let folderAPaperIDsAfterSave = try await folderRepo.paperIDs(folderID: folderA.id)
+        try expect(folderAPaperIDsAfterSave == [paper1ID],
+                   "Folder A should contain saved paper")
+
+        // 3. 再次查询应返回上次使用的 folderA
+        let folders2 = try parseResp(await server.handleHTTPRequestData(try makeReq(method: "GET", path: "/connector/folders")))
+        try expect((folders2.json["lastFolderID"] as? String) == folderA.id,
+                   "GET /connector/folders should remember last saved folder")
+
+        // 4. 保存后直接切换文件夹（assignFolder）并同步更新 lastFolderID
+        let assign1 = try parseResp(await server.handleHTTPRequestData(try makeReq(
+            method: "POST",
+            path: "/connector/assignFolder",
+            jsonObject: [
+                "paperID": paper1ID,
+                "previousFolderID": folderA.id,
+                "targetFolderID": folderB.id
+            ]
+        )))
+        try expect(assign1.status == 200 && (assign1.json["folderID"] as? String) == folderB.id,
+                   "assignFolder should move paper to target folder")
+        let folderAPaperIDsAfterMove = try await folderRepo.paperIDs(folderID: folderA.id)
+        let folderBPaperIDsAfterMove = try await folderRepo.paperIDs(folderID: folderB.id)
+        try expect(folderAPaperIDsAfterMove.isEmpty && folderBPaperIDsAfterMove == [paper1ID],
+                   "Paper should be moved from folder A to folder B")
+        try expect(LocalBrowserConnectorHTTPServer.loadLastSavedFolderID(userDefaults: tempDefaults) == folderB.id,
+                   "assignFolder should update remembered last folder")
+
+        // 5. 删除目标文件夹后查询应自动清理失效记忆并回退为 null
+        try await folderRepo.delete(id: folderB.id)
+        let folders3 = try parseResp(await server.handleHTTPRequestData(try makeReq(method: "GET", path: "/connector/folders")))
+        try expect(folders3.json["lastFolderID"] is NSNull && LocalBrowserConnectorHTTPServer.loadLastSavedFolderID(userDefaults: tempDefaults) == nil,
+                   "Deleted lastFolderID should fall back to null cleanly")
+
+        // 6. 先保存回 folderA，再显式以 folderID: null 保存第二篇，重置 lastFolderID 为 nil
+        _ = try parseResp(await server.handleHTTPRequestData(try makeReq(
+            method: "POST",
+            path: "/connector/assignFolder",
+            jsonObject: ["paperID": paper1ID, "targetFolderID": folderA.id]
+        )))
+        try expect(LocalBrowserConnectorHTTPServer.loadLastSavedFolderID(userDefaults: tempDefaults) == folderA.id,
+                   "assignFolder should record folderA")
+
+        let save2 = try parseResp(await server.handleHTTPRequestData(try makeReq(
+            method: "POST",
+            path: "/connector/savePaper",
+            jsonObject: [
+                "pdfURL": "https://example.org/two.pdf",
+                "title": "Connector Paper Two",
+                "folderID": NSNull()
+            ]
+        )))
+        try expect(save2.status == 201 && (save2.json["folderID"] is NSNull),
+                   "Explicit null folderID should save to root library")
+        try expect(LocalBrowserConnectorHTTPServer.loadLastSavedFolderID(userDefaults: tempDefaults) == nil,
+                   "Saving to root library should clear lastFolderID")
+
+        print("· 浏览器连接器快速文件夹选择与默认记忆冒烟检查通过")
+    }
+
+    @MainActor
+    private static func testReadingStatusSliderGeometryPaletteAndViewModel() async throws {
+        // 1. 滑块纯几何计算与边界吸附
+        try expect(PaperReadingStatusSliderGeometry.index(for: .unread) == 0, "unread index should be 0")
+        try expect(PaperReadingStatusSliderGeometry.index(for: .reading) == 1, "reading index should be 1")
+        try expect(PaperReadingStatusSliderGeometry.index(for: .finished) == 2, "finished index should be 2")
+        try expect(PaperReadingStatusSliderGeometry.thumbOffset(for: .unread) == 0, "unread offset should be 0")
+        try expect(PaperReadingStatusSliderGeometry.thumbOffset(for: .reading) == 48, "reading offset should be 48")
+        try expect(PaperReadingStatusSliderGeometry.thumbOffset(for: .finished) == 96, "finished offset should be 96")
+
+        try expect(PaperReadingStatusSliderGeometry.nearestStatus(forThumbOffset: -20) == .unread, "negative offset should clamp to unread")
+        try expect(PaperReadingStatusSliderGeometry.nearestStatus(forThumbOffset: 23.9) == .unread, "before midpoint 24 should snap to unread")
+        try expect(PaperReadingStatusSliderGeometry.nearestStatus(forThumbOffset: 24.0) == .reading, "midpoint 24 should snap to reading")
+        try expect(PaperReadingStatusSliderGeometry.nearestStatus(forThumbOffset: 71.9) == .reading, "before midpoint 72 should snap to reading")
+        try expect(PaperReadingStatusSliderGeometry.nearestStatus(forThumbOffset: 72.0) == .finished, "midpoint 72 should snap to finished")
+        try expect(PaperReadingStatusSliderGeometry.nearestStatus(forThumbOffset: 160) == .finished, "overflow offset should clamp to finished")
+
+        try expect(PaperReadingStatusSliderGeometry.status(forTapLocationX: 10) == .unread, "left segment tap should select unread")
+        try expect(PaperReadingStatusSliderGeometry.status(forTapLocationX: 74) == .reading, "middle segment tap should select reading")
+        try expect(PaperReadingStatusSliderGeometry.status(forTapLocationX: 130) == .finished, "right segment tap should select finished")
+        try expect(PaperReadingStatusSliderGeometry.dragStartOffset(currentStatus: .reading, startLocationX: 70) == 48, "dragging inside active thumb should keep current offset")
+        try expect(PaperReadingStatusSliderGeometry.dragStartOffset(currentStatus: .unread, startLocationX: 122) == 96, "dragging from outside thumb should center on pointer")
+        try expect(PaperReadingStatusSliderGeometry.adjacentStatus(from: .unread, delta: -1) == .unread, "decrement at unread should stay unread")
+        try expect(PaperReadingStatusSliderGeometry.adjacentStatus(from: .unread, delta: 1) == .reading, "increment at unread should move to reading")
+        try expect(PaperReadingStatusSliderGeometry.adjacentStatus(from: .finished, delta: 1) == .finished, "increment at finished should stay finished")
+
+        // 2. 三态浅红 / 浅绿 / 浅蓝配色解析（深浅色外观）
+        for scheme in [ColorScheme.light, ColorScheme.dark] {
+            try expect(PaperReadingStatusPalette.resolve(for: .unread, colorScheme: scheme).hue == .lightRed, "unread must map to lightRed")
+            try expect(PaperReadingStatusPalette.resolve(for: .reading, colorScheme: scheme).hue == .lightGreen, "reading must map to lightGreen")
+            try expect(PaperReadingStatusPalette.resolve(for: .finished, colorScheme: scheme).hue == .lightBlue, "finished must map to lightBlue")
+        }
+
+        // 3. LibraryViewModel 乐观更新、无跳动排序、持久化、筛选同步与失败回滚
+        let tempDir = temporaryDirectory()
+        defer { try? FileManager.default.removeItem(at: tempDir) }
+        let db = try SQLiteDatabase(url: tempDir.appendingPathComponent("smoke.sqlite"))
+        let sqlitePaperRepo = SQLitePaperRepository(database: db)
+        let spyPaperRepo = SmokeSpyPaperRepository(base: sqlitePaperRepo)
+        let attachmentRepo = SQLiteAttachmentRepository(database: db)
+        let folderRepo = SQLiteFolderRepository(database: db)
+        let projectRepo = SQLiteProjectRepository(database: db)
+        let textIndexRepo = SQLitePaperTextIndexRepository(database: db)
+        let storage = LocalFileStorageService(baseURL: tempDir)
+
+        let now = Date()
+        let p1 = Paper(
+            id: "slider-p1",
+            title: "Newer Unread Paper",
+            authors: ["Alice"],
+            year: 2026,
+            venue: nil,
+            doi: nil,
+            abstract: nil,
+            tags: [],
+            mainAttachmentID: nil,
+            readingStatus: .unread,
+            lastOpenedAt: nil,
+            createdAt: now,
+            updatedAt: now
+        )
+        let p2 = Paper(
+            id: "slider-p2",
+            title: "Older Unread Paper",
+            authors: ["Bob"],
+            year: 2025,
+            venue: nil,
+            doi: nil,
+            abstract: nil,
+            tags: [],
+            mainAttachmentID: nil,
+            readingStatus: .unread,
+            lastOpenedAt: nil,
+            createdAt: now.addingTimeInterval(-3600),
+            updatedAt: now.addingTimeInterval(-3600)
+        )
+        try await spyPaperRepo.insert(p1)
+        try await spyPaperRepo.insert(p2)
+
+        let vm = LibraryViewModel(
+            listPapersUseCase: ListPapersUseCase(paperRepository: spyPaperRepo),
+            listPaperItemsUseCase: ListPaperItemsUseCase(paperRepository: spyPaperRepo, attachmentRepository: attachmentRepo),
+            listPapersInFolderUseCase: ListPapersInFolderUseCase(
+                paperRepository: spyPaperRepo,
+                attachmentRepository: attachmentRepo,
+                folderRepository: folderRepo
+            ),
+            importPaperUseCase: ImportPaperUseCase(
+                paperRepository: spyPaperRepo,
+                attachmentRepository: attachmentRepo,
+                fileStorageService: storage
+            ),
+            importSupplementaryAttachmentUseCase: ImportSupplementaryAttachmentUseCase(
+                paperRepository: spyPaperRepo,
+                attachmentRepository: attachmentRepo,
+                fileStorageService: storage
+            ),
+            renamePaperUseCase: RenamePaperUseCase(paperRepository: spyPaperRepo),
+            deletePaperUseCase: DeletePaperUseCase(
+                paperRepository: spyPaperRepo,
+                projectRepository: projectRepo,
+                fileStorageService: storage
+            ),
+            deleteSupplementaryAttachmentUseCase: DeleteSupplementaryAttachmentUseCase(
+                attachmentRepository: attachmentRepo,
+                fileStorageService: storage
+            ),
+            updatePaperReadingStatusUseCase: UpdatePaperReadingStatusUseCase(paperRepository: spyPaperRepo),
+            searchLibraryUseCase: SearchLibraryUseCase(textIndexRepository: textIndexRepo)
+        )
+
+        await vm.selectFolder(nil)
+        try expect(vm.items.map(\.id) == ["slider-p1", "slider-p2"], "Initial order should be [p1, p2]")
+
+        // 原地切换状态且不触发整表重排跳动
+        await vm.setReadingStatus(paperID: "slider-p2", status: .reading)
+        try expect(vm.errorMessage == nil, "Updating status should succeed cleanly")
+        try expect(vm.items.map(\.id) == ["slider-p1", "slider-p2"], "Updating status without status filter must preserve row order")
+        try expect(vm.items[1].paper.readingStatus == .reading, "In-memory item should reflect .reading")
+        let persistedReading = try await spyPaperRepo.find(id: "slider-p2")
+        try expect(persistedReading?.readingStatus == .reading, "SQLite should persist .reading")
+
+        // 重复设置相同状态应直接跳过持久化
+        let updatesBeforeNoOp = spyPaperRepo.updateCallCount
+        await vm.setReadingStatus(paperID: "slider-p2", status: .reading)
+        try expect(spyPaperRepo.updateCallCount == updatesBeforeNoOp, "Setting identical status should be a no-op")
+
+        // 开启阅读状态筛选后，切出当前筛选状态应刷新并移除条目
+        vm.filterCriteria = LibraryFilterCriteria(readingStatusFilter: .unread)
+        await vm.selectFolder(nil)
+        try expect(vm.items.map(\.id) == ["slider-p1"], "Filtered unread list should contain p1")
+        await vm.setReadingStatus(paperID: "slider-p1", status: .finished)
+        try expect(vm.items.isEmpty, "Paper switched away from active filter should be removed from filtered list")
+        let persistedFinished = try await spyPaperRepo.find(id: "slider-p1")
+        try expect(persistedFinished?.readingStatus == .finished, "SQLite should persist .finished")
+
+        // 持久化失败时自动回滚状态并反馈错误
+        vm.filterCriteria = LibraryFilterCriteria()
+        await vm.selectFolder(nil)
+        spyPaperRepo.updateError = AppError.database("smoke simulated failure")
+        await vm.setReadingStatus(paperID: "slider-p2", status: .finished)
+        try expect(vm.items.first(where: { $0.id == "slider-p2" })?.paper.readingStatus == .reading, "Failed update should roll back to previous status")
+        try expect(vm.errorMessage != nil, "Failed update should expose errorMessage")
+
+        print("· 阅读状态三选项滑动按钮几何、配色与视图模型冒烟检查通过")
+    }
+
+    private static func testReaderTabBarLayoutBrowserSizing() throws {
+        // 1. 空标签与无效容器宽度回退
+        let empty = ReaderTabBarLayout.compute(containerWidth: 980, tabCount: 0)
+        try expect(empty.tabWidth == 0, "Empty tab bar should compute tabWidth 0")
+        try expect(!empty.needsScroll, "Empty tab bar should not scroll")
+        try expect(empty.showsIcon && empty.alwaysShowsCloseButton, "Empty tab bar defaults should enable icon and close button")
+
+        for invalidWidth in [CGFloat(0), -120, .nan, .infinity] {
+            let fallback = ReaderTabBarLayout.compute(containerWidth: invalidWidth, tabCount: 4)
+            try expect(fallback.tabWidth == ReaderTabBarLayout.defaultMaxTabWidth, "Invalid container width should fall back to maxTabWidth")
+            try expect(!fallback.needsScroll, "Fallback layout should not force scroll")
+        }
+
+        // 2. 少量标签保持上限宽度（224pt）且不滚动
+        for count in 1...4 {
+            let metrics = ReaderTabBarLayout.compute(containerWidth: 980, tabCount: count)
+            try expect(metrics.tabWidth == ReaderTabBarLayout.defaultMaxTabWidth, "Few tabs (\(count)) should stay at max width 224")
+            try expect(!metrics.needsScroll, "Few tabs should not need scroll")
+            try expect(metrics.showsIcon && metrics.alwaysShowsCloseButton, "Few tabs should show icon and close button")
+        }
+
+        // 3. 标签增多时等比缩小且严格不超出可用总宽度，宽度随数量单调不增
+        let containerWidth: CGFloat = 980
+        var previousWidth = ReaderTabBarLayout.defaultMaxTabWidth
+        for count in [5, 6, 8, 10, 14] {
+            let metrics = ReaderTabBarLayout.compute(containerWidth: containerWidth, tabCount: count)
+            try expect(metrics.tabWidth < ReaderTabBarLayout.defaultMaxTabWidth, "Tab width for \(count) tabs should shrink below max")
+            try expect(metrics.tabWidth >= ReaderTabBarLayout.defaultMinTabWidth, "Tab width for \(count) tabs should stay >= min")
+            try expect(!metrics.needsScroll, "Layout for \(count) tabs at 980pt should fit without scrolling")
+            try expect(metrics.tabWidth <= previousWidth, "Tab width should decrease monotonically as tab count increases")
+            previousWidth = metrics.tabWidth
+
+            let usableWidth = containerWidth - metrics.horizontalPadding * 2
+            let occupiedWidth = CGFloat(count) * metrics.tabWidth + CGFloat(count - 1) * metrics.spacing
+            try expect(occupiedWidth <= usableWidth, "Total occupied tab strip width must not exceed usable container width")
+        }
+
+        // 4. 紧凑阈值：图标隐藏（<104pt）与常驻关闭按钮隐藏（<84pt）
+        let eightTabs = ReaderTabBarLayout.compute(containerWidth: 980, tabCount: 8)
+        try expect(eightTabs.tabWidth == 114, "8 tabs in 980pt should compute width 114")
+        try expect(eightTabs.showsIcon && eightTabs.alwaysShowsCloseButton, "114pt tab should show icon and close button")
+
+        let tenTabs = ReaderTabBarLayout.compute(containerWidth: 980, tabCount: 10)
+        try expect(tenTabs.tabWidth == 90, "10 tabs in 980pt should compute width 90")
+        try expect(!tenTabs.showsIcon, "90pt tab should hide icon")
+        try expect(tenTabs.alwaysShowsCloseButton, "90pt tab should keep close button visible")
+
+        let fourteenTabs = ReaderTabBarLayout.compute(containerWidth: 980, tabCount: 14)
+        try expect(fourteenTabs.tabWidth == 62, "14 tabs in 980pt should compute width 62")
+        try expect(!fourteenTabs.showsIcon && !fourteenTabs.alwaysShowsCloseButton, "62pt tab should hide icon and non-active close button")
+
+        // 5. 极多标签触达最小可读宽度（56pt）并启用横向滚动
+        let twentyTabs = ReaderTabBarLayout.compute(containerWidth: 980, tabCount: 20)
+        try expect(twentyTabs.tabWidth == ReaderTabBarLayout.defaultMinTabWidth, "20 tabs in 980pt should clamp to minTabWidth 56")
+        try expect(twentyTabs.needsScroll, "20 tabs in 980pt should enable horizontal scroll")
+        try expect(!twentyTabs.showsIcon && !twentyTabs.alwaysShowsCloseButton, "56pt tab should stay compact")
+
+        // 6. 窗口变宽后标签随之放宽但受上限约束
+        let wideTen = ReaderTabBarLayout.compute(containerWidth: 1440, tabCount: 10)
+        try expect(wideTen.tabWidth > tenTabs.tabWidth, "Wider window should widen tabs")
+        try expect(wideTen.showsIcon && !wideTen.needsScroll, "10 tabs in 1440pt should restore icon without scrolling")
+        let wideThree = ReaderTabBarLayout.compute(containerWidth: 1440, tabCount: 3)
+        try expect(wideThree.tabWidth == ReaderTabBarLayout.defaultMaxTabWidth, "Few tabs in wide window should stay capped at 224pt")
+
+        print("· 阅读器浏览器风格自适应标签栏布局冒烟检查通过")
+    }
+
+    private static func testPaperDialogPolicyAndThemeTokens() throws {
+        // 1. 弹窗宽度随按钮数量分级
+        try expect(
+            PaperDialogLayoutPolicy.preferredWidth(actionCount: 1) == PaperDialogLayoutPolicy.standardWidth,
+            "Single-action dialog should use standard width"
+        )
+        try expect(
+            PaperDialogLayoutPolicy.preferredWidth(actionCount: 2) == PaperDialogLayoutPolicy.standardWidth,
+            "Two-action dialog should use standard width"
+        )
+        try expect(
+            PaperDialogLayoutPolicy.preferredWidth(actionCount: 3) == PaperDialogLayoutPolicy.wideActionWidth,
+            "Three-action dialog should use wide action width"
+        )
+
+        // 2. 语义图标解析与显式覆盖
+        try expect(
+            PaperDialogLayoutPolicy.resolvedSystemImage(
+                tone: .destructive,
+                title: "删除对话",
+                primaryActionTitle: "删除",
+                explicitImage: nil
+            ) == "trash",
+            "Delete destructive dialog should resolve trash icon"
+        )
+        try expect(
+            PaperDialogLayoutPolicy.resolvedSystemImage(
+                tone: .destructive,
+                title: "停止生成并切换对话？",
+                primaryActionTitle: "停止并切换",
+                explicitImage: nil
+            ) == "exclamationmark.triangle",
+            "Non-delete destructive dialog should resolve warning triangle icon"
+        )
+        try expect(
+            PaperDialogLayoutPolicy.resolvedSystemImage(
+                tone: .destructive,
+                title: "删除对话",
+                primaryActionTitle: "删除",
+                explicitImage: "  bolt.slash  "
+            ) == "bolt.slash",
+            "Explicit icon override should win when non-empty"
+        )
+        try expect(
+            PaperDialogLayoutPolicy.resolvedSystemImage(
+                tone: .error,
+                title: "操作失败",
+                primaryActionTitle: "确定",
+                explicitImage: nil
+            ) == "exclamationmark.triangle",
+            "Error dialog should resolve triangle icon"
+        )
+        try expect(
+            PaperDialogLayoutPolicy.resolvedSystemImage(
+                tone: .success,
+                title: "版本检查",
+                primaryActionTitle: "好",
+                explicitImage: nil
+            ) == "checkmark.circle",
+            "Success dialog should resolve checkmark circle icon"
+        )
+        try expect(
+            PaperDialogLayoutPolicy.resolvedSystemImage(
+                tone: .info,
+                title: "提示",
+                primaryActionTitle: "确定",
+                explicitImage: "  "
+            ) == "info.circle",
+            "Info dialog with blank override should fall back to info circle icon"
+        )
+
+        // 3. 按钮排列：1/2 按钮全右对齐且取消在左；3+ 按钮取消居左，主动作居最右
+        let oneButton = PaperDialogLayoutPolicy.orderedActionIndices(roles: [.primary])
+        try expect(oneButton.leading.isEmpty && oneButton.trailing == [0], "Single button should align trailing")
+
+        let twoButtons = PaperDialogLayoutPolicy.orderedActionIndices(roles: [.destructive, .cancel])
+        try expect(
+            twoButtons.leading.isEmpty && twoButtons.trailing == [1, 0],
+            "Two-button dialog should place cancel left of destructive action"
+        )
+
+        let threeButtons = PaperDialogLayoutPolicy.orderedActionIndices(roles: [.primary, .secondary, .cancel])
+        try expect(
+            threeButtons.leading == [2] && threeButtons.trailing == [1, 0],
+            "Three-button dialog should place cancel on leading side and primary rightmost"
+        )
+
+        // 4. 按钮突出度与快捷键安全约束（破坏性操作绝不绑定回车默认键）
+        try expect(
+            PaperDialogActionRole.cancel.buttonProminence(actionCount: 2) == .secondary,
+            "Cancel in two-action dialog should use secondary prominence"
+        )
+        try expect(
+            PaperDialogActionRole.cancel.buttonProminence(actionCount: 3) == .ghost,
+            "Cancel in three-action dialog should use ghost prominence"
+        )
+        try expect(
+            PaperDialogActionRole.primary.isDefaultShortcutCandidate,
+            "Primary role should accept default Return shortcut"
+        )
+        try expect(
+            !PaperDialogActionRole.destructive.isDefaultShortcutCandidate,
+            "Destructive role must never accept default Return shortcut"
+        )
+        try expect(
+            PaperDialogActionRole.cancel.isCancelShortcutCandidate,
+            "Cancel role should bind Esc cancel shortcut"
+        )
+
+        // 5. 文本输入规范化与危险按钮主题令牌
+        try expect(
+            PaperDialogLayoutPolicy.normalizedTextInput("   \n\t ") == nil,
+            "Blank input should normalize to nil"
+        )
+        try expect(
+            PaperDialogLayoutPolicy.normalizedTextInput("  新文件夹  ") == "新文件夹",
+            "Text input should trim surrounding whitespace"
+        )
+
+        let light = ThemeTokens.forColorScheme(.light)
+        let dark = ThemeTokens.forColorScheme(.dark)
+        try expect(light.dangerFill == Color(red: 0.760, green: 0.220, blue: 0.220), "Light dangerFill mismatch")
+        try expect(light.dangerForeground == Color.white, "Light dangerForeground mismatch")
+        try expect(dark.dangerFill == Color(red: 0.780, green: 0.240, blue: 0.245), "Dark dangerFill mismatch")
+        try expect(dark.dangerForeground == Color.white, "Dark dangerForeground mismatch")
+
+        print("· 统一弹窗策略（PaperDialog）与危险按钮主题令牌冒烟检查通过")
+    }
+
+    private static func testChatSessionAutoTitleAndLegacyBackfill() async throws {
+        // 1. 标题策略：默认识别、清洗与本地兜底
+        try expect(ChatSessionTitlePolicy.isDefaultTitle("新对话"), "新对话 should be treated as default title")
+        try expect(ChatSessionTitlePolicy.isDefaultTitle("Chat about AutoScientists"), "Legacy English title should be default")
+        try expect(ChatSessionTitlePolicy.isDefaultTitle("项目对话：科研课题"), "Legacy project title should be default")
+        try expect(!ChatSessionTitlePolicy.isDefaultTitle("公式渲染错误修复"), "Concise summary title should not be default")
+        try expect(
+            ChatSessionTitlePolicy.sanitize("<think>分析中</think>\n标题：「公式渲染错误修复。」\n更多解释") == "公式渲染错误修复",
+            "Sanitizer should strip think blocks, prefixes, quotes, trailing punctuation and extra lines"
+        )
+
+        let baseDir = temporaryDirectory()
+        defer { try? FileManager.default.removeItem(at: baseDir) }
+        let db = try SQLiteDatabase(url: baseDir.appendingPathComponent("chat-title.sqlite"))
+        let paperRepo = SQLitePaperRepository(database: db)
+        let chatRepo = SQLiteChatRepository(database: db)
+        let now = Date()
+        let paper = Paper(
+            id: "paper-title-smoke",
+            title: "AutoScientists: Self-Organizing Agent Teams for Long-Running Scientific Experimentation",
+            authors: ["Alice"],
+            year: 2026,
+            venue: "NeurIPS",
+            doi: nil,
+            abstract: nil,
+            tags: [],
+            mainAttachmentID: nil,
+            createdAt: now,
+            updatedAt: now
+        )
+        try await paperRepo.insert(paper)
+
+        // 2. 新建单篇与项目会话默认标题统一为“新对话”
+        let createUseCase = CreateChatSessionUseCase(chatRepository: chatRepo)
+        let createdPaperChat = try await createUseCase.execute(
+            paperID: paper.id,
+            paperTitle: paper.title,
+            projectID: nil,
+            modelProfileID: nil,
+            thinkingEnabled: true
+        )
+        try expect(createdPaperChat.session.title == ChatSessionTitlePolicy.defaultTitle, "New paper chat should default to 新对话")
+
+        // 3. LLM 自动总结（关闭思考）并保留 updated_at
+        let u1 = ChatMessage(
+            id: "u1",
+            sessionID: createdPaperChat.session.id,
+            role: .user,
+            content: "请分析第3节的消融实验设计并说明核心发现",
+            createdAt: now
+        )
+        let a1 = ChatMessage(
+            id: "a1",
+            sessionID: createdPaperChat.session.id,
+            role: .assistant,
+            content: "第3节通过移除反思代理验证了长期规划稳定性。",
+            createdAt: now.addingTimeInterval(2)
+        )
+        try await chatRepo.appendMessage(u1)
+        try await chatRepo.appendMessage(a1)
+        let beforeAutoTitle = try expectUnwrapped(try await chatRepo.findSession(id: createdPaperChat.session.id), "Session should exist")
+
+        let successGateway = SmokeAutoTitleLLMGateway(mode: .success("标题：第3节消融实验分析。"))
+        let autoTitleUseCase = GenerateChatSessionTitleUseCase(chatRepository: chatRepo, llmGateway: successGateway)
+        let generated = await autoTitleUseCase.executeIfNeeded(
+            session: beforeAutoTitle,
+            messages: [u1, a1],
+            preferredModelProfileID: "model-1"
+        )
+        try expect(generated == "第3节消融实验分析", "Auto title should return cleaned LLM summary")
+        let lastReq = await successGateway.lastRequest()
+        try expect(lastReq?.thinkingEnabled == false, "Auto title generation must disable thinking mode")
+        let afterAutoTitle = try expectUnwrapped(try await chatRepo.findSession(id: createdPaperChat.session.id), "Session should exist")
+        try expect(afterAutoTitle.title == "第3节消融实验分析", "Persisted title should match generated title")
+        try expect(
+            abs(afterAutoTitle.updatedAt.timeIntervalSince(beforeAutoTitle.updatedAt)) < 0.01,
+            "Auto title update must preserve session updated_at"
+        )
+
+        // 4. 离线/未配置模型时自动降级为本地规则标题
+        let fallbackSession = ChatSession(
+            id: "session-fallback-smoke",
+            paperID: paper.id,
+            title: ChatSessionTitlePolicy.defaultTitle,
+            createdAt: now,
+            updatedAt: now
+        )
+        try await chatRepo.createSession(fallbackSession)
+        let fallbackGateway = SmokeAutoTitleLLMGateway(mode: .missingConfig)
+        let fallbackUseCase = GenerateChatSessionTitleUseCase(chatRepository: chatRepo, llmGateway: fallbackGateway)
+        let fallbackTitle = await fallbackUseCase.executeIfNeeded(
+            session: fallbackSession,
+            messages: [
+                ChatMessage(id: "fu1", sessionID: fallbackSession.id, role: .user, content: "$公式推导 请帮我推导注意力缩放因子？", createdAt: now),
+                ChatMessage(id: "fa1", sessionID: fallbackSession.id, role: .assistant, content: "缩放因子用于防止点积方差过大。", createdAt: now.addingTimeInterval(1))
+            ],
+            preferredModelProfileID: nil
+        )
+        try expect(fallbackTitle == "推导注意力缩放因子", "Fallback title should strip mentions and polite prefixes")
+
+        // 5. 并发手动重命名保护：绝不覆盖用户手动重命名
+        let manualSession = ChatSession(
+            id: "session-manual-smoke",
+            paperID: paper.id,
+            title: ChatSessionTitlePolicy.defaultTitle,
+            createdAt: now,
+            updatedAt: now
+        )
+        try await chatRepo.createSession(manualSession)
+        let raceGateway = SmokeAutoTitleLLMGateway(mode: .hookedSuccess("自动生成的标题") {
+            try? await chatRepo.renameSession(sessionID: manualSession.id, title: "手动命名标题")
+        })
+        let raceUseCase = GenerateChatSessionTitleUseCase(chatRepository: chatRepo, llmGateway: raceGateway)
+        let raceResult = await raceUseCase.executeIfNeeded(
+            session: manualSession,
+            messages: [
+                ChatMessage(id: "mu1", sessionID: manualSession.id, role: .user, content: "对比实验成本", createdAt: now),
+                ChatMessage(id: "ma1", sessionID: manualSession.id, role: .assistant, content: "成本主要来自工具调用。", createdAt: now.addingTimeInterval(1))
+            ],
+            preferredModelProfileID: nil
+        )
+        try expect(raceResult == nil, "Auto title should bail out when user manually renamed concurrently")
+        let manualAfter = try expectUnwrapped(try await chatRepo.findSession(id: manualSession.id), "Manual session should exist")
+        try expect(manualAfter.title == "手动命名标题", "Manual rename must be preserved")
+
+        // 6. 旧版 "Chat about ..." 历史会话自动回填与空会话归一
+        let legacyFilled = ChatSession(
+            id: "legacy-filled-smoke",
+            paperID: paper.id,
+            title: "Chat about \(paper.title)",
+            createdAt: now.addingTimeInterval(-600),
+            updatedAt: now.addingTimeInterval(-600)
+        )
+        let legacyEmpty = ChatSession(
+            id: "legacy-empty-smoke",
+            paperID: paper.id,
+            title: "Chat about \(paper.title)",
+            createdAt: now.addingTimeInterval(-300),
+            updatedAt: now.addingTimeInterval(-300)
+        )
+        try await chatRepo.createSession(legacyFilled)
+        try await chatRepo.createSession(legacyEmpty)
+        try await chatRepo.appendMessage(ChatMessage(
+            id: "lu1",
+            sessionID: legacyFilled.id,
+            role: .user,
+            content: "多智能体如何避免实验陷入死循环？",
+            createdAt: now.addingTimeInterval(-590)
+        ))
+        try await chatRepo.appendMessage(ChatMessage(
+            id: "la1",
+            sessionID: legacyFilled.id,
+            role: .assistant,
+            content: "通过周期性监督者和预算上限避免死循环。",
+            createdAt: now.addingTimeInterval(-585)
+        ))
+
+        let backfillGateway = SmokeAutoTitleLLMGateway(mode: .success("多智能体防死循环机制"))
+        let backfillUseCase = GenerateChatSessionTitleUseCase(chatRepository: chatRepo, llmGateway: backfillGateway)
+        let allSessions = try await chatRepo.listSessions(for: paper.id, projectID: nil)
+        let backfilled = await backfillUseCase.backfillDefaultTitlesIfNeeded(
+            sessions: allSessions,
+            preferredModelProfileID: nil,
+            maxCount: 8,
+            onTitleUpdated: nil
+        )
+        try expect(backfilled[legacyFilled.id] == "多智能体防死循环机制", "Legacy non-empty session should be summarized")
+        try expect(backfilled[legacyEmpty.id] == ChatSessionTitlePolicy.defaultTitle, "Legacy empty session should normalize to 新对话")
+
+        print("· 历史对话标题自动总结与旧版回填冒烟检查通过")
+    }
+
+    @MainActor
+    private static func testChatPanelMessageListLayoutAndScrollBounds() async throws {
+        // 1. 纯几何边界验证：零宽跳过、短内容保底视口高度、长折行内容撑开文档、缩小时钳制滚动偏移
+        try expect(
+            ChatMessageListLayoutGeometry.computeDocumentMetrics(
+                viewportSize: CGSize(width: 0, height: 420),
+                measuredContentHeight: 600
+            ) == nil,
+            "Zero-width viewport should skip document measurement"
+        )
+        let shortMetrics = try expectUnwrapped(
+            ChatMessageListLayoutGeometry.computeDocumentMetrics(
+                viewportSize: CGSize(width: 340, height: 480),
+                measuredContentHeight: 118.2
+            ),
+            "Short content should compute valid metrics"
+        )
+        try expect(shortMetrics.hostingFrame == CGRect(x: 0, y: 0, width: 340, height: 119), "Short hosting frame should match ceiled content height")
+        try expect(shortMetrics.documentSize == CGSize(width: 340, height: 480), "Short document height should fill viewport")
+
+        let tallMetrics = try expectUnwrapped(
+            ChatMessageListLayoutGeometry.computeDocumentMetrics(
+                viewportSize: CGSize(width: 340, height: 480),
+                measuredContentHeight: 965.4
+            ),
+            "Tall content should compute valid metrics"
+        )
+        try expect(tallMetrics.hostingFrame == CGRect(x: 0, y: 0, width: 340, height: 966), "Tall hosting frame should match full wrapped height")
+        try expect(tallMetrics.documentSize == CGSize(width: 340, height: 966), "Tall document size should expand to full wrapped height")
+        try expect(
+            ChatMessageListLayoutGeometry.clampedOriginY(currentOriginY: 900, documentHeight: 620, viewportHeight: 400) == 220,
+            "clampedOriginY should clamp overscrolled bottom origin"
+        )
+        try expect(
+            ChatMessageListLayoutGeometry.resolveViewportProposal(
+                proposedWidth: 340,
+                proposedHeight: .infinity,
+                fallbackSize: CGSize(width: 340, height: 400)
+            ) == nil,
+            "Infinite proposal should defer to flexible SwiftUI layout"
+        )
+
+        // 2. 真实离屏 NSWindow 渲染 ChatPanelView：验证长中文 Markdown 折行消息在窄宽/宽屏/引用卡片下均不被裁切或压入底部输入区
+        let app = NSApplication.shared
+        app.setActivationPolicy(.prohibited)
+
+        let now = Date()
+        let longMarkdown = """
+        ### (a) 团队组织与协作
+        - 名册随证据演化：可创建 / 合并 / 拆分 / 再平衡团队，但变更需受影响团队的背书 (endorsement) 才生效。
+
+        ### (b) 长周期并行实验
+        每队运行"提议—执行"循环，每个 agent 跑 heartbeat 循环（读 S -> 按角色行动 -> 写回 S），并有持久身份与 memory 文件。队内两种角色：
+        - **Analyst (分析者)**：审计实验日志 L，找出从未测过的方向，向队列 Q_k 投提案；提案按 L 中观测到的效应量排序（欠探索方向优先、效应持续很小的方向降权）；champion 更新后要归因改善所对应的特征并提议其变体。
+        - **Experiment (实验者)**：从 Q_k 认领实验，把代码改动打到 p* 上、训练、把结果记入 L 和 F；由于指标可能随机（如随机种子），落在噪声带内的提升必须换第二个种子复现才能升为 champion。
+        - 死路登记表 D_k 记录失败实验以避免重复；"最近 10 次实验无提升"之类的条件触发回到讨论、重组团队。所有结果（含失败）跨队全员可见。
+
+        ### (c) 共享状态 S
+        包含：champion p*（含完整超参与复现说明）、实验日志 L、共享论坛 F（结构化帖子：辩论、结果公告、机理分析）、以及跨队可读的团队局部状态（Q_k、D_k、假设文档）。细节见附录 A。
+
+        ### (d) 输出
+        最终 champion p* + model card（图 2 是 hERG 任务产出的模型卡）+ 研究结论报告；另外保留研究过程的可追溯产物：死路登记（含方向、性能变化、否决理由）、失败与成功的完整链条，用来回答"假设如何演化、哪些方向被放弃、最终模型如何从思想和证据中浮现"。
+        """
+        let messages = [
+            ChatMessage(
+                id: "smoke-layout-u1",
+                sessionID: "layout-preview-session",
+                role: .user,
+                content: "请详细总结这篇论文的核心架构与输出产物",
+                createdAt: now
+            ),
+            ChatMessage(
+                id: "smoke-layout-a1",
+                sessionID: "layout-preview-session",
+                role: .assistant,
+                content: longMarkdown,
+                createdAt: now.addingTimeInterval(1)
+            )
+        ]
+        let pendingRefs = [
+            ContextReference(
+                type: .pdfSelection,
+                paperID: "layout-preview-paper",
+                attachmentID: nil,
+                pageStart: 2,
+                pageEnd: 2,
+                quote: "测试引用卡片出现时底部输入区高度增加，仍不能遮挡对话滚动视口。"
+            )
+        ]
+
+        let themeManager = ThemeManager()
+        let window = NSWindow(
+            contentRect: NSRect(x: 0, y: 0, width: 620, height: 500),
+            styleMask: [.titled, .resizable],
+            backing: .buffered,
+            defer: false
+        )
+        let rootView = ChatPanelView.makeLayoutPreview(
+            messages: messages,
+            pendingContextRefs: pendingRefs,
+            sessionTitle: "Chat about AutoScientists"
+        )
+        .environmentObject(themeManager)
+        let host = NSHostingView(rootView: rootView)
+        window.contentView = host
+
+        func pumpLayout(_ duration: TimeInterval = 0.12) {
+            let deadline = Date().addingTimeInterval(duration)
+            while Date() < deadline {
+                window.layoutIfNeeded()
+                RunLoop.main.run(until: Date().addingTimeInterval(0.01))
+            }
+            window.layoutIfNeeded()
+        }
+
+        func findMessageScrollView(in view: NSView) -> NSScrollView? {
+            if let sv = view as? NSScrollView,
+               sv.hasVerticalScroller,
+               let doc = sv.documentView,
+               doc.isFlipped {
+                return sv
+            }
+            for subview in view.subviews {
+                if let found = findMessageScrollView(in: subview) {
+                    return found
+                }
+            }
+            return nil
+        }
+
+        var previousWrappedHeight: CGFloat = 0
+        for size in [NSSize(width: 620, height: 500), NSSize(width: 340, height: 500), NSSize(width: 280, height: 420)] {
+            window.setContentSize(size)
+            pumpLayout()
+
+            let scrollView = try expectUnwrapped(findMessageScrollView(in: host), "Message scroll view should exist in ChatPanelView")
+            let documentView = try expectUnwrapped(scrollView.documentView, "Message scroll view should have flipped documentView")
+            let hostingView = try expectUnwrapped(documentView.subviews.first, "documentView should host SwiftUI content")
+
+            let svWindowRect = scrollView.convert(scrollView.bounds, to: nil)
+            try expect(
+                svWindowRect.minY > 140,
+                "Message scroll view bottom (\(svWindowRect.minY)) must stay strictly above footer at \(size)"
+            )
+            try expect(
+                svWindowRect.maxY < size.height - 30,
+                "Message scroll view top (\(svWindowRect.maxY)) must stay strictly below header at \(size)"
+            )
+            try expect(
+                abs(documentView.frame.width - scrollView.contentView.bounds.width) <= 1.0,
+                "documentView width (\(documentView.frame.width)) should match viewport width (\(scrollView.contentView.bounds.width))"
+            )
+            try expect(
+                documentView.frame.height >= hostingView.frame.height - 0.5
+                    && documentView.frame.height >= scrollView.contentView.bounds.height - 0.5,
+                "documentView height (\(documentView.frame.height)) must cover hostingView (\(hostingView.frame.height)) and viewport (\(scrollView.contentView.bounds.height))"
+            )
+            try expect(
+                hostingView.frame.height > 420,
+                "Wrapped Chinese markdown height (\(hostingView.frame.height)) should be much taller than single-line intrinsic height at \(size)"
+            )
+            if previousWrappedHeight > 0 {
+                try expect(
+                    hostingView.frame.height > previousWrappedHeight + 40,
+                    "Narrowing chat panel to \(size.width) should strictly increase wrapped content height (\(hostingView.frame.height) vs \(previousWrappedHeight))"
+                )
+            }
+            previousWrappedHeight = hostingView.frame.height
+
+            var minSubY = CGFloat.greatestFiniteMagnitude
+            var maxSubY: CGFloat = 0
+            func scan(_ v: NSView) {
+                let rect = v.convert(v.bounds, to: documentView)
+                if rect.height > 0.5 {
+                    minSubY = min(minSubY, rect.minY)
+                    maxSubY = max(maxSubY, rect.maxY)
+                }
+                for s in v.subviews { scan(s) }
+            }
+            for sub in hostingView.subviews { scan(sub) }
+
+            try expect(
+                minSubY >= -0.5,
+                "Top of rendered chat content (\(minSubY)) must not be pushed above y=0 at \(size)"
+            )
+            try expect(
+                maxSubY <= documentView.frame.height + 0.5,
+                "Bottom of rendered chat content (\(maxSubY)) must not overflow documentView height (\(documentView.frame.height)) at \(size)"
+            )
+
+            let maxOriginY = max(0, documentView.frame.height - scrollView.contentView.bounds.height)
+            scrollView.contentView.setBoundsOrigin(NSPoint(x: 0, y: maxOriginY))
+            scrollView.reflectScrolledClipView(scrollView.contentView)
+            try expect(
+                maxSubY <= scrollView.contentView.bounds.maxY + 0.5,
+                "Scrolling to bottom must reveal the full bottom line (\(maxSubY) <= \(scrollView.contentView.bounds.maxY)) at \(size)"
+            )
+        }
+
+        print("· 对话面板分区布局与长折行消息滚动边界冒烟检查通过")
+    }
+
+    @MainActor
+    private static func testChatMarkdownAndMathRendering() async throws {
+        // 1. LaTeX AST: \arg\max, \mathcal, \mathbb, \limits, multi-line, align*
+        let argMaxNodes = LatexParser.parse(#"p^* = \arg\max_{p \in \mathcal{P}} \ell_{\text{eval}}(p; D)"#)
+        try expect(
+            argMaxNodes.contains {
+                if case let .largeOp(symbol, _, sub, limits) = $0 {
+                    return symbol == "arg max" && limits && sub != nil
+                }
+                return false
+            },
+            "LatexParser should combine \\arg\\max_{...} into a single largeOp node"
+        )
+
+        let renderedMath = LatexInlineAttributedRenderer.render(
+            #"p^* = \arg\max_{p \in \mathcal{P}} \ell_{\text{eval}}(p; D) + \mathbb{R}^{n \times d_k}"#,
+            fontSize: 13
+        )
+        let renderedString = String(renderedMath.characters)
+        try expect(renderedString.contains("arg max"), "Inline math should render upright arg max")
+        try expect(renderedString.contains("𝒫"), "Inline math should render \\mathcal{P} as 𝒫")
+        try expect(renderedString.contains("ℝ"), "Inline math should render \\mathbb{R} as ℝ")
+        try expect(!renderedString.contains("\\arg") && !renderedString.contains("\\mathbb"), "Inline math should not leak raw LaTeX commands")
+        try expect(renderedMath.runs.contains { ($0.baselineOffset ?? 0) < -1.0 }, "Inline math should apply negative baselineOffset for subscripts")
+        try expect(renderedMath.runs.contains { ($0.baselineOffset ?? 0) > 1.0 }, "Inline math should apply positive baselineOffset for superscripts")
+
+        let alignNodes = LatexParser.parse(#"\begin{align*} x &= 1 \\ y &= \left(\frac{a}{b}\right)^2 \end{align*}"#)
+        if case let .matrix(style, rows)? = alignNodes.first {
+            try expect(style == .aligned && rows.count == 2 && rows[0].count == 2, "align* should parse into aligned 2x2 grid")
+        } else {
+            throw SmokeTestFailure("Expected aligned matrix for align* environment")
+        }
+
+        let limitsNodes = LatexParser.parse(#"\sum\limits_{i=1}^{N} x_i"#)
+        if case let .largeOp(sym, sup, sub, limits)? = limitsNodes.first {
+            try expect(sym == "∑" && limits && sup != nil && sub != nil, "\\sum\\limits_{i=1}^{N} should attach limits cleanly")
+        } else {
+            throw SmokeTestFailure("Expected largeOp for \\sum\\limits")
+        }
+
+        // 2. Backtick-wrapped math recovery (exact user screenshot regression) + CJK bold
+        let screenshotText = #"每个候选程序 `p` 在 `D_train` 上训练、用 `ℓ_eval` 评估，目标是 `p* = argmax_p ℓ_eval(p; D)`，`P` 为搜索过程中实际探索到的程序空间（可由 `p₀` 初始化）；指标统一取**"越大越好"**(loss 类取负)。"#
+        let inlineNodes = ChatInlineMarkdownParser.parse(screenshotText)
+        let mathCount = inlineNodes.filter { if case .math = $0 { return true }; return false }.count
+        try expect(mathCount >= 6, "Backtick-wrapped math tokens in screenshot regression should recover as .math (got \(mathCount))")
+        let renderedLine = ChatInlineMarkdownRenderer.attributedString(
+            from: inlineNodes,
+            baseFontSize: 13,
+            textColor: .primary,
+            codeBackgroundColor: .gray.opacity(0.2),
+            linkColor: .blue
+        )
+        let plainLine = String(renderedLine.characters)
+        try expect(!plainLine.contains("D_train") && !plainLine.contains("ℓ_eval") && !plainLine.contains("argmax_p"), "Recovered math should not leak raw underscore shorthand: \(plainLine)")
+        try expect(!plainLine.contains("**"), "CJK-adjacent bold markers must parse cleanly: \(plainLine)")
+
+        // 3. Real code identifiers, snake_case, and currency must stay intact
+        let codeNodes = ChatInlineMarkdownParser.parse("调用 `read_paper_pages` 与 `max_tokens`，价格 $100 省 $50，变量 foo_bar_baz 不斜体。")
+        let codeTexts: [String] = codeNodes.compactMap { if case .code(let c) = $0 { return c }; return nil }
+        try expect(codeTexts == ["read_paper_pages", "max_tokens"], "Real code identifiers must stay .code, got \(codeTexts)")
+        let codePlain = ChatInlineMarkdownRenderer.plainText(from: codeNodes)
+        try expect(codePlain.contains("$100") && codePlain.contains("$50") && codePlain.contains("foo_bar_baz"), "Currency and snake_case must remain untouched")
+
+        // 4. Embedded display math splitting
+        let embeddedBlocks = MarkdownMessageParser.parse(#"目标为：$$p^* = \arg\max_p \ell(p)$$ 以及行内 $x_i$。"#)
+        try expect(embeddedBlocks.count == 3, "Embedded $$...$$ should split into paragraph + mathBlock + paragraph (got \(embeddedBlocks.count))")
+        if case .mathBlock(let latex) = embeddedBlocks[1].kind {
+            try expect(latex == #"p^* = \arg\max_p \ell(p)"#, "Extracted display math should match inner LaTeX")
+        } else {
+            throw SmokeTestFailure("Second block should be .mathBlock")
+        }
+
+        // 5. Real offscreen SwiftUI/AppKit layout verification for block & inline math views
+        let app = NSApplication.shared
+        app.setActivationPolicy(.prohibited)
+        let now = Date()
+        let richMathMarkdown = #"""
+        - 每个候选程序 `p` 在 `D_train` 上训练、用 `ℓ_eval` 评估，目标是 `p* = argmax_p ℓ_eval(p; D)`，`P` 为搜索过程中实际探索到的程序空间（可由 `p₀` 初始化）；指标统一取**"越大越好"**(loss 类取负)。
+        - 行内标准公式：$\text{Attention}(Q, K, V) = \text{softmax}\left(\frac{QK^\top}{\sqrt{d_k}}\right)V$，其中 $Q, K, V \in \mathbb{R}^{n \times d_k}$ 且 $h_t^{(l)}$ 为隐藏状态。
+
+        $$
+        \begin{align*}
+        p^* &= \arg\max_{p \in \mathcal{P}} \ell_{\text{eval}}(p; D) \\
+        \mathcal{L}(\theta) &= -\frac{1}{N} \sum\limits_{i=1}^{N} \log p_\theta(y_i \mid x_i) + \lambda \sqrt{\frac{\|W\|_2^2}{d_k}}
+        \end{align*}
+        $$
+
+        $$
+        f(x) = \begin{cases} \underbrace{x^2 + 1}_{\text{positive}} & x \ge 0 \\ 0 & x < 0 \end{cases}
+        $$
+        """#
+        let themeManager = ThemeManager()
+        let window = NSWindow(
+            contentRect: NSRect(x: 0, y: 0, width: 420, height: 520),
+            styleMask: [.titled, .resizable],
+            backing: .buffered,
+            defer: false
+        )
+        let preview = ChatPanelView.makeLayoutPreview(
+            messages: [
+                ChatMessage(id: "math-u1", sessionID: "math-s1", role: .user, content: "解释公式", createdAt: now),
+                ChatMessage(id: "math-a1", sessionID: "math-s1", role: .assistant, content: richMathMarkdown, createdAt: now.addingTimeInterval(1))
+            ],
+            pendingContextRefs: [],
+            sessionTitle: "Math Rendering Preview"
+        )
+        .environmentObject(themeManager)
+        let host = NSHostingView(rootView: preview)
+        window.contentView = host
+        window.layoutIfNeeded()
+        try await Task.sleep(nanoseconds: 80_000_000)
+        window.layoutIfNeeded()
+        try expect(host.frame.width > 300 && host.frame.height > 300, "Offscreen math ChatPanelView should lay out cleanly")
+
+        print("· 对话 Markdown 与 LaTeX 数学公式渲染冒烟检查通过")
+    }
+
+    @MainActor
+    private static func testHorizontalResizeHandleStateAndAppKitCursorContract() async throws {
+        // 1) 状态机纯逻辑校验：悬停、拖拽移出手柄保活拉伸指针、松手恢复与重置
+        var state = PaneResizeHandleState()
+        try expect(!state.showsResizeCursor, "Idle resize handle should not show resize cursor")
+        try expect(state.setHovering(true), "Hover enter should report state change")
+        try expect(state.showsResizeCursor && state.isHighlighted, "Hovered handle should show resize cursor and highlight")
+        state.beginDrag(atScreenX: 500)
+        try expect(state.dragDelta(atScreenX: 430) == -70, "Dragging left should report negative screen delta")
+        state.setHovering(false)
+        try expect(state.showsResizeCursor && state.isHighlighted, "Dragging outside handle bounds must keep resize cursor active")
+        try expect(state.endDrag(pointerStillInside: false), "endDrag should report previous dragging state")
+        try expect(!state.showsResizeCursor && !state.isHighlighted, "Ending drag outside handle should clear resize cursor")
+        state.beginDrag(atScreenX: 500)
+        try expect(state.endDrag(pointerStillInside: true), "Ending drag inside handle should end drag")
+        try expect(state.showsResizeCursor && !state.isDragging, "Ending drag inside handle should keep hover cursor active")
+        try expect(!state.reset(), "Resetting hovered-only state should report not dragging")
+        try expect(!state.showsResizeCursor && !state.isHighlighted, "Reset should clear hover and highlight state")
+
+        // 2) 真实 NSWindow + NSHostingView 挂载校验：1pt 布局 + 10pt 命中区、追踪区选项与命中测试
+        let tokens = ThemeTokens.forColorScheme(.dark)
+        let window = NSWindow(
+            contentRect: NSRect(x: 0, y: 0, width: 600, height: 320),
+            styleMask: [.titled, .resizable],
+            backing: .buffered,
+            defer: false
+        )
+
+        func pump(_ duration: TimeInterval = 0.08) {
+            let deadline = Date().addingTimeInterval(duration)
+            while Date() < deadline {
+                window.layoutIfNeeded()
+                RunLoop.main.run(until: Date().addingTimeInterval(0.01))
+            }
+            window.layoutIfNeeded()
+        }
+
+        func findSplitterView(in root: NSView) -> NSView? {
+            if root.accessibilityRole() == .splitter {
+                return root
+            }
+            for sub in root.subviews {
+                if let found = findSplitterView(in: sub) {
+                    return found
+                }
+            }
+            return nil
+        }
+
+        let enabledRoot = HStack(spacing: 0) {
+            Color.black.frame(maxWidth: .infinity, maxHeight: .infinity)
+            PaperHorizontalResizeHandle(
+                tokens: tokens,
+                layoutWidth: 1,
+                hitWidth: 10,
+                isEnabled: true,
+                helpText: "拖动调整对话面板宽度",
+                accessibilityLabel: "调整对话面板宽度",
+                onDragChanged: { _ in }
+            )
+            Color.gray.frame(width: 240).frame(maxHeight: .infinity)
+        }
+        .frame(width: 600, height: 320)
+
+        let enabledHost = NSHostingView(rootView: enabledRoot)
+        window.contentView = enabledHost
+        pump()
+
+        let splitter = try expectUnwrapped(findSplitterView(in: enabledHost), "Enabled PaperHorizontalResizeHandle must mount an AppKit splitter view")
+        try expect(abs(splitter.bounds.width - 10) <= 0.5, "Overlay hit area should be 10pt wide even when layoutWidth is 1pt (got \(splitter.bounds.width))")
+        try expect(!splitter.isHidden, "Enabled splitter should not be hidden")
+        try expect(splitter.acceptsFirstMouse(for: nil), "Enabled splitter should accept first mouse click")
+        let hasCursorTracking = splitter.trackingAreas.contains { area in
+            area.options.contains(.cursorUpdate)
+                && area.options.contains(.mouseMoved)
+                && area.options.contains(.mouseEnteredAndExited)
+        }
+        try expect(hasCursorTracking, "Splitter must install NSTrackingArea with cursorUpdate, mouseMoved, and mouseEnteredAndExited")
+
+        let splitterCenterInHost = splitter.convert(NSPoint(x: splitter.bounds.midX, y: splitter.bounds.midY), to: enabledHost)
+        let hitView = enabledHost.hitTest(splitterCenterInHost)
+        try expect(
+            hitView === splitter || (hitView?.isDescendant(of: splitter) ?? false),
+            "NSHostingView hitTest at handle center must resolve to the AppKit splitter view (got \(String(describing: hitView)))"
+        )
+
+        // 3) 停用态校验（模拟后台保活阅读标签页）：不参与命中、无追踪区、已隐藏
+        let disabledRoot = HStack(spacing: 0) {
+            Color.black.frame(maxWidth: .infinity, maxHeight: .infinity)
+            PaperHorizontalResizeHandle(
+                tokens: tokens,
+                layoutWidth: 12,
+                hitWidth: 12,
+                isEnabled: false,
+                helpText: "拖动调整对话面板宽度",
+                accessibilityLabel: "调整对话面板宽度",
+                onDragChanged: { _ in }
+            )
+            Color.gray.frame(width: 240).frame(maxHeight: .infinity)
+        }
+        .frame(width: 600, height: 320)
+
+        let disabledHost = NSHostingView(rootView: disabledRoot)
+        window.contentView = disabledHost
+        pump()
+
+        let disabledSplitter = try expectUnwrapped(findSplitterView(in: disabledHost), "Disabled handle should still exist in hierarchy")
+        try expect(disabledSplitter.isHidden, "Disabled splitter must be hidden so background tabs cannot hijack cursor")
+        try expect(disabledSplitter.toolTip == nil, "Disabled splitter must clear tooltip")
+        let disabledHasCursorTracking = disabledSplitter.trackingAreas.contains { area in
+            area.owner === disabledSplitter
+        }
+        try expect(!disabledHasCursorTracking, "Disabled splitter must not keep active cursor tracking areas")
+        let disabledCenter = disabledSplitter.convert(NSPoint(x: disabledSplitter.bounds.midX, y: disabledSplitter.bounds.midY), to: disabledHost)
+        let disabledHit = disabledHost.hitTest(disabledCenter)
+        try expect(
+            disabledHit !== disabledSplitter && !(disabledHit?.isDescendant(of: disabledSplitter) ?? false),
+            "Disabled splitter must not intercept hitTest"
+        )
+
+        print("· 水平分栏拉伸手柄状态机与 AppKit 指针合约冒烟检查通过")
+    }
+}
+
+private actor SmokeAutoTitleLLMGateway: LLMGateway {
+    enum Mode {
+        case success(String)
+        case missingConfig
+        case hookedSuccess(String, @Sendable () async -> Void)
+    }
+
+    private let mode: Mode
+    private var capturedRequests: [LLMGatewayRequest] = []
+
+    init(mode: Mode) {
+        self.mode = mode
+    }
+
+    func lastRequest() -> LLMGatewayRequest? {
+        capturedRequests.last
+    }
+
+    func complete(request: LLMGatewayRequest) async throws -> LLMResponse {
+        capturedRequests.append(request)
+        switch mode {
+        case .success(let content):
+            return LLMResponse(content: content, finishReason: "stop")
+        case .missingConfig:
+            return LLMResponse(
+                content: DefaultLLMGateway.missingAPIConfigurationMessage,
+                finishReason: "missing_api_configuration"
+            )
+        case .hookedSuccess(let content, let hook):
+            await hook()
+            return LLMResponse(content: content, finishReason: "stop")
+        }
+    }
+
+    func stream(request: LLMGatewayRequest) async throws -> LLMStream {
+        let response = try await complete(request: request)
+        return LLMStream { continuation in
+            continuation.yield(.completed(response))
+            continuation.finish()
+        }
+    }
+}
+
+private struct SmokeMappedPaperAssetDownloadService: PaperAssetDownloadService {
+    let mapping: [String: URL]
+
+    func downloadPDF(from url: URL, suggestedFileName: String?) async throws -> DownloadedPaperAsset {
+        guard let localURL = mapping[url.absoluteString] else {
+            throw AppError.notFound("Missing smoke download mapping for \(url.absoluteString)")
+        }
+        return DownloadedPaperAsset(localURL: localURL, originalFileName: localURL.lastPathComponent)
+    }
+
+    func removeTemporaryAsset(_ asset: DownloadedPaperAsset) {}
+}
+
+private final class SmokeAgentLegacySSEURLProtocol: URLProtocol {
+    private static let lock = NSLock()
+    nonisolated(unsafe) private static var activeSSEProtocol: SmokeAgentLegacySSEURLProtocol?
+
+    static func reset() {
+        lock.withLock {
+            if let active = activeSSEProtocol {
+                active.client?.urlProtocolDidFinishLoading(active)
+                activeSSEProtocol = nil
+            }
+        }
+    }
+
+    override class func canInit(with request: URLRequest) -> Bool { true }
+    override class func canonicalRequest(for request: URLRequest) -> URLRequest { request }
+
+    override func startLoading() {
+        guard let url = request.url else {
+            client?.urlProtocol(self, didFailWithError: AppError.database("Missing URL"))
+            return
+        }
+        if request.httpMethod?.uppercased() == "GET" {
+            let resp = HTTPURLResponse(url: url, statusCode: 200, httpVersion: nil, headerFields: ["Content-Type": "text/event-stream"])!
+            client?.urlProtocol(self, didReceive: resp, cacheStoragePolicy: .notAllowed)
+            Self.lock.withLock { Self.activeSSEProtocol = self }
+            let endpointEvent = "event: endpoint\ndata: /messages?session=1\n\n"
+            client?.urlProtocol(self, didLoad: Data(endpointEvent.utf8))
+            return
+        }
+
+        do {
+            let body = try smokeRequestBodyData(from: request)
+            let obj = try JSONSerialization.jsonObject(with: body) as? [String: Any]
+            let method = obj?["method"] as? String ?? ""
+            let reqID = obj?["id"]
+
+            let postResp = HTTPURLResponse(url: url, statusCode: 202, httpVersion: nil, headerFields: ["Content-Type": "application/json"])!
+            client?.urlProtocol(self, didReceive: postResp, cacheStoragePolicy: .notAllowed)
+            client?.urlProtocol(self, didLoad: Data())
+            client?.urlProtocolDidFinishLoading(self)
+
+            guard let reqID else { return }
+            let resultPayload: [String: Any]
+            switch method {
+            case "initialize":
+                resultPayload = ["protocolVersion": "2024-11-05"]
+            case "tools/list":
+                resultPayload = ["tools": [["name": "sse_echo", "description": "Echo SSE", "inputSchema": ["type": "object"]]]]
+            case "tools/call":
+                let msg = ((obj?["params"] as? [String: Any])?["arguments"] as? [String: Any])?["msg"] as? String ?? ""
+                resultPayload = ["content": [["type": "text", "text": "sse-pong:\(msg)"]], "isError": false]
+            default:
+                resultPayload = [:]
+            }
+            let jsonData = try JSONSerialization.data(withJSONObject: ["jsonrpc": "2.0", "id": reqID, "result": resultPayload])
+            let msgText = "event: message\ndata: \(String(data: jsonData, encoding: .utf8) ?? "{}")\n\n"
+            if let active = Self.lock.withLock({ Self.activeSSEProtocol }) {
+                active.client?.urlProtocol(active, didLoad: Data(msgText.utf8))
+            }
+        } catch {
+            client?.urlProtocol(self, didFailWithError: error)
+        }
+    }
+
+    override func stopLoading() {
+        Self.lock.withLock {
+            if Self.activeSSEProtocol === self {
+                Self.activeSSEProtocol = nil
+            }
+        }
+    }
+}
+
+private final class SmokeAgentVisionMockMCPService: MCPService, @unchecked Sendable {
+    var lastArgs: [String: LLMJSONValue] = [:]
+
+    func activeTools(capability: MCPServerCapability?) async -> [LLMTool] {
+        guard capability == .vision else { return [] }
+        return [
+            LLMTool(
+                name: "vision_probe",
+                description: "Vision probe",
+                parameters: .object([
+                    "type": .string("object"),
+                    "properties": .object([
+                        "imagePath": .object(["type": .string("string")]),
+                        "question": .object(["type": .string("string")])
+                    ])
+                ])
+            )
+        ]
+    }
+
+    func executeTool(name: String, arguments: [String: LLMJSONValue], capability: MCPServerCapability?) async throws -> LLMToolResult {
+        lastArgs = arguments
+        return LLMToolResult(toolCallID: "", toolName: name, content: "detected-value-42")
+    }
+
+    func hasActiveServer(capability: MCPServerCapability) async -> Bool { capability == .vision }
+    func preferredToolName(capability: MCPServerCapability) async -> String? { capability == .vision ? "vision_probe" : nil }
+    func serverStatuses() async -> [MCPServerRuntimeStatus] {
+        [MCPServerRuntimeStatus(serverID: "v1", serverName: "VisionProbe", state: .connected, discoveredTools: [MCPDiscoveredToolSummary(name: "vision_probe", description: "")])]
+    }
+    func reloadServers() async throws {}
+    func shutdown() async {}
+}
+
+private struct SmokeAgentVisualProvider: VisualContextProvider {
+    let tempDir: URL
+    func prepareCurrentVisual(paperID: String, attachmentID: String?, currentPage: Int) async throws -> PreparedVisualContextAsset {
+        let imgURL = tempDir.appendingPathComponent("smoke-visual.png")
+        try Data([0x89, 0x50, 0x4E, 0x47]).write(to: imgURL)
+        return PreparedVisualContextAsset(id: "vis-1", filePath: imgURL.path, mimeType: "image/png", source: "page_\(currentPage + 1)")
+    }
+    func release(asset: PreparedVisualContextAsset) async {}
+}
+
+private actor SmokeChatInteractionGateway: LLMGateway {
+    private var firstQuestion = true
+
+    func complete(request: LLMGatewayRequest) async throws -> LLMResponse {
+        throw SmokeTestFailure("Expected a streaming request")
+    }
+
+    func stream(request: LLMGatewayRequest) async throws -> LLMStream {
+        let prompt = request.context.messages.last?.content
+        let reasoningOnly = prompt == "Question" && firstQuestion
+        if reasoningOnly { firstQuestion = false }
+        return LLMStream { continuation in
+            if reasoningOnly {
+                continuation.yield(.reasoningDelta("Thinking"))
+            } else if prompt == "Partial" {
+                continuation.yield(.textDelta("Partial answer"))
+            } else if prompt == "Fail" {
+                continuation.yield(.textDelta("Interrupted edit"))
+                continuation.finish(throwing: URLError(.networkConnectionLost))
+            } else {
+                continuation.yield(.completed(LLMResponse(content: "Answer", finishReason: "stop")))
+                continuation.finish()
+            }
+        }
+    }
+}
+
+private struct SmokeAgentMissingConfigGateway: LLMGateway {
+    func complete(request: LLMGatewayRequest) async throws -> LLMResponse {
+        LLMResponse(content: "尚未配置可用模型，请前往设置", finishReason: "missing_api_configuration")
+    }
+    func stream(request: LLMGatewayRequest) async throws -> LLMStream {
+        AsyncThrowingStream { continuation in
+            continuation.yield(.completed(LLMResponse(content: "尚未配置可用模型，请前往设置", finishReason: "missing_api_configuration")))
+            continuation.finish()
+        }
+    }
+}
+
+private final class SmokeAgentStreamLoopGateway: LLMGateway, @unchecked Sendable {
+    private var round = 0
+    private(set) var requests: [LLMGatewayRequest] = []
+    func complete(request: LLMGatewayRequest) async throws -> LLMResponse {
+        LLMResponse(content: "done")
+    }
+    func stream(request: LLMGatewayRequest) async throws -> LLMStream {
+        round += 1
+        requests.append(request)
+        let currentRound = round
+        let toolName = request.tools.first?.name ?? "get_paper_outline"
+        return AsyncThrowingStream { continuation in
+            if currentRound == 1 {
+                continuation.yield(.completed(LLMResponse(content: "", finishReason: "tool_calls", toolCalls: [LLMToolCall(id: "c1", name: toolName, arguments: [:])])))
+            } else {
+                continuation.yield(.textDelta("Outline summarized."))
+                continuation.yield(.completed(LLMResponse(content: "Outline summarized.", finishReason: "stop")))
+            }
+            continuation.finish()
+        }
+    }
+}
+
+private final class SmokeAgentStepRecorder: @unchecked Sendable {
+    private let lock = NSLock()
+    private var recorded: [AgentToolStep] = []
+    var steps: [AgentToolStep] { lock.withLock { recorded } }
+    func append(_ event: SendChatMessageStreamEvent) {
+        if case .toolStepUpdated(let step) = event {
+            lock.withLock { recorded.append(step) }
+        }
+    }
 }
 
 private final class SmokeAutoInstallPDFTranslationEngine: PDFFullTextTranslationEngineProviding, @unchecked Sendable {
@@ -7438,4 +9883,696 @@ private final class SmokeAutoInstallPDFTranslationEngine: PDFFullTextTranslation
     ) async throws -> PDFFullTextTranslationArtifacts {
         throw AppError.validation("not used")
     }
+}
+
+private final class SmokeSpyPaperRepository: PaperRepository, @unchecked Sendable {
+    private let base: PaperRepository
+    private let lock = NSLock()
+    private var _updateCallCount = 0
+    var updateError: Error?
+
+    init(base: PaperRepository) {
+        self.base = base
+    }
+
+    var updateCallCount: Int {
+        lock.withLock { _updateCallCount }
+    }
+
+    func insert(_ paper: Paper) async throws {
+        try await base.insert(paper)
+    }
+
+    func update(_ paper: Paper) async throws {
+        let errorToThrow = lock.withLock { () -> Error? in
+            _updateCallCount += 1
+            return updateError
+        }
+        if let errorToThrow {
+            throw errorToThrow
+        }
+        try await base.update(paper)
+    }
+
+    func list() async throws -> [Paper] {
+        try await base.list()
+    }
+
+    func find(id: String) async throws -> Paper? {
+        try await base.find(id: id)
+    }
+
+    func delete(id: String) async throws {
+        try await base.delete(id: id)
+    }
+
+    func deleteIfUnreferenced(id: String) async throws -> Bool {
+        try await base.deleteIfUnreferenced(id: id)
+    }
+}
+
+// MARK: - 系统缺陷与逻辑修复专项回归冒烟验证
+
+extension PaperReaderSmokeTests {
+    private static func findFreeSmokePort(startingAt startPort: UInt16) -> UInt16 {
+        var candidate = startPort
+        for _ in 0..<80 {
+            let fd = Darwin.socket(AF_INET, SOCK_STREAM, 0)
+            if fd >= 0 {
+                defer { Darwin.close(fd) }
+                var addr = sockaddr_in()
+                addr.sin_len = UInt8(MemoryLayout<sockaddr_in>.size)
+                addr.sin_family = sa_family_t(AF_INET)
+                addr.sin_port = candidate.bigEndian
+                addr.sin_addr = in_addr(s_addr: inet_addr("127.0.0.1"))
+                let bindResult = withUnsafePointer(to: &addr) { ptr in
+                    ptr.withMemoryRebound(to: sockaddr.self, capacity: 1) { sockPtr in
+                        Darwin.bind(fd, sockPtr, socklen_t(MemoryLayout<sockaddr_in>.size))
+                    }
+                }
+                if bindResult == 0 {
+                    return candidate
+                }
+            }
+            candidate &+= 1
+        }
+        return startPort
+    }
+
+    @MainActor
+    private static func testSystemBugfixRegressions() async throws {
+        let root = FileManager.default.temporaryDirectory
+            .appendingPathComponent("PaperReader-BugfixSmoke-\(UUID().uuidString)", isDirectory: true)
+        try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: root) }
+
+        let database = try SQLiteDatabase(url: root.appendingPathComponent("paperreader.sqlite"))
+        let paperRepo = SQLitePaperRepository(database: database)
+        let attRepo = SQLiteAttachmentRepository(database: database)
+        let folderRepo = SQLiteFolderRepository(database: database)
+        let projectRepo = SQLiteProjectRepository(database: database)
+        let projectNoteRepo = SQLiteProjectNoteRepository(database: database)
+        let prefRepo = SQLiteProjectSourcePreferenceRepository(database: database)
+        let indexRepo = SQLitePaperTextIndexRepository(database: database)
+        let noteRepo = SQLitePaperNoteRepository(database: database)
+        let annotationRepo = SQLitePaperAnnotationRepository(database: database)
+        let stateRepo = SQLiteReaderStateRepository(database: database)
+        let chatRepo = SQLiteChatRepository(database: database)
+        let skillRepo = SQLiteSkillRepository(database: database)
+        let embeddingSettingsRepo = SQLiteEmbeddingSettingsRepository(database: database)
+        let profileRepo = SQLiteModelProfileRepository(database: database)
+        let translationRepo = SQLiteTranslationSettingsRepository(database: database)
+        let storage = LocalFileStorageService(baseURL: root)
+        let noteStorage = LocalPaperNoteStorage(fileStorageService: storage)
+        let projectNoteStorage = LocalProjectNoteStorage(fileStorageService: storage)
+        let keychain = SmokeKeychainService()
+        let now = Date()
+
+        // Stage 1: MCP client cancellation & DefaultMCPService serialization
+        do {
+            let cfg = URLSessionConfiguration.ephemeral
+            cfg.protocolClasses = [SmokeBugfixURLProtocol.self]
+            SmokeBugfixURLProtocol.handler = { req in
+                Thread.sleep(forTimeInterval: 3.0)
+                let resp = HTTPURLResponse(url: req.url!, statusCode: 200, httpVersion: nil, headerFields: nil)!
+                return (resp, Data())
+            }
+            let server = MCPServer(
+                id: "smoke-mcp-cancel",
+                name: "Cancel",
+                transportType: .streamableHTTP,
+                url: "https://mcp.smoke.test/mcp",
+                createdAt: now,
+                updatedAt: now
+            )
+            let client = MCPClient(server: server, urlSession: URLSession(configuration: cfg))
+            let mcpTask = Task {
+                try await client.connect()
+            }
+            try await Task.sleep(nanoseconds: 60_000_000)
+            mcpTask.cancel()
+            var didCancel = false
+            do {
+                try await mcpTask.value
+            } catch is CancellationError {
+                didCancel = true
+            } catch let err as URLError where err.code == .cancelled {
+                didCancel = true
+            } catch {
+                didCancel = true
+            }
+            try expect(didCancel, "Cancelled MCPClient connect should terminate cleanly")
+
+            let mcpService = DefaultMCPService(serverRepository: SQLiteMCPServerRepository(database: database), keychainService: keychain)
+            await withTaskGroup(of: Void.self) { group in
+                group.addTask { try? await mcpService.reloadServers() }
+                group.addTask { try? await mcpService.reloadServers() }
+                group.addTask { await mcpService.shutdown() }
+            }
+            SmokeBugfixURLProtocol.handler = nil
+        }
+
+        // Stage 2: RAG exclusion, RRF scoring, Embedding cancellation, Keychain isolation
+        do {
+            let pInc = Paper(
+                id: "smoke-p-inc",
+                title: "Quantum Retrieval Baseline",
+                authors: [],
+                year: 2026,
+                venue: nil,
+                doi: nil,
+                abstract: "Quantum baseline.",
+                tags: [],
+                mainAttachmentID: "smoke-att-inc",
+                lastOpenedAt: now.addingTimeInterval(-10),
+                createdAt: now,
+                updatedAt: now.addingTimeInterval(-100)
+            )
+            let pExc = Paper(
+                id: "smoke-p-exc",
+                title: "Excluded Banana Study",
+                authors: [],
+                year: 2026,
+                venue: nil,
+                doi: nil,
+                abstract: "Confidential banana protocol.",
+                tags: [],
+                mainAttachmentID: "smoke-att-exc",
+                lastOpenedAt: nil,
+                createdAt: now.addingTimeInterval(100),
+                updatedAt: now.addingTimeInterval(100)
+            )
+            try await paperRepo.insert(pInc)
+            try await paperRepo.insert(pExc)
+
+            let attInc = Attachment(
+                id: "smoke-att-inc",
+                paperID: pInc.id,
+                fileName: "inc.pdf",
+                fileType: .pdf,
+                role: .paper,
+                relativePath: "Library/papers/smoke-p-inc/paper/inc.pdf",
+                fileSize: 12,
+                checksum: nil,
+                createdAt: now
+            )
+            let attExc = Attachment(
+                id: "smoke-att-exc",
+                paperID: pExc.id,
+                fileName: "exc.pdf",
+                fileType: .pdf,
+                role: .paper,
+                relativePath: "Library/papers/smoke-p-exc/paper/exc.pdf",
+                fileSize: 12,
+                checksum: nil,
+                createdAt: now
+            )
+            try await attRepo.insert(attInc)
+            try await attRepo.insert(attExc)
+            for rel in [attInc.relativePath, attExc.relativePath] {
+                let u = try storage.resolve(relativePath: rel)
+                try FileManager.default.createDirectory(at: u.deletingLastPathComponent(), withIntermediateDirectories: true)
+                try Data("%PDF-1.7".utf8).write(to: u)
+            }
+
+            let project = ResearchProject(id: "smoke-proj-exc", name: "Proj", description: nil, mainPaperID: pInc.id, createdAt: now, updatedAt: now)
+            try await projectRepo.insert(project)
+            try await projectRepo.addPaper(projectID: project.id, paperID: pInc.id, role: .main, orderIndex: 0)
+            try await projectRepo.addPaper(projectID: project.id, paperID: pExc.id, role: .related, orderIndex: 1)
+            try projectNoteStorage.save(content: "Secret Banana Project Note", relativePath: "Projects/\(project.id)/note.md")
+            try await projectNoteRepo.upsert(ProjectNote(id: "spn-1", projectID: project.id, relativePath: "Projects/\(project.id)/note.md", createdAt: now, updatedAt: now))
+            try await prefRepo.setSourceExcluded(projectID: project.id, paperID: pExc.id, attachmentID: attExc.id, sourceKind: .paperPDF, isExcluded: true)
+
+            let textSrc = SmokeTextExtractionService(pagesByAttachmentID: [
+                attInc.id: [
+                    PaperTextPage(pageIndex: 0, text: Array(repeating: "Pure semantic latent manifold discussion.", count: 4).joined(separator: " ")),
+                    PaperTextPage(pageIndex: 1, text: Array(repeating: "Exact keyword uniqueness evidence.", count: 4).joined(separator: " "))
+                ],
+                attExc.id: [
+                    PaperTextPage(pageIndex: 0, text: "Excluded banana secrets.")
+                ]
+            ])
+            let ensure = EnsurePaperTextIndexUseCase(
+                attachmentRepository: attRepo,
+                fileStorageService: storage,
+                textExtractionService: SmokePDFTextExtractionService(text: "Quantum baseline"),
+                sourceTextExtractionService: textSrc,
+                indexRepository: indexRepo,
+                chunker: PaperTextChunker(maxCharacters: 200, overlapCharacters: 0)
+            )
+            let rag = EnsurePaperRAGIndexUseCase(
+                ensureTextIndexUseCase: ensure,
+                indexRepository: indexRepo,
+                embeddingProvider: SmokeBugfixRRFDualEmbedder()
+            )
+            let hidden = Attachment(
+                id: UUID().uuidString, paperID: pInc.id, fileName: "omitted.md", fileType: .other,
+                role: .supplementary, relativePath: "Library/papers/\(pInc.id)/attachments/omitted.md",
+                fileSize: 3, checksum: nil, createdAt: now
+            )
+            try await attRepo.insert(hidden)
+            _ = try storage.saveData(Data("abc".utf8), relativePath: hidden.relativePath)
+            try await prefRepo.setSourceExcluded(projectID: project.id, paperID: pInc.id, attachmentID: hidden.id,
+                                                 sourceKind: .markdown, isExcluded: true)
+            let warm = WarmProjectTextIndexesUseCase(
+                projectRepository: projectRepo, listStatusUseCase: ListProjectSourceIndexStatusUseCase(
+                    projectRepository: projectRepo, attachmentRepository: attRepo, fileStorageService: storage,
+                    indexRepository: indexRepo, sourcePreferenceRepository: prefRepo, sourceTextExtractionService: textSrc,
+                    chunker: PaperTextChunker(maxCharacters: 200, overlapCharacters: 0)
+                ),
+                warmIndexUseCase: WarmPaperTextIndexUseCase(
+                    paperRepository: paperRepo, ensureIndexUseCase: ensure, ragIndexUseCase: rag
+                )
+            )
+            let statuses = try await warm.execute(projectID: project.id)
+            try expect(statuses.first { $0.attachmentID == attInc.id }?.state == .ready, "Included project source should warm")
+            let scopedSearch = RetrievePaperTextChunksUseCase(
+                paperRepository: paperRepo, attachmentRepository: attRepo, indexRepository: indexRepo,
+                ensureIndexUseCase: ensure, ragIndexUseCase: rag, sourcePreferenceRepository: prefRepo
+            )
+            _ = try await scopedSearch.execute(paperIDs: [pInc.id, pExc.id], query: "uniqueness", projectID: project.id)
+            let hiddenIndex = try await indexRepo.index(paperID: pInc.id, attachmentID: hidden.id)
+            let excludedIndex = try await indexRepo.index(paperID: pExc.id, attachmentID: attExc.id)
+            try expect(hiddenIndex == nil && excludedIndex == nil, "Project warm-up and retrieval must skip excluded sources before indexing")
+            try await attRepo.delete(id: hidden.id, paperID: pInc.id)
+            _ = try await rag.execute(paper: pInc)
+            _ = try await ensure.execute(paper: pExc)
+
+            let retrieve = RetrievePaperTextChunksUseCase(
+                paperRepository: paperRepo,
+                attachmentRepository: attRepo,
+                indexRepository: indexRepo,
+                ensureIndexUseCase: ensure,
+                ragIndexUseCase: rag,
+                embeddingProvider: SmokeBugfixRRFDualEmbedder(),
+                embeddingCache: InMemoryTextEmbeddingCache()
+            )
+            let rrfHits = try await retrieve.execute(paperIDs: [pInc.id], query: "uniqueness", limit: 2)
+            try expect(rrfHits.first?.chunk.pageStart == 1, "RRF dual FTS+vector hit must outrank pure vector hit")
+
+            let buildProj = BuildProjectContextUseCase(
+                projectRepository: projectRepo,
+                attachmentRepository: attRepo,
+                fileStorageService: storage,
+                textExtractionService: SmokePDFTextExtractionService(text: "Quantum baseline"),
+                projectNoteRepository: projectNoteRepo,
+                projectNoteStorage: projectNoteStorage,
+                sourcePreferenceRepository: prefRepo
+            )
+            let executor = DefaultLLMToolExecutor(
+                retrievePaperTextChunksUseCase: retrieve,
+                buildProjectContextUseCase: buildProj,
+                fileStorageService: storage,
+                paperRepository: paperRepo,
+                attachmentRepository: attRepo,
+                paperTextIndexRepository: indexRepo,
+                pdfTextExtractionService: SmokePDFTextExtractionService(text: "Quantum baseline"),
+                paperAnnotationRepository: annotationRepo,
+                paperNoteRepository: noteRepo,
+                paperNoteStorage: noteStorage,
+                projectNoteRepository: projectNoteRepo,
+                projectNoteStorage: projectNoteStorage,
+                sourcePreferenceRepository: prefRepo
+            )
+            let projCtx = LLMToolExecutionContext(
+                session: ChatSession(id: "sp-chat", paperID: pInc.id, projectID: project.id, sessionScope: .project, title: "新对话", createdAt: now, updatedAt: now),
+                currentPage: 0,
+                currentAttachmentID: attInc.id,
+                projectID: project.id,
+                contextRefs: []
+            )
+            let libSearch = try await executor.execute(call: LLMToolCall(id: "t1", name: "search_library_papers", arguments: ["query": .string("banana")]), context: projCtx)
+            try expect(!libSearch.content.contains(pExc.id) && !libSearch.content.contains(pInc.id), "Project search must exclude excluded paper and reject noise")
+
+            let projNotes = try await executor.execute(call: LLMToolCall(id: "t2", name: "get_paper_notes_and_annotations", arguments: ["paper_id": .string(pInc.id)]), context: projCtx)
+            try expect(!projNotes.content.contains("Secret Banana Project Note"), "Project note must be withheld when exclusions exist")
+
+            // Embedding provider isolation & clear & cancellation
+            let saveEmb = SaveEmbeddingSettingsUseCase(repository: embeddingSettingsRepo, keychainService: keychain)
+            let loadEmb = LoadEmbeddingSettingsUseCase(repository: embeddingSettingsRepo, keychainService: keychain)
+            _ = try await saveEmb.execute(
+                settings: EmbeddingSettings(providerKind: .openAICompatible, baseURL: "https://api.openai.com/v1", modelName: "text-embedding-3-small"),
+                apiKey: "oa-key"
+            )
+            _ = try await saveEmb.execute(
+                settings: EmbeddingSettings(providerKind: .gemini, baseURL: EmbeddingProviderKind.gemini.defaultBaseURL, modelName: "gemini-embedding-001"),
+                apiKey: nil
+            )
+            let gemLoaded = try await loadEmb.execute()
+            try expect(!gemLoaded.hasSavedAPIKey, "Gemini embedding slot must not inherit OpenAI key")
+            _ = try await saveEmb.execute(
+                settings: EmbeddingSettings(providerKind: .openAICompatible, baseURL: "https://api.openai.com/v1", modelName: "text-embedding-3-small"),
+                apiKey: nil
+            )
+            let oaBack = try await loadEmb.execute()
+            try expect(oaBack.hasSavedAPIKey, "OpenAI embedding slot must remain intact")
+            _ = try await saveEmb.execute(
+                settings: EmbeddingSettings(providerKind: .openAICompatible, baseURL: "https://api.openai.com/v1", modelName: "text-embedding-3-small"),
+                apiKey: nil,
+                clearAPIKey: true
+            )
+            let oaCleared = try await loadEmb.execute()
+            try expect(!oaCleared.hasSavedAPIKey, "Clearing embedding key should delete slot")
+
+            let cancelCfg = URLSessionConfiguration.ephemeral
+            cancelCfg.protocolClasses = [SmokeBugfixURLProtocol.self]
+            SmokeBugfixURLProtocol.handler = { _ in throw URLError(.cancelled) }
+            try keychain.saveSecret("k", service: KeychainConstants.embeddingService, account: LoadEmbeddingSettingsUseCase.accountSlot(for: .openAICompatible))
+            _ = try await saveEmb.execute(
+                settings: EmbeddingSettings(providerKind: .openAICompatible, baseURL: "https://embed.smoke.test/v1", modelName: "text-embedding-3-small"),
+                apiKey: "k"
+            )
+            let cancelEmbed = ConfigurableTextEmbeddingProvider(
+                settingsRepository: embeddingSettingsRepo,
+                keychainService: keychain,
+                urlSession: URLSession(configuration: cancelCfg)
+            )
+            var embedThrewCancel = false
+            do {
+                _ = try await cancelEmbed.embeddings(for: ["hello"])
+            } catch is CancellationError {
+                embedThrewCancel = true
+            } catch let err as URLError where err.code == .cancelled {
+                embedThrewCancel = true
+            }
+            SmokeBugfixURLProtocol.handler = nil
+            try expect(embedThrewCancel, "Embedding cancellation must rethrow rather than falling back to local hash")
+
+            // Stage 3: Built-in Skill template note generation & ReaderViewModel navigation/context/save
+            let noteWithBuiltin = GeneratePaperNoteWithSkillUseCase(
+                paperRepository: paperRepo,
+                paperNoteRepository: noteRepo,
+                paperNoteStorage: noteStorage,
+                skillRepository: skillRepo,
+                contextBuilder: SmokeBugfixContextBuilder(),
+                llmGateway: SmokeStreamingNoteGateway()
+            )
+            let builtInGenerated = try await noteWithBuiltin.execute(
+                paperID: pInc.id,
+                skillID: "builtin-deep-reading-note",
+                currentPage: 0,
+                projectID: nil,
+                modelProfileID: nil,
+                thinkingEnabled: false
+            )
+            try expect(builtInGenerated.note.paperID == pInc.id, "GeneratePaperNoteWithSkillUseCase must resolve built-in templates directly")
+
+            let warmPaper = WarmPaperTextIndexUseCase(paperRepository: paperRepo, ensureIndexUseCase: ensure)
+            let warmProject = WarmProjectTextIndexesUseCase(
+                projectRepository: projectRepo,
+                listStatusUseCase: ListProjectSourceIndexStatusUseCase(
+                    projectRepository: projectRepo,
+                    attachmentRepository: attRepo,
+                    fileStorageService: storage,
+                    indexRepository: indexRepo,
+                    sourcePreferenceRepository: prefRepo
+                ),
+                warmIndexUseCase: warmPaper
+            )
+            let fullTextUC = TranslatePaperFullTextUseCase(
+                paperRepository: paperRepo,
+                attachmentRepository: attRepo,
+                fileStorageService: storage,
+                layoutExtractionService: PDFKitLayoutExtractionService(),
+                translationEngine: SmokeCapturingDocumentTranslationEngine(),
+                composer: DefaultTranslatedPDFComposer(),
+                importSupplementaryAttachmentUseCase: ImportSupplementaryAttachmentUseCase(
+                    paperRepository: paperRepo,
+                    attachmentRepository: attRepo,
+                    fileStorageService: storage
+                ),
+                workspace: SystemTranslationWorkspace(),
+                translationSettingsRepository: translationRepo
+            )
+            let readerVM = ReaderViewModel(
+                paperID: pInc.id,
+                attachmentID: attInc.id,
+                projectID: project.id,
+                loadPaperForReadingUseCase: LoadPaperForReadingUseCase(
+                    paperRepository: paperRepo,
+                    attachmentRepository: attRepo,
+                    readerStateRepository: stateRepo,
+                    fileStorageService: storage
+                ),
+                saveReaderStateUseCase: SaveReaderStateUseCase(readerStateRepository: stateRepo),
+                loadChatUseCase: LoadChatUseCase(chatRepository: chatRepo),
+                createChatSessionUseCase: CreateChatSessionUseCase(chatRepository: chatRepo),
+                saveChatSessionConfigurationUseCase: SaveChatSessionConfigurationUseCase(chatRepository: chatRepo),
+                sendChatMessageUseCase: SendChatMessageUseCase(
+                    chatRepository: chatRepo,
+                    contextBuilder: SmokeBugfixContextBuilder(),
+                    llmGateway: SmokeStreamingNoteGateway()
+                ),
+                listChatSessionsUseCase: ListChatSessionsUseCase(chatRepository: chatRepo),
+                switchChatSessionUseCase: SwitchChatSessionUseCase(chatRepository: chatRepo),
+                loadModelProfilesUseCase: LoadModelProfilesUseCase(repository: profileRepo, keychainService: keychain),
+                resolveReaderProjectContextUseCase: ResolveReaderProjectContextUseCase(projectRepository: projectRepo),
+                translateSelectionUseCase: TranslateSelectionUseCase(translationProvider: SmokeStaticTranslationProvider(label: "译文")),
+                translatePaperFullTextUseCase: fullTextUC,
+                loadTranslationSettingsUseCase: LoadTranslationSettingsUseCase(repository: translationRepo, keychainService: keychain),
+                warmPaperTextIndexUseCase: warmPaper,
+                warmProjectTextIndexesUseCase: warmProject,
+                listPaperNotesUseCase: ListPaperNotesUseCase(paperNoteRepository: noteRepo),
+                createPaperNoteUseCase: CreatePaperNoteUseCase(paperNoteRepository: noteRepo, paperNoteStorage: noteStorage, paperRepository: paperRepo),
+                updatePaperNoteUseCase: UpdatePaperNoteUseCase(paperNoteRepository: noteRepo, paperNoteStorage: noteStorage),
+                deletePaperNoteUseCase: DeletePaperNoteUseCase(paperNoteRepository: noteRepo, paperNoteStorage: noteStorage),
+                loadPaperNoteContentUseCase: LoadPaperNoteContentUseCase(paperNoteRepository: noteRepo, paperNoteStorage: noteStorage),
+                generatePaperNoteWithSkillUseCase: noteWithBuiltin,
+                listSkillsUseCase: ListSkillsUseCase(repository: skillRepo)
+            )
+            readerVM.navigateToPage(3, recordHistory: true)
+            await readerVM.load()
+            readerVM.pageCount = 10
+            readerVM.applyPendingNavigationIfReady()
+            try expect(readerVM.currentPage == 3, "ReaderViewModel pending navigation must survive pageCount == 0")
+            try expect(readerVM.selectedProjectID == project.id, "ReaderViewModel should start with requested projectID")
+            await readerVM.syncRequestedProjectContext(nil as String?)
+            try expect(readerVM.selectedProjectID == nil, "syncRequestedProjectContext(nil) must clear selectedProjectID")
+            try expect(!readerVM.noteSkillOptions.isEmpty, "ReaderViewModel.noteSkillOptions must include built-in Skill templates")
+            let emptyNoteSaved = await readerVM.saveMessageToCurrentNote("   ")
+            try expect(!emptyNoteSaved, "saveMessageToCurrentNote must return false for whitespace")
+            let validNoteSaved = await readerVM.saveMessageToCurrentNote("Valid AI takeaway")
+            try expect(validNoteSaved, "saveMessageToCurrentNote must return true on persisted save")
+
+            // Stage 4: Folder subtree cleanup on move + .lastOpenedDesc sorting
+            let fParent = Folder(id: "sf-p", name: "P", parentFolderID: nil, sortOrder: 0, createdAt: now, updatedAt: now)
+            let fChild = Folder(id: "sf-c", name: "C", parentFolderID: fParent.id, sortOrder: 0, createdAt: now, updatedAt: now)
+            let fGrand = Folder(id: "sf-g", name: "G", parentFolderID: fChild.id, sortOrder: 0, createdAt: now, updatedAt: now)
+            try await folderRepo.insert(fParent)
+            try await folderRepo.insert(fChild)
+            try await folderRepo.insert(fGrand)
+            try await folderRepo.addPaper(folderID: fParent.id, paperID: pInc.id)
+            try await folderRepo.addPaper(folderID: fChild.id, paperID: pInc.id)
+
+            let treeVM = FolderTreeViewModel(
+                listFoldersUseCase: ListFoldersUseCase(folderRepository: folderRepo),
+                createFolderUseCase: CreateFolderUseCase(folderRepository: folderRepo),
+                renameFolderUseCase: RenameFolderUseCase(folderRepository: folderRepo),
+                deleteFolderUseCase: DeleteFolderUseCase(folderRepository: folderRepo),
+                movePaperToFolderUseCase: MovePaperToFolderUseCase(folderRepository: folderRepo),
+                removePaperFromFolderUseCase: RemovePaperFromFolderUseCase(folderRepository: folderRepo)
+            )
+            await treeVM.load()
+            treeVM.selectedFolderID = fParent.id
+            await treeVM.movePaper(paperID: pInc.id, toFolderID: fGrand.id, keepInSource: false)
+            let directParent = try await folderRepo.paperIDs(folderID: fParent.id)
+            let directChild = try await folderRepo.paperIDs(folderID: fChild.id)
+            let directGrand = try await folderRepo.paperIDs(folderID: fGrand.id)
+            try expect(!directParent.contains(pInc.id) && !directChild.contains(pInc.id) && directGrand.contains(pInc.id), "Folder move to grandchild should clean source parent and intermediate subfolders")
+
+            var criteria = LibraryFilterCriteria()
+            criteria.sortOrder = .lastOpenedDesc
+            let sorted = try await SearchLibraryUseCase(textIndexRepository: indexRepo).execute(
+                items: [
+                    PaperLibraryItem(paper: pExc, paperAttachment: nil, supplementaryAttachments: [], readerState: nil),
+                    PaperLibraryItem(paper: pInc, paperAttachment: nil, supplementaryAttachments: [], readerState: nil)
+                ],
+                criteria: criteria
+            )
+            try expect(sorted.items.map { $0.paper.id } == [pInc.id, pExc.id], ".lastOpenedDesc must rank opened papers ahead of never-opened papers")
+        }
+
+        // Stage 5: llmAPIProtocol, fallback profile, UUID title strip, language detection
+        do {
+            let profile = try await SaveModelProfileUseCase(repository: profileRepo, keychainService: keychain).execute(
+                existingID: nil,
+                providerKind: .openAI,
+                baseURL: "https://api.openai.com/v1",
+                modelName: "gpt-4.1-mini",
+                apiKey: "chat-key",
+                apiProtocol: .openAIResponses,
+                temperature: 0.2,
+                maxTokens: 2048,
+                isDefault: true
+            )
+            let saveTranslation = SaveTranslationSettingsUseCase(repository: translationRepo, keychainService: keychain)
+            let imported = try await ImportTranslationLLMConfigUseCase(
+                modelProfileRepository: profileRepo,
+                keychainService: keychain,
+                saveTranslationSettingsUseCase: saveTranslation
+            ).execute(profileID: profile.id, serviceKind: .llm, targetLanguage: "zh-Hans")
+            try expect(imported.llmAPIProtocol == .openAIResponses, "ImportTranslationLLMConfigUseCase must preserve apiProtocol")
+
+            let emptyDedicated = TranslationSettings(serviceKind: .llm, targetLanguage: "zh-Hans", llmModelName: "")
+            let engineCfg = try BabelDOCPDFTranslationEngine.makeEngineConfiguration(
+                settings: emptyDedicated,
+                keychainService: keychain,
+                fallbackProfile: profile
+            )
+            try expect(engineCfg.model == "gpt-4.1-mini" && engineCfg.apiKey == "chat-key", "BabelDOC must fall back to default chat profile when dedicated llmModelName is empty")
+            try expect(
+                BabelDOCPDFTranslationEngine.originalTitle(from: "12345678-1234-1234-1234-1234567890ab_Attention.no_watermark.zh-CN.dual") == "Attention",
+                "BabelDOC.originalTitle should strip leading storage UUID prefix"
+            )
+            try expect(
+                BabelDOCPDFTranslationEngine.detectSourceLanguage(
+                    sampleText: "Dies ist eine wissenschaftliche Arbeit über tiefe neuronale Netze.",
+                    targetLanguage: "zh-Hans"
+                ) == "de",
+                "BabelDOC should detect German source language when target is zh-Hans"
+            )
+            try expect(
+                BabelDOCPDFTranslationEngine.detectSourceLanguage(sampleText: "这是中文文本", targetLanguage: "zh-Hans") == "en",
+                "Existing CJK->zh-Hans fallback behavior must be preserved"
+            )
+        }
+
+        // Stage 6: Browser connector port rollback
+        do {
+            let suiteName = "PaperReader.SmokeBugfix.\(UUID().uuidString)"
+            let defaults = UserDefaults(suiteName: suiteName)!
+            defaults.removePersistentDomain(forName: suiteName)
+            defer { defaults.removePersistentDomain(forName: suiteName) }
+
+            let portA = findFreeSmokePort(startingAt: 49510)
+            let portB = findFreeSmokePort(startingAt: portA + 1)
+            let blocker = LocalBrowserConnectorHTTPServer(port: portB) { _ in throw AppError.validation("unused") }
+            try blocker.start()
+            defer { blocker.stop() }
+
+            let connector = LocalBrowserConnectorHTTPServer(port: portA, userDefaults: defaults) { _ in throw AppError.validation("unused") }
+            try connector.start()
+            defer { connector.stop() }
+            try await Task.sleep(nanoseconds: 120_000_000)
+
+            var didThrow = false
+            do {
+                try await connector.restartAndVerify(port: portB, userDefaults: defaults, timeoutNanoseconds: 1_500_000_000)
+            } catch {
+                didThrow = true
+            }
+            try expect(didThrow, "restartAndVerify must fail when target port is already bound")
+            try expect(connector.port == portA, "Server port should roll back cleanly to previous port")
+            try expect(LocalBrowserConnectorHTTPServer.loadSavedPort(userDefaults: defaults) == LocalBrowserConnectorHTTPServer.defaultPort, "Failed restart must not persist occupied port")
+        }
+
+        // Stage 7: LaTeX stray }, MiniMax incremental reasoning, AppContainer terminate flush
+        do {
+            let strayNodes = LatexParser.parse(#"a} + b"#)
+            let renderedStray = String(LatexInlineAttributedRenderer.render(#"a} + b"#, fontSize: 13).characters)
+            try expect(strayNodes.count >= 3 && renderedStray.contains("b"), "LatexParser must not truncate at stray top-level }")
+
+            let cfg = URLSessionConfiguration.ephemeral
+            cfg.protocolClasses = [SmokeBugfixURLProtocol.self]
+            SmokeBugfixURLProtocol.handler = { req in
+                let sse = """
+                data: {"id":"m1","model":"MiniMax-M2.7","choices":[{"delta":{"reasoning_details":[{"text":"First "}]},"finish_reason":null}]}
+
+                data: {"id":"m1","model":"MiniMax-M2.7","choices":[{"delta":{"reasoning_details":[{"text":"second"}],"content":"Done"},"finish_reason":"stop"}]}
+
+                data: [DONE]
+
+                """
+                let resp = HTTPURLResponse(url: req.url!, statusCode: 200, httpVersion: nil, headerFields: ["Content-Type": "text/event-stream"])!
+                return (resp, Data(sse.utf8))
+            }
+            let minimax = MiniMaxLLMProvider(baseURL: URL(string: "https://api.minimaxi.com/v1")!, apiKey: "k", urlSession: URLSession(configuration: cfg))
+            let stream = try await minimax.stream(request: LLMRequest(model: "MiniMax-M2.7", messages: [LLMMessage(role: .user, content: "hi")], stream: true))
+            var reasoningChunks: [String] = []
+            var finalResponse: LLMResponse?
+            for try await event in stream {
+                if case .reasoningDelta(let d) = event { reasoningChunks.append(d) }
+                if case .completed(let r) = event { finalResponse = r }
+            }
+            SmokeBugfixURLProtocol.handler = nil
+            try expect(reasoningChunks.joined() == "First second", "MiniMax incremental reasoning deltas should stream completely")
+            try expect(finalResponse?.reasoningContent == "First second", "MiniMax final response should retain concatenated incremental reasoning")
+            try expect(finalResponse?.providerPayloads["minimax.reasoning_details"]?.count == 2, "MiniMax payloads should preserve all reasoning blocks")
+
+            let pdfjsService = PDFJSRuntimeService(temporaryDirectory: root)
+            defer { pdfjsService.cleanupRuntimeFiles() }
+            let pdfFixtureURL = root.appendingPathComponent("pdfjs-big-smoke.pdf")
+            try Data("%PDF-1.7\nfixture".utf8).write(to: pdfFixtureURL)
+            _ = try pdfjsService.prepareViewer(documentURL: pdfFixtureURL, currentPage: 0, zoomScale: 1.0)
+            let servedPDFURL = pdfjsService.runtimeDirectory.appendingPathComponent("current.pdf")
+            let fh = try FileHandle(forWritingTo: servedPDFURL)
+            try fh.truncate(atOffset: 55 * 1024 * 1024)
+            try fh.close()
+            let bigPDF = try pdfjsService.resourceResponse(for: URL(string: "\(PDFJSRuntimeService.scheme)://reader/current.pdf")!)
+            try expect(bigPDF.mimeType == "application/pdf" && bigPDF.data.count == 55 * 1024 * 1024, "PDFJSRuntimeService must serve /current.pdf files > 50MB up to 512MB")
+
+            let liveContainer = try AppContainer.makeLive()
+            defer { liveContainer.shutdown() }
+            actor Counter {
+                var value = 0
+                func bump() { value += 1 }
+                func current() -> Int { value }
+            }
+            let counter = Counter()
+            let token = liveContainer.registerBeforeTerminateFlush {
+                await counter.bump()
+            }
+            await liveContainer.flushPendingStateBeforeTerminate()
+            let afterFirstFlush = await counter.current()
+            try expect(afterFirstFlush == 1, "Before-terminate flush should invoke registered handlers")
+            liveContainer.unregisterBeforeTerminateFlush(token)
+            await liveContainer.flushPendingStateBeforeTerminate()
+            let afterUnregister = await counter.current()
+            try expect(afterUnregister == 1, "Unregistered flush handler should not fire again")
+        }
+
+        print("· 系统级 Bug 与逻辑修复专项回归冒烟检查通过")
+    }
+}
+
+private struct SmokeBugfixRRFDualEmbedder: TextEmbeddingProvider {
+    let providerID = "smoke-rrf-dual"
+    let modelID = "fixture"
+    let version = "smoke-rrf-dual.v1"
+
+    func embeddings(for texts: [String]) async throws -> [TextEmbedding] {
+        texts.map { text in
+            if text.contains("Pure semantic") || (text.contains("uniqueness") && !text.contains("Exact keyword")) {
+                return TextEmbedding(values: [1, 0])
+            }
+            return TextEmbedding(values: [0.7, 0.7])
+        }
+    }
+}
+
+private struct SmokeBugfixContextBuilder: ContextBuilder {
+    func buildContext(request: ContextBuildRequest) async throws -> LLMContext {
+        LLMContext(messages: [LLMMessage(role: .user, content: request.userMessage.content)], contextRefs: request.contextRefs)
+    }
+}
+
+private final class SmokeBugfixURLProtocol: URLProtocol {
+    nonisolated(unsafe) static var handler: ((URLRequest) throws -> (HTTPURLResponse, Data))?
+    override class func canInit(with request: URLRequest) -> Bool { true }
+    override class func canonicalRequest(for request: URLRequest) -> URLRequest { request }
+    override func startLoading() {
+        guard let handler = Self.handler else {
+            client?.urlProtocol(self, didFailWithError: AppError.llm("Missing handler"))
+            return
+        }
+        do {
+            let (resp, data) = try handler(request)
+            client?.urlProtocol(self, didReceive: resp, cacheStoragePolicy: .notAllowed)
+            client?.urlProtocol(self, didLoad: data)
+            client?.urlProtocolDidFinishLoading(self)
+        } catch {
+            client?.urlProtocol(self, didFailWithError: error)
+        }
+    }
+    override func stopLoading() {}
 }

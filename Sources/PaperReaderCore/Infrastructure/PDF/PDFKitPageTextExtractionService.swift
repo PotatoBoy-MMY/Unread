@@ -22,7 +22,8 @@ public struct PDFKitPageTextExtractionService: PDFPageTextExtractionService {
 
     public func pages(from url: URL) async throws -> [PaperTextPage] {
         let allowOCR = enableOCRFallback
-        return try await Task.detached(priority: .utility) {
+        try Task.checkCancellation()
+        let task = Task.detached(priority: .utility) { () throws -> [PaperTextPage] in
             guard let document = PDFDocument(url: url) else {
                 throw AppError.fileStorage("Unable to open PDF for page text extraction.")
             }
@@ -33,6 +34,7 @@ public struct PDFKitPageTextExtractionService: PDFPageTextExtractionService {
 
             var pages: [PaperTextPage] = []
             for index in 0..<document.pageCount {
+                try Task.checkCancellation()
                 guard let page = document.page(at: index) else {
                     continue
                 }
@@ -48,7 +50,13 @@ public struct PDFKitPageTextExtractionService: PDFPageTextExtractionService {
                 }
                 pages.append(PaperTextPage(pageIndex: index, text: text, characterCount: text.count))
             }
+            try Task.checkCancellation()
             return pages
-        }.value
+        }
+        return try await withTaskCancellationHandler {
+            try await task.value
+        } onCancel: {
+            task.cancel()
+        }
     }
 }

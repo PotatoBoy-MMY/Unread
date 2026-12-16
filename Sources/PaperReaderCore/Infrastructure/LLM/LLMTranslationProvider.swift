@@ -60,7 +60,7 @@ public struct LLMTranslationProvider: TranslationProvider {
         let baseURL = try LLMProviderSafety.validatedBaseURL(from: effectiveBaseURL)
         let provider = LLMProviderFactory.makeProvider(
             kind: settings.llmProviderKind,
-            apiProtocol: settings.llmProviderKind == .localOpenAI ? .openAIChatCompletions : .providerDefault,
+            apiProtocol: settings.resolvedLLMAPIProtocol,
             baseURL: baseURL,
             apiKey: apiKey,
             urlSession: urlSession

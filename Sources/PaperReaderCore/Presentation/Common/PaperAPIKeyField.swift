@@ -33,23 +33,31 @@ public enum APIKeyPasteSanitizer {
 public struct PaperPasteableTextField: View {
     private let placeholder: String
     @Binding private var text: String
+    private let autoFocus: Bool
     private let onPaste: ((String) -> Void)?
+    private let onSubmit: (() -> Void)?
 
     public init(
         _ placeholder: String,
         text: Binding<String>,
-        onPaste: ((String) -> Void)? = nil
+        autoFocus: Bool = false,
+        onPaste: ((String) -> Void)? = nil,
+        onSubmit: (() -> Void)? = nil
     ) {
         self.placeholder = placeholder
         self._text = text
+        self.autoFocus = autoFocus
         self.onPaste = onPaste
+        self.onSubmit = onSubmit
     }
 
     public var body: some View {
         AppKitAPIKeyTextField<PasteablePlainTextField>(
             placeholder: placeholder,
             text: $text,
-            onPaste: onPaste
+            autoFocus: autoFocus,
+            onPaste: onPaste,
+            onSubmit: onSubmit
         )
         .fixedSize(horizontal: false, vertical: true)
         .frame(maxWidth: .infinity, alignment: .leading)
@@ -160,10 +168,12 @@ private protocol APIKeyPasteableField: NSTextField {
 private struct AppKitAPIKeyTextField<Field: APIKeyPasteableField>: NSViewRepresentable {
     let placeholder: String
     @Binding var text: String
+    var autoFocus: Bool = false
     let onPaste: ((String) -> Void)?
+    var onSubmit: (() -> Void)? = nil
 
     func makeCoordinator() -> APIKeyFieldCoordinator {
-        APIKeyFieldCoordinator(text: $text, onPaste: onPaste)
+        APIKeyFieldCoordinator(text: $text, onPaste: onPaste, onSubmit: onSubmit)
     }
 
     func makeNSView(context: Context) -> APIKeyContainerView<Field> {
@@ -172,11 +182,13 @@ private struct AppKitAPIKeyTextField<Field: APIKeyPasteableField>: NSViewReprese
         field.delegate = context.coordinator
         field.stringValue = text
         bindCallbacks(field: field, coordinator: context.coordinator)
-        return APIKeyContainerView(textField: field)
+        return APIKeyContainerView(textField: field, shouldAutoFocus: autoFocus)
     }
 
     func updateNSView(_ nsView: APIKeyContainerView<Field>, context: Context) {
-        context.coordinator.updateBindings(text: $text, onPaste: onPaste)
+        context.coordinator.updateBindings(text: $text, onPaste: onPaste, onSubmit: onSubmit)
+        nsView.shouldAutoFocus = autoFocus
+        nsView.attemptAutoFocusIfNeeded()
         let field = nsView.textField
         bindCallbacks(field: field, coordinator: context.coordinator)
         if field.placeholderString != placeholder {
@@ -203,9 +215,12 @@ private struct AppKitAPIKeyTextField<Field: APIKeyPasteableField>: NSViewReprese
 /// 将单行 AppKit 输入框垂直居中并提供更大的点击聚焦热区。
 private final class APIKeyContainerView<Field: NSTextField>: NSView {
     let textField: Field
+    var shouldAutoFocus: Bool
+    private var hasAutoFocused = false
 
-    init(textField: Field) {
+    init(textField: Field, shouldAutoFocus: Bool = false) {
         self.textField = textField
+        self.shouldAutoFocus = shouldAutoFocus
         super.init(frame: .zero)
         textField.translatesAutoresizingMaskIntoConstraints = false
         addSubview(textField)
@@ -227,6 +242,28 @@ private final class APIKeyContainerView<Field: NSTextField>: NSView {
         return NSSize(width: NSView.noIntrinsicMetric, height: max(fieldHeight, 26))
     }
 
+    override func viewDidMoveToWindow() {
+        super.viewDidMoveToWindow()
+        attemptAutoFocusIfNeeded()
+    }
+
+    func attemptAutoFocusIfNeeded() {
+        guard shouldAutoFocus, !hasAutoFocused, let targetWindow = window else {
+            return
+        }
+        hasAutoFocused = true
+        DispatchQueue.main.async { [weak self, weak targetWindow] in
+            guard let self, let targetWindow, self.window === targetWindow else {
+                return
+            }
+            targetWindow.makeFirstResponder(self.textField)
+            if let editor = self.textField.currentEditor() {
+                let length = (self.textField.stringValue as NSString).length
+                editor.selectedRange = NSRange(location: length, length: 0)
+            }
+        }
+    }
+
     override func mouseDown(with event: NSEvent) {
         window?.makeFirstResponder(textField)
     }
@@ -236,16 +273,19 @@ private final class APIKeyContainerView<Field: NSTextField>: NSView {
 private final class APIKeyFieldCoordinator: NSObject, NSTextFieldDelegate {
     private var text: Binding<String>
     private var onPaste: ((String) -> Void)?
+    private var onSubmit: (() -> Void)?
     var isUpdatingFromSwiftUI = false
 
-    init(text: Binding<String>, onPaste: ((String) -> Void)?) {
+    init(text: Binding<String>, onPaste: ((String) -> Void)?, onSubmit: (() -> Void)?) {
         self.text = text
         self.onPaste = onPaste
+        self.onSubmit = onSubmit
     }
 
-    func updateBindings(text: Binding<String>, onPaste: ((String) -> Void)?) {
+    func updateBindings(text: Binding<String>, onPaste: ((String) -> Void)?, onSubmit: (() -> Void)?) {
         self.text = text
         self.onPaste = onPaste
+        self.onSubmit = onSubmit
     }
 
     func commitText(_ value: String) {
@@ -272,6 +312,16 @@ private final class APIKeyFieldCoordinator: NSObject, NSTextFieldDelegate {
         if text.wrappedValue != sanitized {
             text.wrappedValue = sanitized
         }
+    }
+
+    func control(_ control: NSControl, textView: NSTextView, doCommandBy commandSelector: Selector) -> Bool {
+        if commandSelector == #selector(NSResponder.insertNewline(_:)),
+           !textView.hasMarkedText(),
+           let onSubmit {
+            onSubmit()
+            return true
+        }
+        return false
     }
 }
 
