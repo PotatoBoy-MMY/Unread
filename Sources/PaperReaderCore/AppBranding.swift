@@ -17,7 +17,7 @@ public enum AppBranding {
     public static let applicationSupportDirectoryName = "PaperReader"
     public static let bundleIdentifier = "com.potatoboy.paperreader"
     public static let executableName = "PaperReader"
-    public static let fallbackVersion = "0.1.3"
+    public static let fallbackVersion = "0.1.4"
 
     public static let githubRepositoryOwner = "PotatoBoy-MMY"
     public static let githubRepositoryName = "Unread"

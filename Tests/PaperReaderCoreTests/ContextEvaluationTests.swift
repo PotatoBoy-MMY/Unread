@@ -179,7 +179,7 @@ final class ContextEvaluationTests: XCTestCase {
                 && $0.decision == .included
         })
         XCTAssertTrue(systemPrompt.contains("第四章讲上下文构建评测体系"))
-        XCTAssertTrue(systemPrompt.contains("本地检索工具"))
+        XCTAssertTrue(systemPrompt.contains("在本地文献库检索其他论文：调用 `search_library_papers`"))
         XCTAssertTrue(systemPrompt.contains("[上下文组成]"))
         XCTAssertEqual(promptHeadingSnapshot(from: systemPrompt), [
             "[系统指令] 回答规则",

@@ -259,15 +259,13 @@ final class SystemBugfixRegressionTests: XCTestCase {
         )
         XCTAssertFalse(notesResult.content.contains("Confidential Banana Project Note"), "Project note must be withheld when project sources are excluded")
 
-        do {
-            _ = try await executor.execute(
-                call: LLMToolCall(id: "c3", name: "read_paper_pages", arguments: ["paper_id": .string(excluded.id), "start_page": .number(1)]),
-                context: ctx
-            )
-            XCTFail("read_paper_pages on excluded paper inside project must throw")
-        } catch {
-            // Expected rejection
-        }
+        let rejected = try await executor.execute(
+            call: LLMToolCall(id: "c3", name: "read_paper_pages", arguments: ["paper_id": .string(excluded.id), "start_page": .number(1)]),
+            context: ctx
+        )
+        XCTAssertTrue(rejected.isError)
+        XCTAssertTrue(rejected.content.contains("No accessible paper in current context"))
+        XCTAssertFalse(rejected.content.contains("Secret banana"))
     }
 
     func testHybridRRFDoesNotDoubleBoostPureVectorHitAndEmbeddingRethrowsCancellation() async throws {

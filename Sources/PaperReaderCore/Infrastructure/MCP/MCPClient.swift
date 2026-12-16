@@ -214,7 +214,7 @@ public actor MCPClient {
             try await performHandshake()
             connectionState = .connected
             statusUpdatedAt = Date()
-        } catch is CancellationError {
+        } catch where Task.isCancelled || error is CancellationError || (error as? URLError)?.code == .cancelled {
             connectionState = .failed
             errorMessage = "Streamable HTTP 握手已取消"
             statusUpdatedAt = Date()
