@@ -320,7 +320,8 @@ final class AgentSystemTests: XCTestCase {
 
         let legacyTrace = try JSONDecoder().decode(ChatContextTrace.self, from: Data(#"{"contextWindowTokens":4096,"inputTokenBudget":2048,"reservedResponseTokens":512,"totalInputTokens":256,"entries":[]}"#.utf8))
         XCTAssertTrue(legacyTrace.toolSteps.isEmpty)
-        XCTAssertFalse(try await mcpRepo.list().contains { $0.id == "nonexistent" })
+        let listedServers = try await mcpRepo.list()
+        XCTAssertFalse(listedServers.contains { $0.id == "nonexistent" })
     }
 }
 

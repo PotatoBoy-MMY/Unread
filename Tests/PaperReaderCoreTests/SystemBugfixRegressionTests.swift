@@ -74,7 +74,7 @@ final class SystemBugfixRegressionTests: XCTestCase {
             group.addTask { try? await service.reloadServers() }
             group.addTask { await service.shutdown() }
         }
-        let statuses = await service.allRuntimeStatuses()
+        let statuses = await service.serverStatuses()
         XCTAssertTrue(statuses.isEmpty)
     }
 

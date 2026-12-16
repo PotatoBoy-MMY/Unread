@@ -199,14 +199,18 @@ final class BrowserConnectorImportTests: XCTestCase {
             XCTFail("Expected missing target folder to fail before removing previous association")
         } catch AppError.notFound {
         }
-        XCTAssertEqual(try await folderRepository.paperIDs(folderID: folderA.id), [paper.id])
+        let initialFolderAIDs = try await folderRepository.paperIDs(folderID: folderA.id)
+        XCTAssertEqual(initialFolderAIDs, [paper.id])
 
         try await reassignUseCase.execute(paperID: paper.id, previousFolderID: folderA.id, targetFolderID: folderB.id)
-        XCTAssertEqual(try await folderRepository.paperIDs(folderID: folderA.id), [])
-        XCTAssertEqual(try await folderRepository.paperIDs(folderID: folderB.id), [paper.id])
+        let remainingFolderAIDs = try await folderRepository.paperIDs(folderID: folderA.id)
+        XCTAssertEqual(remainingFolderAIDs, [])
+        let movedFolderBIDs = try await folderRepository.paperIDs(folderID: folderB.id)
+        XCTAssertEqual(movedFolderBIDs, [paper.id])
 
         try await reassignUseCase.execute(paperID: paper.id, previousFolderID: folderB.id, targetFolderID: nil)
-        XCTAssertEqual(try await folderRepository.paperIDs(folderID: folderB.id), [])
+        let remainingFolderBIDs = try await folderRepository.paperIDs(folderID: folderB.id)
+        XCTAssertEqual(remainingFolderBIDs, [])
     }
 
     func testLocalBrowserConnectorHTTPServerFoldersSaveAssignAndLastFolderFallback() async throws {
@@ -283,7 +287,8 @@ final class BrowserConnectorImportTests: XCTestCase {
         XCTAssertEqual(saveResp.status, 201)
         let savedPaperID = try XCTUnwrap(saveResp.json["paperID"] as? String)
         XCTAssertEqual(saveResp.json["folderID"] as? String, childFolder.id)
-        XCTAssertEqual(try await folderRepository.paperIDs(folderID: childFolder.id), [savedPaperID])
+        let initialChildIDs = try await folderRepository.paperIDs(folderID: childFolder.id)
+        XCTAssertEqual(initialChildIDs, [savedPaperID])
 
         let list2 = try parseHTTPResponse(await server.handleHTTPRequestData(makeHTTPRequest(method: "GET", path: "/connector/folders")))
         XCTAssertEqual(list2.json["lastFolderID"] as? String, childFolder.id)
@@ -299,8 +304,10 @@ final class BrowserConnectorImportTests: XCTestCase {
         )))
         XCTAssertEqual(assignResp.status, 200)
         XCTAssertEqual(assignResp.json["folderID"] as? String, otherFolder.id)
-        XCTAssertEqual(try await folderRepository.paperIDs(folderID: childFolder.id), [])
-        XCTAssertEqual(try await folderRepository.paperIDs(folderID: otherFolder.id), [savedPaperID])
+        let remainingChildIDs = try await folderRepository.paperIDs(folderID: childFolder.id)
+        XCTAssertEqual(remainingChildIDs, [])
+        let otherFolderIDs = try await folderRepository.paperIDs(folderID: otherFolder.id)
+        XCTAssertEqual(otherFolderIDs, [savedPaperID])
 
         let list3 = try parseHTTPResponse(await server.handleHTTPRequestData(makeHTTPRequest(method: "GET", path: "/connector/folders")))
         XCTAssertEqual(list3.json["lastFolderID"] as? String, otherFolder.id)
