@@ -11,6 +11,7 @@
 
 import * as pdfjsLib from "./build/pdf.mjs";
 import { paperReaderSetActiveTheme } from "./build/dark_color_mapper.mjs";
+import { installPageDetails, MAX_CANVAS_PIXELS } from "./page_details.mjs";
 import {
   EventBus,
   FindState,
@@ -18,6 +19,7 @@ import {
   PDFFindController,
   PDFLinkService,
   PDFViewer,
+  RenderingStates,
 } from "./web/pdf_viewer.mjs";
 
 const DARK_BACKGROUND = "#262a33";
@@ -70,6 +72,7 @@ const findController = new PDFFindController({
   linkService,
 });
 
+const annotationMode = pdfjsLib.AnnotationMode.ENABLE_FORMS;
 const pdfViewer = new PDFViewer({
   container,
   viewer: viewerElement,
@@ -78,13 +81,17 @@ const pdfViewer = new PDFViewer({
   findController,
   removePageBorders: true,
   imageResourcesPath: "./web/images/",
-  // 限制高倍缩放下整页位图的尺寸，单个 RGBA 画布约 32 MiB。
-  maxCanvasPixels: 8 * 1024 * 1024,
+  annotationMode,
+  maxCanvasPixels: MAX_CANVAS_PIXELS,
   enableHWA: true,
 });
 
 linkService.setViewer(pdfViewer);
 window.paperReaderPDFViewer = pdfViewer;
+const invalidatePageDetails = installPageDetails(pdfViewer, {
+  finishedState: RenderingStates.FINISHED,
+  annotationMode,
+});
 
 let pdfDocument = null;
 let applyingSwiftScale = false;
@@ -326,6 +333,7 @@ function applyPaperTheme(theme, { rerender = true } = {}) {
   document.documentElement.dataset.paperPolarity = isDark ? "dark" : "light";
 
   if (rerender && pdfDocument) {
+    invalidatePageDetails();
     pdfViewer.refresh();
   }
 }

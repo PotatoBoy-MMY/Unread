@@ -5785,6 +5785,80 @@ extension PaperReaderSmokeTests {
         print("· 沉浸模式定向悬浮滚动条几何、契约与 AppKit 接管冒烟检查通过")
     }
 
+    private static func verifyPDFPageDetails(nodeExecutable: String, module: URL) throws {
+        let script = """
+        import assert from "node:assert/strict";
+        import { pathToFileURL } from "node:url";
+        import { EventEmitter } from "node:events";
+        const { installPageDetails, MAX_CANVAS_PIXELS } = await import(pathToFileURL(process.argv[1]));
+
+        // 手动触发空闲回调，在 PDF.js 完成绘制前模拟下一次滚动。
+        const timers = new Set();
+        globalThis.setTimeout = callback => { timers.add(callback); return callback; };
+        globalThis.clearTimeout = callback => timers.delete(callback);
+        const idle = () => {
+          assert.equal(timers.size, 1);
+          const [callback] = timers;
+          timers.clear();
+          callback();
+        };
+        globalThis.window = Object.assign(new EventTarget(), { devicePixelRatio: 2 });
+        globalThis.document = Object.assign(new EventTarget(), {
+          createElement: () => ({ style: {}, setAttribute() {}, getContext() { return { canvas: this }; }, remove() {} }),
+        });
+        const container = Object.assign(new EventTarget(), {
+          clientWidth: 900, clientHeight: 600, getBoundingClientRect: () => ({ left: 0, top: 0 }),
+        });
+        const eventBus = new EventEmitter();
+        const tasks = [], shown = [];
+        const preview = {
+          width: 2400, height: 3200, isConnected: true, after: canvas => shown.push(canvas),
+          getBoundingClientRect: () => ({ left: -200, top: -150, right: 3400, bottom: 4650, width: 3600, height: 4800 }),
+        };
+        const view = {
+          canvas: preview, renderingState: 3, viewport: { rotation: 90 },
+          pdfPage: { render(options) {
+            const task = { options, cancel() { this.cancelled = true; } };
+            task.promise = new Promise(resolve => { task.finish = resolve; });
+            tasks.push(task);
+            return task;
+          } },
+        };
+        installPageDetails({ container, eventBus, getCachedPageViews: () => [view] }, { finishedState: 3 });
+        eventBus.emit("pagerendered");
+        eventBus.emit("scalechanging");
+        assert.equal(tasks.length, 0);
+        idle();
+        const first = tasks[0];
+        assert.equal(first.options.viewport, view.viewport);
+        assert.deepEqual(first.options.transform, [2, 0, 0, 2, -400, -300]);
+        container.dispatchEvent(new Event("scroll"));
+        assert.ok(first.cancelled);
+        idle();
+        first.finish();
+        await Promise.resolve();
+        assert.equal(shown.length, 0);
+        tasks[1].finish();
+        await Promise.resolve();
+        const [tile] = shown;
+        assert.deepEqual([tile.width, tile.height, tile.style.left, tile.style.top], [1800, 1200, "200px", "150px"]);
+        assert.equal(tile.style.pointerEvents, "none");
+        assert.ok(tile.width * tile.height <= MAX_CANVAS_PIXELS);
+        preview.width = 7200;
+        preview.height = 9600;
+        eventBus.emit("scalechanging");
+        idle();
+        assert.equal(tile.width, 0);
+        assert.equal(tasks.length, 2, "Full resolution pages do not need a second canvas");
+        """
+        let process = Process()
+        process.executableURL = URL(fileURLWithPath: nodeExecutable)
+        process.arguments = ["--input-type=module", "-e", script, module.path]
+        try process.run()
+        process.waitUntilExit()
+        try expect(process.terminationStatus == 0, "PDF.js 可见区域重绘、取消或缩小回退检查失败")
+    }
+
     private static func testDarkPDFColorMappingResourcesAndContrastContract() throws {
         // 1. 验证 PDFJSRuntimeService 初次与增量准备都能完整分发 dark_color_mapper.mjs 与 build/pdf.mjs
         let tempRoot = temporaryDirectory()
@@ -5829,9 +5903,21 @@ extension PaperReaderSmokeTests {
             try expect(pdfJSSource.contains(symbol), "pdf.mjs should reference \(symbol)")
         }
 
-        // 2. 若宿主存在 Node 运行时，直接导入运行期分发的 dark_color_mapper.mjs 验证数值与对比度契约
+        let detailResponse = try runtimeService.resourceResponse(
+            for: URL(string: "\(PDFJSRuntimeService.scheme)://reader/page_details.mjs")!
+        )
+        try expect(detailResponse.mimeType == "application/javascript", "高倍缩放模块应作为 JavaScript 分发")
+        let viewerResponse = try runtimeService.resourceResponse(
+            for: URL(string: "\(PDFJSRuntimeService.scheme)://reader/viewer.js")!
+        )
+        let viewer = String(decoding: viewerResponse.data, as: UTF8.self)
+        try expect(viewer.contains("installPageDetails(pdfViewer"), "阅读器应在缩放后重绘可见区域")
+
+        // 2. 若宿主存在 Node 运行时，直接导入运行期分发的配色和高倍缩放模块。
         let mapperFileURL = tempRoot.appendingPathComponent("dark_color_mapper.mjs")
         try mapperResp.data.write(to: mapperFileURL)
+        let detailFileURL = tempRoot.appendingPathComponent("page_details.mjs")
+        try detailResponse.data.write(to: detailFileURL)
 
         let nodeExecutable: String? = {
             let candidates = ["/opt/homebrew/bin/node", "/usr/local/bin/node"]
@@ -5931,9 +6017,10 @@ extension PaperReaderSmokeTests {
             process.waitUntilExit()
             let errText = String(data: stderrPipe.fileHandleForReading.readDataToEndOfFile(), encoding: .utf8) ?? ""
             try expect(process.terminationStatus == 0, "Node dark color mapper verification failed: \(errText)")
+            try verifyPDFPageDetails(nodeExecutable: nodeExecutable, module: detailFileURL)
         }
 
-        print("· Dark PDF.js OKLab 配色映射资源与对比度契约冒烟检查通过")
+        print("· PDF.js 配色、对比度与高倍缩放资源检查通过")
     }
 
     @MainActor
