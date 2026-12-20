@@ -32,29 +32,59 @@ public struct ContextComposer: Sendable {
             historyTokenLimit: remainingByType[.conversationHistory] ?? budget.tokenLimit(for: .conversationHistory)
         )
 
+        let projectTurn = userMessage.projectTurn != nil
+        func priority(_ source: ContextSource) -> Int {
+            if projectTurn {
+                switch source.type {
+                case .currentSelection: return 99
+                case .projectDescription: return 98
+                case .currentPageNearbyText: return 97
+                default: break
+                }
+            }
+            return source.type.priority
+        }
         let orderedSources = sources
             .filter { !$0.content.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty }
             .sorted { lhs, rhs in
-                if lhs.type.priority == rhs.type.priority {
+                if priority(lhs) == priority(rhs) {
                     return lhs.createdOrder < rhs.createdOrder
                 }
-                return lhs.type.priority > rhs.type.priority
+                return priority(lhs) > priority(rhs)
             }
 
+        var remainingSources = Dictionary(grouping: orderedSources, by: \.type).mapValues(\.count)
+        var evidenceNumber = 0
         for source in orderedSources {
             let sourceInputTokens = source.type == .conversationHistory
                 ? remainingInputTokens
                 : max(0, remainingInputTokens - reservedHistoryTokens)
+            var categoryBudget = remainingByType[source.type] ?? budget.inputTokenBudget
+            if projectTurn, [.currentSelection, .retrievedPaperChunk, .currentPageNearbyText].contains(source.type) {
+                let count = max(1, remainingSources[source.type] ?? 1)
+                categoryBudget = min(categoryBudget, max(minimumTruncatedTokens, min(categoryBudget, sourceInputTokens) / count))
+                remainingSources[source.type] = count - 1
+            }
             let result = composeSource(
                 source,
                 remainingInputTokens: sourceInputTokens,
-                remainingTypeTokens: remainingByType[source.type] ?? budget.inputTokenBudget
+                remainingTypeTokens: categoryBudget
             )
-            entries.append(result.entry)
-
-            guard let renderedSection = result.renderedSection else {
+            guard var renderedSection = result.renderedSection else {
+                entries.append(result.entry)
                 continue
             }
+            var composedEntry = result.entry
+            if projectTurn, source.paperID != nil,
+               [.currentSelection, .retrievedPaperChunk, .currentPageNearbyText, .paperSummary, .projectPaper].contains(source.type) {
+                evidenceNumber += 1
+                let excerpt = composedEntry.decision == .included ? source.content
+                    : source.content.commonPrefix(with: truncatedText(source.content, tokenLimit: min(sourceInputTokens, categoryBudget)))
+                let evidence = ChatEvidence(number: evidenceNumber, excerpt: excerpt)
+                composedEntry.evidence = evidence
+                renderedSection = "\(evidence.marker) \(renderedSection)"
+            }
+            entries.append(composedEntry)
             if source.type == .currentSelection {
                 userContextSections.append(renderedSection)
             } else {

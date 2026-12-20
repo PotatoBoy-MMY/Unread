@@ -50,15 +50,18 @@ public struct ImportPaperUseCase: Sendable {
         }
 
         try Task.checkCancellation()
+        if let targetFolderID {
+            guard let folderRepository, try await folderRepository.find(id: targetFolderID) != nil else {
+                throw AppError.notFound("所选文件夹不存在，请重新选择。")
+            }
+        }
         let sourceChecksum = try? fileStorageService.computeSHA256(for: sourceURL)
         try Task.checkCancellation()
         if !allowDuplicate,
            let sourceChecksum,
            let existingAttachment = try await attachmentRepository.findPrimaryAttachment(checksum: sourceChecksum),
            let existingPaper = try await paperRepository.find(id: existingAttachment.paperID) {
-            if let targetFolderID,
-               let folderRepository,
-               try await folderRepository.find(id: targetFolderID) != nil {
+            if let targetFolderID, let folderRepository {
                 let allFolders = try await folderRepository.list()
                 let targetSubtree = FolderHierarchy.subtreeIDs(rootID: targetFolderID, in: allFolders)
                 var alreadyInSubtree = false
@@ -70,6 +73,7 @@ public struct ImportPaperUseCase: Sendable {
                     }
                 }
                 if !alreadyInSubtree {
+                    try Task.checkCancellation()
                     try await folderRepository.addPaper(folderID: targetFolderID, paperID: existingPaper.id)
                     return existingPaper
                 }
@@ -139,17 +143,18 @@ public struct ImportPaperUseCase: Sendable {
         )
 
         do {
+            try Task.checkCancellation()
             try await paperRepository.insert(paper)
             do {
                 try await attachmentRepository.insert(attachment)
-                if let targetFolderID,
-                   let folderRepository,
-                   try await folderRepository.find(id: targetFolderID) != nil {
+                if let targetFolderID, let folderRepository {
+                    guard try await folderRepository.find(id: targetFolderID) != nil else {
+                        throw AppError.notFound("所选文件夹不存在，请重新选择。")
+                    }
                     try await folderRepository.addPaper(folderID: targetFolderID, paperID: paper.id)
                 }
             } catch {
                 try? await paperRepository.delete(id: paperID)
-                try? fileStorageService.delete(relativePath: storedFile.relativePath)
                 throw error
             }
         } catch {

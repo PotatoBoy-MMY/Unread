@@ -297,43 +297,51 @@ struct AgentSettingsView: View {
         }
     }
 
+    private func mcpHeader(_ title: String, tokens: ThemeTokens) -> some View {
+        PaperSectionHeader(
+            tokens: tokens,
+            title: title,
+            countText: "\(viewModel.mcpServers.count) 个",
+            systemImage: "puzzlepiece.extension"
+        ) {
+            HStack(spacing: PaperSpacing.sm) {
+                Button {
+                    mcpImportJSONText = ""
+                    mcpImportError = nil
+                    isShowingMCPImportSheet = true
+                } label: {
+                    Label("JSON 导入", systemImage: "curlybraces")
+                }
+                .buttonStyle(PaperGlassButtonStyle(.secondary, compact: true))
+
+                Button {
+                    Task {
+                        await viewModel.triggerReload()
+                    }
+                } label: {
+                    Label("重载连接", systemImage: "arrow.clockwise")
+                }
+                .buttonStyle(PaperGlassButtonStyle(.secondary, compact: true))
+
+                Button {
+                    prepareNewMCPForm()
+                    isShowingMCPSheet = true
+                } label: {
+                    Label("添加服务", systemImage: "plus")
+                }
+                .buttonStyle(PaperGlassButtonStyle(.secondary, compact: true))
+            }
+        }
+        .lineLimit(1)
+    }
+
     // --- MCP Section ---
     private func mcpSection(tokens: ThemeTokens) -> some View {
         PaperCard(tokens: tokens, padding: PaperSpacing.lg) {
             VStack(alignment: .leading, spacing: PaperSpacing.md) {
-                PaperSectionHeader(
-                    tokens: tokens,
-                    title: "Model Context Protocol (MCP) 服务",
-                    countText: "\(viewModel.mcpServers.count) 个",
-                    systemImage: "puzzlepiece.extension"
-                ) {
-                    HStack(spacing: PaperSpacing.sm) {
-                        Button {
-                            mcpImportJSONText = ""
-                            mcpImportError = nil
-                            isShowingMCPImportSheet = true
-                        } label: {
-                            Label("JSON 导入", systemImage: "curlybraces")
-                        }
-                        .buttonStyle(PaperGlassButtonStyle(.secondary, compact: true))
-
-                        Button {
-                            Task {
-                                await viewModel.triggerReload()
-                            }
-                        } label: {
-                            Label("重载连接", systemImage: "arrow.clockwise")
-                        }
-                        .buttonStyle(PaperGlassButtonStyle(.secondary, compact: true))
-
-                        Button {
-                            prepareNewMCPForm()
-                            isShowingMCPSheet = true
-                        } label: {
-                            Label("添加服务", systemImage: "plus")
-                        }
-                        .buttonStyle(PaperGlassButtonStyle(.secondary, compact: true))
-                    }
+                ViewThatFits(in: .horizontal) {
+                    mcpHeader("Model Context Protocol (MCP) 服务", tokens: tokens)
+                    mcpHeader("MCP 服务", tokens: tokens)
                 }
 
                 PaperDivider(tokens: tokens, strength: .subtle)

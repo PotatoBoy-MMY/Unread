@@ -39,19 +39,28 @@ public struct LoadPaperForReadingUseCase: Sendable {
     private let readerStateRepository: ReaderStateRepository
     private let fileStorageService: FileStorageService
     private let sourceTextExtractionService: TextExtractionService?
+    private let excerptLocator: PDFExcerptLocating?
 
     public init(
         paperRepository: PaperRepository,
         attachmentRepository: AttachmentRepository,
         readerStateRepository: ReaderStateRepository,
         fileStorageService: FileStorageService,
-        sourceTextExtractionService: TextExtractionService? = nil
+        sourceTextExtractionService: TextExtractionService? = nil,
+        excerptLocator: PDFExcerptLocating? = nil
     ) {
         self.paperRepository = paperRepository
         self.attachmentRepository = attachmentRepository
         self.readerStateRepository = readerStateRepository
         self.fileStorageService = fileStorageService
         self.sourceTextExtractionService = sourceTextExtractionService
+        self.excerptLocator = excerptLocator
+    }
+
+    func excerptRectangles(for file: Attachment, pageIndex: Int, excerpt: String) async throws -> [NormalizedPDFRect] {
+        guard let excerptLocator, file.previewKind == .pdf, pageIndex >= 0, !excerpt.isEmpty else { return [] }
+        let url = try fileStorageService.resolve(relativePath: file.relativePath)
+        return try await excerptLocator.rectangles(in: url, pageIndex: pageIndex, excerpt: excerpt)
     }
 
     public func previewText(for attachment: Attachment) async throws -> String {

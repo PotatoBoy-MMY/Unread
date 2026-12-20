@@ -33,19 +33,22 @@ public struct ChatMessageAttachment: Identifiable, Codable, Equatable, Sendable 
     public let relativePath: String
     public let mimeType: String
     public let sourceLabel: String?
+    public let sourceLocation: ProjectReadingLocation?
 
     public init(
         id: String = UUID().uuidString,
         kind: Kind = .image,
         relativePath: String,
         mimeType: String,
-        sourceLabel: String? = nil
+        sourceLabel: String? = nil,
+        sourceLocation: ProjectReadingLocation? = nil
     ) {
         self.id = id
         self.kind = kind
         self.relativePath = relativePath
         self.mimeType = mimeType
         self.sourceLabel = sourceLabel
+        self.sourceLocation = sourceLocation
     }
 }
 
@@ -99,6 +102,7 @@ public struct ChatMessage: Identifiable, Equatable, Sendable {
     public var attachments: [ChatMessageAttachment]
     public var tokenUsage: TokenUsage?
     public var contextTrace: ChatContextTrace?
+    public var projectTurn: ProjectTurnContext?
     public var createdAt: Date
 
     public init(
@@ -111,6 +115,7 @@ public struct ChatMessage: Identifiable, Equatable, Sendable {
         attachments: [ChatMessageAttachment] = [],
         tokenUsage: TokenUsage? = nil,
         contextTrace: ChatContextTrace? = nil,
+        projectTurn: ProjectTurnContext? = nil,
         createdAt: Date
     ) {
         self.id = id
@@ -122,6 +127,7 @@ public struct ChatMessage: Identifiable, Equatable, Sendable {
         self.attachments = attachments
         self.tokenUsage = tokenUsage
         self.contextTrace = contextTrace
+        self.projectTurn = projectTurn
         self.createdAt = createdAt
     }
 }

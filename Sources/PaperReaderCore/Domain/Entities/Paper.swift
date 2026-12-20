@@ -45,6 +45,8 @@ public struct Paper: Identifiable, Equatable, Sendable {
     public var mainAttachmentID: String?
     public var readingStatus: PaperReadingStatus
     public var lastOpenedAt: Date?
+    /// 跨附件累计的有效阅读秒数，独立于题录和手动阅读状态。
+    public let readingTime: TimeInterval
     public var createdAt: Date
     public var updatedAt: Date
 
@@ -60,6 +62,7 @@ public struct Paper: Identifiable, Equatable, Sendable {
         mainAttachmentID: String?,
         readingStatus: PaperReadingStatus = .unread,
         lastOpenedAt: Date? = nil,
+        readingTime: TimeInterval = 0,
         createdAt: Date,
         updatedAt: Date
     ) {
@@ -74,6 +77,7 @@ public struct Paper: Identifiable, Equatable, Sendable {
         self.mainAttachmentID = mainAttachmentID
         self.readingStatus = readingStatus
         self.lastOpenedAt = lastOpenedAt
+        self.readingTime = readingTime
         self.createdAt = createdAt
         self.updatedAt = updatedAt
     }

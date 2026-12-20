@@ -92,6 +92,10 @@ p {
   line-height: 1.45;
 }
 
+#paper-preview[hidden] {
+  display: none;
+}
+
 #paper-preview {
   display: grid;
   gap: 5px;

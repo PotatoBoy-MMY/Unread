@@ -20,16 +20,25 @@ public final class LibraryViewModel: ObservableObject {
     public var fullTextSnippetsByPaperID: [String: String] { searchMatches.mapValues(\.snippet) }
     @Published public var filterCriteria = LibraryFilterCriteria()
     @Published public private(set) var isLoading = false
+    @Published private(set) var listLoadFailed = false
     @Published public var isImportingIdentifier = false
     @Published private(set) var importProgress: String?
-    @Published public private(set) var isEnrichingPaperID: String?
+    @Published private(set) var enrichingPaperIDs: Set<String> = []
+    public var isEnrichingPaperID: String? { enrichingPaperIDs.first }
     @Published public var editingMetadataItem: PaperLibraryItem?
     @Published public private(set) var availableProjects: [ResearchProject] = []
     @Published public private(set) var selectedPaperProjects: [ResearchProject] = []
     @Published public var statusNoticeMessage: String?
     @Published public var errorMessage: String?
     @Published public var selectedFolderID: String? = nil
-    @Published public var selectedPaperID: String?
+    @Published public var selectedPaperID: String? {
+        didSet {
+            if oldValue != selectedPaperID {
+                selectedPaperProjectsToken = UUID()
+                selectedPaperProjects = []
+            }
+        }
+    }
 
     private let listPapersUseCase: ListPapersUseCase
     private let listPaperItemsUseCase: ListPaperItemsUseCase
@@ -51,6 +60,9 @@ public final class LibraryViewModel: ObservableObject {
     private let resolveReaderProjectContextUseCase: ResolveReaderProjectContextUseCase?
     private var filterTask: Task<Void, Never>?
     private var refreshRequestToken = UUID()
+    private var filterRequestToken = UUID()
+    private var loadingCount = 0
+    private var noticeTask: Task<Void, Never>?
     private var selectedPaperProjectsToken = UUID()
     private var readingStatusUpdateTokens: [String: UUID] = [:]
 
@@ -114,6 +126,24 @@ public final class LibraryViewModel: ObservableObject {
         return items.first { $0.paper.id == selectedPaperID }
     }
 
+    var showsTagFilter: Bool { filterCriteria.selectedTag != nil || !availableTags.isEmpty }
+
+    func clearFilters() {
+        filterCriteria = LibraryFilterCriteria(
+            includeFullTextSearch: filterCriteria.includeFullTextSearch, sortOrder: filterCriteria.sortOrder
+        )
+    }
+
+    private func beginLoading() {
+        loadingCount += 1
+        isLoading = true
+    }
+
+    private func endLoading() {
+        loadingCount -= 1
+        isLoading = loadingCount > 0
+    }
+
     func selectPaper(_ paperID: String?) {
         selectedPaperID = paperID
     }
@@ -133,8 +163,8 @@ public final class LibraryViewModel: ObservableObject {
     }
 
     func load() async {
-        isLoading = true
-        defer { isLoading = false }
+        beginLoading()
+        defer { endLoading() }
 
         do {
             try await refreshItems()
@@ -147,13 +177,16 @@ public final class LibraryViewModel: ObservableObject {
         }
     }
 
-    public func importPDF(from url: URL, targetFolderID: String? = nil) async {
-        let destinationFolderID = targetFolderID ?? selectedFolderID
-        isLoading = true
-        defer { isLoading = false }
+    public func importPDF(from url: URL) async {
+        await importPDF(from: url, targetFolderID: selectedFolderID)
+    }
+
+    public func importPDF(from url: URL, targetFolderID: String?) async {
+        beginLoading()
+        defer { endLoading() }
 
         do {
-            let paper = try await importPaperUseCase.execute(sourceURL: url, targetFolderID: destinationFolderID)
+            let paper = try await importPaperUseCase.execute(sourceURL: url, targetFolderID: targetFolderID)
             try await refreshItems(preferredSelectionID: paper.id)
         } catch {
             errorMessage = error.localizedDescription
@@ -162,14 +195,18 @@ public final class LibraryViewModel: ObservableObject {
 
     /// 批量导入 PDF。逐个导入，全部完成后统一刷新列表；
     /// 若有文件失败，把失败文件名汇总成一条中文提示写入 errorMessage。
-    public func importPDFs(from urls: [URL], targetFolderID: String? = nil) async {
+    public func importPDFs(from urls: [URL]) async {
+        await importPDFs(from: urls, targetFolderID: selectedFolderID)
+    }
+
+    /// 显式传入 nil 代表用户拖到了「全部论文」，与“没有指定目标”区分开。
+    public func importPDFs(from urls: [URL], targetFolderID: String?) async {
         guard !urls.isEmpty else {
             return
         }
 
-        let destinationFolderID = targetFolderID ?? selectedFolderID
-        isLoading = true
-        defer { isLoading = false }
+        beginLoading()
+        defer { endLoading() }
 
         var failures: [(fileName: String, message: String)] = []
         var lastImportedPaperID: String?
@@ -178,8 +215,10 @@ public final class LibraryViewModel: ObservableObject {
             guard !Task.isCancelled else { break }
             importProgress = "导入中 \(index + 1)/\(urls.count)"
             do {
-                let paper = try await importPaperUseCase.execute(sourceURL: url, targetFolderID: destinationFolderID)
+                let paper = try await importPaperUseCase.execute(sourceURL: url, targetFolderID: targetFolderID)
                 lastImportedPaperID = paper.id
+            } catch is CancellationError {
+                break
             } catch {
                 failures.append((url.lastPathComponent, error.localizedDescription))
             }
@@ -187,11 +226,14 @@ public final class LibraryViewModel: ObservableObject {
 
         do {
             try await refreshItems(preferredSelectionID: lastImportedPaperID)
+        } catch is CancellationError {
+            return
         } catch {
             errorMessage = error.localizedDescription
             return
         }
 
+        guard !Task.isCancelled else { return }
         if failures.count == 1, let single = failures.first {
             errorMessage = single.message
         } else if !failures.isEmpty {
@@ -202,21 +244,32 @@ public final class LibraryViewModel: ObservableObject {
         }
     }
 
-    public func importFromIdentifier(_ identifier: String, targetFolderID: String? = nil) async -> Bool {
-        guard let importPaperFromIdentifierUseCase else { return false }
-        let destinationFolderID = targetFolderID ?? selectedFolderID
+    public func importFromIdentifier(_ identifier: String) async -> Bool {
+        await importFromIdentifier(identifier, targetFolderID: selectedFolderID)
+    }
+
+    public func importFromIdentifier(_ identifier: String, targetFolderID: String?) async -> Bool {
+        guard !isImportingIdentifier, let importPaperFromIdentifierUseCase else { return false }
         isImportingIdentifier = true
         defer { isImportingIdentifier = false }
 
         do {
             let paper = try await importPaperFromIdentifierUseCase.execute(
                 input: identifier,
-                targetFolderID: destinationFolderID
+                targetFolderID: targetFolderID
             )
+            if Task.isCancelled {
+                // 已完成入库的文件仍需刷新，不让迟到的回调关闭下一张导入表单。
+                Task { [weak self] in await self?.load() }
+                return true
+            }
             try await refreshItems(preferredSelectionID: paper.id)
             showStatusNotice("已导入「\(paper.title)」")
             return true
+        } catch is CancellationError {
+            return false
         } catch {
+            guard !Task.isCancelled else { return false }
             errorMessage = error.localizedDescription
             return false
         }
@@ -245,8 +298,8 @@ public final class LibraryViewModel: ObservableObject {
             return
         }
 
-        isLoading = true
-        defer { isLoading = false }
+        beginLoading()
+        defer { endLoading() }
 
         var failures: [String] = []
         var imported = 0
@@ -295,10 +348,12 @@ public final class LibraryViewModel: ObservableObject {
     func deletePaper(_ paperID: String) async -> Bool {
         filterTask?.cancel()
         filterTask = nil
-        let wasSelected = selectedPaperID == paperID
-        let deletedIndex = items.firstIndex { $0.paper.id == paperID }
         do {
             try await deletePaperUseCase.execute(paperID: paperID)
+            let wasSelected = selectedPaperID == paperID
+            let deletedIndex = items.firstIndex { $0.paper.id == paperID }
+            filterRequestToken = UUID()
+            searchMatches.removeValue(forKey: paperID)
             allItems.removeAll { $0.paper.id == paperID }
             items.removeAll { $0.paper.id == paperID }
             papers.removeAll { $0.id == paperID }
@@ -311,6 +366,7 @@ public final class LibraryViewModel: ObservableObject {
                 in: items,
                 preferredID: fallbackID
             )
+            scheduleFilterRefresh()
             NotificationCenter.default.post(name: .paperReaderProjectsDidChange, object: nil)
             await refreshProjects()
             await refreshSelectedPaperProjects()
@@ -395,10 +451,14 @@ public final class LibraryViewModel: ObservableObject {
         }
     }
 
+    func previewMetadata(_ draft: Paper, query: String?) async throws -> Paper {
+        guard let enrichPaperMetadataUseCase else { throw AppError.validation("题录补全服务不可用。") }
+        return try await enrichPaperMetadataUseCase.preview(draft: draft, queryOverride: query)
+    }
+
     func enrichMetadata(paperID: String, queryOverride: String? = nil) async -> Paper? {
-        guard let enrichPaperMetadataUseCase else { return nil }
-        isEnrichingPaperID = paperID
-        defer { isEnrichingPaperID = nil }
+        guard let enrichPaperMetadataUseCase, enrichingPaperIDs.insert(paperID).inserted else { return nil }
+        defer { enrichingPaperIDs.remove(paperID) }
         do {
             let result = try await enrichPaperMetadataUseCase.execute(
                 paperID: paperID,
@@ -459,11 +519,12 @@ public final class LibraryViewModel: ObservableObject {
     }
 
     func submittedSearchItem() async -> PaperLibraryItem? {
+        guard !listLoadFailed else { return nil }
         let criteria = filterCriteria
         let token = refreshRequestToken
         filterTask?.cancel()
         do {
-            try await applyFilters()
+            guard try await applyFilters() else { return nil }
             guard criteria == filterCriteria, token == refreshRequestToken else { return nil }
             return selectedItem
         } catch is CancellationError {
@@ -474,18 +535,22 @@ public final class LibraryViewModel: ObservableObject {
         }
     }
 
-    private func applyFilters(preferredSelectionID: String? = nil) async throws {
+    @discardableResult
+    private func applyFilters(preferredSelectionID: String? = nil) async throws -> Bool {
         let token = refreshRequestToken
+        let request = UUID()
+        filterRequestToken = request
         let criteria = filterCriteria
         let source = allItems
         let result = try await searchLibraryUseCase?.execute(items: source, criteria: criteria)
             ?? LibrarySearchResult(items: source)
         try Task.checkCancellation()
-        guard token == refreshRequestToken, criteria == filterCriteria else { return }
+        guard request == filterRequestToken, token == refreshRequestToken, criteria == filterCriteria else { return false }
         items = result.items
         papers = items.map(\.paper)
         searchMatches = result.matches
         selectedPaperID = Self.resolveSelection(currentID: selectedPaperID, in: items, preferredID: preferredSelectionID)
+        return true
     }
 
     @discardableResult
@@ -514,17 +579,24 @@ public final class LibraryViewModel: ObservableObject {
     }
 
     public func selectFolder(_ folderID: String?) async {
+        guard !Task.isCancelled else { return }
         filterTask?.cancel()
         filterTask = nil
-        selectedFolderID = folderID
-        isLoading = true
-        defer {
-            if selectedFolderID == folderID {
-                isLoading = false
-            }
+        let previousSelection = selectedPaperID
+        if selectedFolderID != folderID {
+            selectedFolderID = folderID
+            selectedPaperID = nil
+            searchMatches = [:]
+            items = []
+            allItems = []
+            papers = []
         }
+        beginLoading()
+        defer { endLoading() }
         do {
-            try await refreshItems()
+            try await refreshItems(preferredSelectionID: previousSelection)
+        } catch is CancellationError {
+            return
         } catch {
             if selectedFolderID == folderID {
                 errorMessage = error.localizedDescription
@@ -574,11 +646,22 @@ public final class LibraryViewModel: ObservableObject {
         let token = UUID()
         refreshRequestToken = token
         let targetFolderID = selectedFolderID
-        let loadedItems = try await listPapersInFolderUseCase.execute(folderID: targetFolderID)
+        let loadedItems: [PaperLibraryItem]
+        do {
+            loadedItems = try await listPapersInFolderUseCase.execute(folderID: targetFolderID)
+        } catch is CancellationError {
+            throw CancellationError()
+        } catch {
+            guard !Task.isCancelled, refreshRequestToken == token, selectedFolderID == targetFolderID else { return }
+            listLoadFailed = allItems.isEmpty
+            throw error
+        }
+        try Task.checkCancellation()
         guard refreshRequestToken == token, selectedFolderID == targetFolderID else { return }
         // 文件夹加载期间也可能继续输入，丢弃基于旧列表排队的过滤任务。
         filterTask?.cancel()
         refreshRequestToken = UUID()
+        listLoadFailed = false
         allItems = loadedItems
         try await applyFilters(preferredSelectionID: preferredSelectionID)
     }
@@ -601,7 +684,7 @@ public final class LibraryViewModel: ObservableObject {
             paperID: paperID,
             requestedProjectID: nil
         )) ?? []
-        guard selectedPaperProjectsToken == token else {
+        guard selectedPaperProjectsToken == token, selectedPaperID == paperID else {
             return
         }
         selectedPaperProjects = loaded
@@ -633,10 +716,11 @@ public final class LibraryViewModel: ObservableObject {
     }
 
     func showStatusNotice(_ text: String) {
+        noticeTask?.cancel()
         statusNoticeMessage = text
-        Task { @MainActor [weak self] in
+        noticeTask = Task { @MainActor [weak self] in
             try? await Task.sleep(nanoseconds: 2_500_000_000)
-            if self?.statusNoticeMessage == text {
+            if !Task.isCancelled, self?.statusNoticeMessage == text {
                 self?.statusNoticeMessage = nil
             }
         }

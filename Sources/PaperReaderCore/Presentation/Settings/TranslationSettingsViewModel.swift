@@ -14,32 +14,138 @@ import Foundation
 
 @MainActor
 final class TranslationSettingsViewModel: ObservableObject {
-    @Published var serviceKind: TranslationServiceKind = .google
-    @Published var targetLanguage = "zh-Hans"
+    @Published var serviceKind: TranslationServiceKind = .google {
+        didSet { if oldValue != serviceKind { invalidateModelSource() } }
+    }
+    @Published var targetLanguage = "zh-Hans" {
+        didSet { if oldValue != targetLanguage { clearConnectionTestMessage() } }
+    }
 
     // MARK: 微软翻译可选 Azure 配置
-    @Published var microsoftEndpointURL = ""
-    @Published var microsoftRegion = ""
-    @Published var microsoftAPIKey = ""
-    @Published private(set) var hasStoredMicrosoftAPIKey = false
+    @Published var microsoftEndpointURL = "" {
+        didSet {
+            guard !ServiceEndpoint.matches(oldValue, microsoftEndpointURL, fallback: TranslationSettings.defaultMicrosoftEndpointURL) else { return }
+            microsoftAPIKey = ""
+            pendingClearMicrosoftAPIKey = false
+            clearConnectionTestMessage()
+        }
+    }
+    @Published var microsoftRegion = "" {
+        didSet { if oldValue != microsoftRegion { clearConnectionTestMessage() } }
+    }
+    @Published var microsoftAPIKey = "" {
+        didSet {
+            if !microsoftAPIKey.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty { pendingClearMicrosoftAPIKey = false }
+            if oldValue != microsoftAPIKey { clearConnectionTestMessage() }
+        }
+    }
+    @Published private var microsoftKeyExists = false
+    var hasStoredMicrosoftAPIKey: Bool {
+        microsoftKeyExists && !pendingClearMicrosoftAPIKey && ServiceEndpoint.matches(
+            microsoftEndpointURL, savedSettings?.microsoftEndpointURL, fallback: TranslationSettings.defaultMicrosoftEndpointURL
+        )
+    }
     @Published private(set) var pendingClearMicrosoftAPIKey = false
 
     // MARK: LLM 翻译配置（全文翻译与划词翻译共用）
-    @Published var llmProviderKind: LLMProviderKind = .openAI
-    @Published var llmAPIProtocol: LLMAPIProtocol = .providerDefault
-    @Published var llmBaseURL = ""
-    @Published var llmModelName = ""
-    @Published var llmAPIKey = ""
+    @Published var llmProviderKind: LLMProviderKind = .openAI {
+        didSet {
+            guard llmProviderKind != oldValue else { return }
+            llmAPIKey = ""
+            invalidateModelSource()
+        }
+    }
+    @Published var llmAPIProtocol: LLMAPIProtocol = .providerDefault {
+        didSet {
+            guard oldValue != llmAPIProtocol else { return }
+            importFeedback = nil
+            clearConnectionTestMessage()
+        }
+    }
+    @Published var llmBaseURL = "" {
+        didSet {
+            guard !ServiceEndpoint.matches(oldValue, llmBaseURL, fallback: llmProviderKind.defaultBaseURL) else { return }
+            llmAPIKey = ""
+            invalidateModelSource()
+        }
+    }
+    @Published var llmModelName = "" {
+        didSet {
+            guard oldValue != llmModelName else { return }
+            importFeedback = nil
+            catalog.clearFeedback()
+            clearConnectionTestMessage()
+        }
+    }
+    @Published var llmAPIKey = "" {
+        didSet { if oldValue != llmAPIKey { invalidateModelSource() } }
+    }
     @Published var llmTemperature: Double = 0.2
     @Published var glossary: [TranslationGlossaryEntry] = []
     @Published var enableOCRFallback = true
-    @Published var newGlossarySource = ""
-    @Published var newGlossaryTarget = ""
-    @Published private(set) var hasStoredAPIKey = false
+    @Published var newGlossarySource = "" {
+        didSet { if glossaryError != nil { glossaryError = nil } }
+    }
+    @Published var newGlossaryTarget = "" {
+        didSet { if glossaryError != nil { glossaryError = nil } }
+    }
+    @Published private(set) var savedSettings: TranslationSettings?
+    @Published private(set) var fallbackProfile: ModelProfile?
+    @Published private(set) var importFeedback: SettingsFeedback?
+    @Published private(set) var loadError: String?
+    @Published private(set) var glossaryError: String?
+    let catalog = SettingsModelCatalog()
+
+    var usesChatModel: Bool {
+        llmModelName.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+    }
+
+    var apiKeyPlaceholder: String {
+        if hasStoredAPIKey { return "留空沿用已有密钥" }
+        let base = llmBaseURL.trimmingCharacters(in: .whitespacesAndNewlines)
+        if llmProviderKind == .localOpenAI || LLMProviderKind.isLocalHostURL(base) { return "本地可留空" }
+        return usesChatModel && fallbackProfile != nil ? "专用翻译模型密钥" : "请输入 API 密钥"
+    }
+
+    var azureSummary: String {
+        if pendingClearMicrosoftAPIKey { return "保存后清除密钥" }
+        if !microsoftAPIKey.isEmpty { return "已填写密钥" }
+        return hasStoredMicrosoftAPIKey ? "密钥已保存" : "免密钥"
+    }
+
+    var isUpdatingGlossary: Bool {
+        let source = newGlossarySource.trimmingCharacters(in: .whitespacesAndNewlines)
+        return !source.isEmpty && glossary.contains { $0.sourceTerm.caseInsensitiveCompare(source) == .orderedSame }
+    }
+
+    var hasPendingGlossaryEntry: Bool {
+        !newGlossarySource.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+            || !newGlossaryTarget.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+    }
+
+    var hasUnsavedChanges: Bool {
+        guard let saved = savedSettings else { return false }
+        return serviceKind != saved.serviceKind || targetLanguage != saved.targetLanguage
+            || microsoftEndpointURL != (saved.microsoftEndpointURL ?? "") || microsoftRegion != (saved.microsoftRegion ?? "")
+            || !microsoftAPIKey.isEmpty || pendingClearMicrosoftAPIKey
+            || llmProviderKind != saved.llmProviderKind || llmAPIProtocol != saved.llmAPIProtocol
+            || llmBaseURL != (saved.llmBaseURL ?? "") || llmModelName != saved.llmModelName
+            || !llmAPIKey.isEmpty || llmTemperature != (saved.llmTemperature ?? 0.2)
+            || glossary != saved.glossary || enableOCRFallback != saved.enableOCRFallback
+    }
+
+    @Published private var llmKeyExists = false
+    var hasStoredAPIKey: Bool {
+        llmKeyExists && savedSettings?.matchesLLMEndpoint(provider: llmProviderKind, address: llmBaseURL) == true
+    }
+    private var testToken = UUID()
+    @Published private(set) var isSaving = false
     @Published private(set) var modelProfileCandidates: [ModelProfile] = []
     @Published private(set) var isLoading = false
+    @Published private(set) var profilesError: String?
     @Published private(set) var isTestingConnection = false
-    @Published private(set) var connectionTestMessage: String?
+    @Published private(set) var connectionFeedback: SettingsFeedback?
+    var connectionTestMessage: String? { connectionFeedback?.text }
     @Published private(set) var statusMessage: String?
     @Published var errorMessage: String?
 
@@ -57,6 +163,9 @@ final class TranslationSettingsViewModel: ObservableObject {
     private let prepareEngineUseCase: PreparePDFTranslationEngineUseCase
     private let importLLMConfigUseCase: ImportTranslationLLMConfigUseCase
     private let testModelConnectionUseCase: TestModelConnectionUseCase?
+    private let listRemoteModelsUseCase: ListRemoteModelsUseCase?
+    private let loadModelProfilesUseCase: LoadModelProfilesUseCase?
+    private let loadChatPreferencesUseCase: LoadChatPreferencesUseCase?
     private let testMicrosoftTranslationUseCase: TestMicrosoftTranslationUseCase?
     private let testGoogleTranslationUseCase: TestGoogleTranslationUseCase?
     private let translateSelectionUseCase: TranslateSelectionUseCase?
@@ -75,7 +184,10 @@ final class TranslationSettingsViewModel: ObservableObject {
         testMicrosoftTranslationUseCase: TestMicrosoftTranslationUseCase? = nil,
         translateSelectionUseCase: TranslateSelectionUseCase? = nil,
         testGoogleTranslationUseCase: TestGoogleTranslationUseCase? = nil,
-        engineManager: PDFTranslationEngineManager? = nil
+        engineManager: PDFTranslationEngineManager? = nil,
+        listRemoteModelsUseCase: ListRemoteModelsUseCase? = nil,
+        loadModelProfilesUseCase: LoadModelProfilesUseCase? = nil,
+        loadChatPreferencesUseCase: LoadChatPreferencesUseCase? = nil
     ) {
         self.loadTranslationSettingsUseCase = loadTranslationSettingsUseCase
         self.saveTranslationSettingsUseCase = saveTranslationSettingsUseCase
@@ -87,6 +199,9 @@ final class TranslationSettingsViewModel: ObservableObject {
         self.translateSelectionUseCase = translateSelectionUseCase
         self.testGoogleTranslationUseCase = testGoogleTranslationUseCase
         self.engineManager = engineManager
+        self.listRemoteModelsUseCase = listRemoteModelsUseCase
+        self.loadModelProfilesUseCase = loadModelProfilesUseCase
+        self.loadChatPreferencesUseCase = loadChatPreferencesUseCase
 
         if let engineManager {
             self.engineStatus = engineManager.status
@@ -117,13 +232,7 @@ final class TranslationSettingsViewModel: ObservableObject {
             .store(in: &cancellables)
         manager.$lastErrorMessage
             .dropFirst()
-            .sink { [weak self] message in
-                guard let self else { return }
-                self.engineLastErrorMessage = message
-                if let message, !manager.isAutomaticPreparation {
-                    self.errorMessage = message
-                }
-            }
+            .sink { [weak self] in self?.engineLastErrorMessage = $0 }
             .store(in: &cancellables)
     }
 
@@ -132,67 +241,89 @@ final class TranslationSettingsViewModel: ObservableObject {
     }
 
     func load() async {
+        guard !isLoading else { return }
         isLoading = true
+        loadError = nil
         defer { isLoading = false }
-
         do {
             let settings = try await loadTranslationSettingsUseCase.execute()
-            serviceKind = settings.serviceKind
-            targetLanguage = settings.targetLanguage
-            microsoftEndpointURL = settings.microsoftEndpointURL ?? ""
-            microsoftRegion = settings.microsoftRegion ?? ""
-            microsoftAPIKey = ""
-            hasStoredMicrosoftAPIKey = loadTranslationSettingsUseCase.microsoftAPIKeyExists(for: settings)
-            pendingClearMicrosoftAPIKey = false
-            llmProviderKind = settings.llmProviderKind
-            llmAPIProtocol = settings.llmAPIProtocol
-            llmBaseURL = settings.llmBaseURL ?? ""
-            llmModelName = settings.llmModelName
-            llmTemperature = settings.llmTemperature ?? 0.2
-            glossary = settings.glossary
-            enableOCRFallback = settings.enableOCRFallback
-            hasStoredAPIKey = loadTranslationSettingsUseCase.llmAPIKeyExists(for: settings)
+            try Task.checkCancellation()
+            apply(settings)
         } catch {
-            errorMessage = error.localizedDescription
+            guard !Task.isCancelled else { return }
+            loadError = error.localizedDescription
+            return
         }
 
+        await loadModelProfileCandidates()
+        guard !Task.isCancelled else { return }
+        isLoading = false
         if let engineManager {
             await engineManager.refreshStatus()
             engineStatus = engineManager.status
         } else {
             engineStatus = await loadEngineStatusUseCase.execute()
         }
-        await loadModelProfileCandidates()
     }
 
-    private func loadModelProfileCandidates() async {
+    func loadModelProfileCandidates() async {
         do {
-            modelProfileCandidates = try await importLLMConfigUseCase.candidates()
+            let candidates = try await importLLMConfigUseCase.candidates()
+            let fallback = try await loadModelProfilesUseCase?.translationFallback(preferences: loadChatPreferencesUseCase)
+            try Task.checkCancellation()
+            profilesError = nil
+            modelProfileCandidates = candidates
+            if usesChatModel, fallbackProfile != fallback { clearConnectionTestMessage() }
+            fallbackProfile = fallback
         } catch {
+            guard !Task.isCancelled else { return }
             modelProfileCandidates = []
+            fallbackProfile = nil
+            profilesError = error.localizedDescription
         }
     }
 
-    /// 用「本地 API 与模型」里已配置的档案填充翻译配置，并把密钥复制到翻译账号。
+    /// 导入会立即写入服务、目标语言和模型，其余本地编辑必须继续保留并显示为未保存。
     func applyModelProfile(_ profile: ModelProfile) async {
+        guard !isSaving, !isLoading else { return }
+        isSaving = true
+        defer { isSaving = false }
+        invalidateModelSource()
+        errorMessage = nil
         do {
             let settings = try await importLLMConfigUseCase.execute(
                 profileID: profile.id,
                 serviceKind: .llm,
                 targetLanguage: targetLanguage
             )
-            serviceKind = settings.serviceKind
-            llmProviderKind = settings.llmProviderKind
-            llmAPIProtocol = settings.llmAPIProtocol
-            llmBaseURL = settings.llmBaseURL ?? ""
-            llmModelName = settings.llmModelName
-            llmTemperature = settings.llmTemperature ?? 0.2
-            llmAPIKey = ""
-            hasStoredAPIKey = loadTranslationSettingsUseCase.llmAPIKeyExists(for: settings)
-            statusMessage = "已从「\(profile.effectiveDisplayName)」导入翻译配置。"
+            apply(settings, modelOnly: true)
+            importFeedback = .success("已应用 \(settings.llmModelName)")
+            statusMessage = "已应用翻译模型"
         } catch {
-            errorMessage = error.localizedDescription
+            importFeedback = .failure(error.localizedDescription)
         }
+    }
+
+    private func apply(_ settings: TranslationSettings, modelOnly: Bool = false) {
+        serviceKind = settings.serviceKind
+        targetLanguage = settings.targetLanguage
+        if !modelOnly {
+            microsoftEndpointURL = settings.microsoftEndpointURL ?? ""
+            microsoftRegion = settings.microsoftRegion ?? ""
+            microsoftAPIKey = ""
+            microsoftKeyExists = loadTranslationSettingsUseCase.microsoftAPIKeyExists(for: settings)
+            pendingClearMicrosoftAPIKey = false
+            glossary = settings.glossary
+            enableOCRFallback = settings.enableOCRFallback
+        }
+        llmProviderKind = settings.llmProviderKind
+        llmAPIProtocol = settings.llmAPIProtocol
+        llmBaseURL = settings.llmBaseURL ?? ""
+        llmModelName = settings.llmModelName
+        llmTemperature = settings.llmTemperature ?? 0.2
+        llmAPIKey = ""
+        savedSettings = settings
+        llmKeyExists = loadTranslationSettingsUseCase.llmAPIKeyExists(for: settings)
     }
 
     func prepareEngine() {
@@ -244,7 +375,7 @@ final class TranslationSettingsViewModel: ObservableObject {
                     self.prepareTask = nil
                     self.isPreparingEngine = false
                     self.enginePreparationMessage = nil
-                    self.errorMessage = error.localizedDescription
+                    self.engineLastErrorMessage = error.localizedDescription
                     self.engineStatus = updatedStatus
                 }
             }
@@ -267,9 +398,10 @@ final class TranslationSettingsViewModel: ObservableObject {
         let source = newGlossarySource.trimmingCharacters(in: .whitespacesAndNewlines)
         let target = newGlossaryTarget.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !source.isEmpty, !target.isEmpty else {
-            errorMessage = "请同时填写原文术语与对应译文。"
+            glossaryError = "请同时填写原文术语与对应译文。"
             return
         }
+        glossaryError = nil
         if let existingIndex = glossary.firstIndex(where: { $0.sourceTerm.caseInsensitiveCompare(source) == .orderedSame }) {
             glossary[existingIndex].targetTerm = target
         } else {
@@ -284,10 +416,19 @@ final class TranslationSettingsViewModel: ObservableObject {
     }
 
     func clearConnectionTestMessage() {
-        connectionTestMessage = nil
+        testToken = UUID()
+        isTestingConnection = false
+        connectionFeedback = nil
+    }
+
+    func invalidateModelSource() {
+        clearConnectionTestMessage()
+        catalog.reset()
+        importFeedback = nil
     }
 
     func updateLLMProviderKind(_ kind: LLMProviderKind) {
+        guard kind != llmProviderKind else { return }
         let trimmedBaseURL = llmBaseURL.trimmingCharacters(in: .whitespacesAndNewlines)
         let shouldResetBaseURL = trimmedBaseURL.isEmpty
             || LLMProviderKind.allCases.contains { $0.defaultBaseURL == trimmedBaseURL }
@@ -297,22 +438,29 @@ final class TranslationSettingsViewModel: ObservableObject {
         } else if kind == .localOpenAI && llmAPIProtocol == .providerDefault {
             llmAPIProtocol = .openAIChatCompletions
         }
-        connectionTestMessage = nil
         if shouldResetBaseURL {
             llmBaseURL = kind.defaultBaseURL
         }
     }
 
     func clearMicrosoftAPIKey() {
+        clearConnectionTestMessage()
         microsoftAPIKey = ""
-        hasStoredMicrosoftAPIKey = false
         pendingClearMicrosoftAPIKey = true
-        connectionTestMessage = nil
-        statusMessage = "已标记清除 Azure 密钥（点击「保存翻译设置」后生效，将切回免密钥模式）。"
+    }
+
+    func undoClearMicrosoftAPIKey() {
+        clearConnectionTestMessage()
+        pendingClearMicrosoftAPIKey = false
     }
 
     func save() async {
+        guard !isSaving, !isLoading, loadError == nil else { return }
+        isSaving = true
+        defer { isSaving = false }
+        invalidateModelSource()
         errorMessage = nil
+        statusMessage = nil
         do {
             let settings = try await saveTranslationSettingsUseCase.execute(
                 serviceKind: serviceKind,
@@ -330,22 +478,7 @@ final class TranslationSettingsViewModel: ObservableObject {
                 enableOCRFallback: enableOCRFallback,
                 llmAPIProtocol: llmAPIProtocol
             )
-            serviceKind = settings.serviceKind
-            targetLanguage = settings.targetLanguage
-            microsoftEndpointURL = settings.microsoftEndpointURL ?? ""
-            microsoftRegion = settings.microsoftRegion ?? ""
-            microsoftAPIKey = ""
-            hasStoredMicrosoftAPIKey = loadTranslationSettingsUseCase.microsoftAPIKeyExists(for: settings)
-            pendingClearMicrosoftAPIKey = false
-            llmProviderKind = settings.llmProviderKind
-            llmAPIProtocol = settings.llmAPIProtocol
-            llmBaseURL = settings.llmBaseURL ?? ""
-            llmModelName = settings.llmModelName
-            llmTemperature = settings.llmTemperature ?? 0.2
-            llmAPIKey = ""
-            glossary = settings.glossary
-            enableOCRFallback = settings.enableOCRFallback
-            hasStoredAPIKey = loadTranslationSettingsUseCase.llmAPIKeyExists(for: settings)
+            apply(settings)
             statusMessage = "翻译设置已保存。"
         } catch {
             errorMessage = error.localizedDescription
@@ -353,12 +486,14 @@ final class TranslationSettingsViewModel: ObservableObject {
     }
 
     func testBuiltInServiceConnection() async {
-        guard serviceKind != .llm else {
+        guard !Task.isCancelled, serviceKind != .llm, !isTestingConnection, !isSaving else {
             return
         }
+        let token = UUID()
+        testToken = token
         isTestingConnection = true
-        connectionTestMessage = nil
-        defer { isTestingConnection = false }
+        connectionFeedback = nil
+        defer { if token == testToken { isTestingConnection = false } }
 
         do {
             let startedAt = ContinuousClock.now
@@ -375,8 +510,11 @@ final class TranslationSettingsViewModel: ObservableObject {
                     resolvedKey = nil
                 } else {
                     let storedSettings = try await loadTranslationSettingsUseCase.execute()
-                    resolvedKey = loadTranslationSettingsUseCase.readMicrosoftAPIKey(for: storedSettings)?
-                        .trimmingCharacters(in: .whitespacesAndNewlines)
+                    guard !Task.isCancelled, token == testToken else { return }
+                    resolvedKey = ServiceEndpoint.matches(storedSettings.microsoftEndpointURL, microsoftEndpointURL,
+                                                         fallback: TranslationSettings.defaultMicrosoftEndpointURL)
+                        ? loadTranslationSettingsUseCase.readMicrosoftAPIKey(for: storedSettings)?.trimmingCharacters(in: .whitespacesAndNewlines)
+                        : nil
                 }
                 result = try await testMicrosoftTranslationUseCase.execute(
                     text: sampleText,
@@ -411,51 +549,71 @@ final class TranslationSettingsViewModel: ObservableObject {
             } else {
                 return
             }
+            guard !Task.isCancelled, token == testToken else { return }
             let elapsed = startedAt.duration(to: .now)
             let latencyMs = max(
                 1,
                 Int(elapsed.components.seconds) * 1_000 + Int(elapsed.components.attoseconds / 1_000_000_000_000_000)
             )
-            connectionTestMessage = "连接成功 · \(result.translatedText) · \(latencyMs) ms"
-            statusMessage = connectionTestMessage
+            connectionFeedback = .success("连接成功 · \(result.translatedText) · \(latencyMs) ms")
         } catch {
-            connectionTestMessage = "连接失败：\(error.localizedDescription)"
-            errorMessage = error.localizedDescription
+            guard !Task.isCancelled, token == testToken else { return }
+            connectionFeedback = .failure("连接失败，\(error.localizedDescription)")
         }
     }
 
+    /// 专用端点只允许使用该端点的翻译密钥。拉取列表时不能借用对话模型的凭据。
+    private func dedicatedAPIKey() -> String {
+        let typed = llmAPIKey.trimmingCharacters(in: .whitespacesAndNewlines)
+        if !typed.isEmpty { return typed }
+        guard hasStoredAPIKey, let savedSettings else { return "" }
+        return loadTranslationSettingsUseCase.readLLMAPIKey(for: savedSettings) ?? ""
+    }
+
+    func fetchRemoteModels() async {
+        guard !isSaving, !isLoading, let listRemoteModelsUseCase else { return }
+        await catalog.load(
+            using: listRemoteModelsUseCase, provider: llmProviderKind,
+            baseURL: llmBaseURL, apiKey: dedicatedAPIKey()
+        )
+    }
+
     func testConnection() async {
-        guard let testModelConnectionUseCase else {
-            return
-        }
+        guard !Task.isCancelled, let testModelConnectionUseCase, !isTestingConnection, !isSaving else { return }
+        catalog.clearFeedback()
+        let token = UUID()
+        testToken = token
         isTestingConnection = true
-        connectionTestMessage = nil
-        defer { isTestingConnection = false }
+        connectionFeedback = nil
+        defer { if token == testToken { isTestingConnection = false } }
 
         do {
-            let typedKey = llmAPIKey.trimmingCharacters(in: .whitespacesAndNewlines)
-            let resolvedKey: String
-            if !typedKey.isEmpty {
-                resolvedKey = typedKey
+            let result: LLMConnectionTestResult
+            if usesChatModel {
+                let profile = try await loadModelProfilesUseCase?.translationFallback(preferences: loadChatPreferencesUseCase)
+                guard !Task.isCancelled, token == testToken else { return }
+                fallbackProfile = profile
+                guard let profile, let loadModelProfilesUseCase else {
+                    throw AppError.validation("请先配置对话模型，或填写翻译模型名称。")
+                }
+                result = try await testModelConnectionUseCase.execute(
+                    providerKind: profile.providerKind, apiProtocol: profile.effectiveAPIProtocol,
+                    baseURL: profile.effectiveBaseURL, modelName: profile.modelName,
+                    apiKey: loadModelProfilesUseCase.readAPIKey(for: profile) ?? ""
+                )
             } else {
-                let storedSettings = try await loadTranslationSettingsUseCase.execute()
-                resolvedKey = loadTranslationSettingsUseCase.readLLMAPIKey(for: storedSettings)?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+                let resolvedProtocol = (llmAPIProtocol == .providerDefault && llmProviderKind == .localOpenAI)
+                    ? .openAIChatCompletions : llmAPIProtocol
+                result = try await testModelConnectionUseCase.execute(
+                    providerKind: llmProviderKind, apiProtocol: resolvedProtocol,
+                    baseURL: llmBaseURL, modelName: llmModelName, apiKey: dedicatedAPIKey()
+                )
             }
-            let resolvedProtocol = (llmAPIProtocol == .providerDefault && llmProviderKind == .localOpenAI)
-                ? .openAIChatCompletions
-                : llmAPIProtocol
-            let result = try await testModelConnectionUseCase.execute(
-                providerKind: llmProviderKind,
-                apiProtocol: resolvedProtocol,
-                baseURL: llmBaseURL,
-                modelName: llmModelName,
-                apiKey: resolvedKey
-            )
-            connectionTestMessage = "连接成功 · \(result.modelName) · \(result.latencyMilliseconds) ms"
-            statusMessage = connectionTestMessage
+            guard !Task.isCancelled, token == testToken else { return }
+            connectionFeedback = .success("连接成功 · \(result.modelName) · \(result.latencyMilliseconds) ms")
         } catch {
-            connectionTestMessage = "连接失败：\(error.localizedDescription)"
-            errorMessage = error.localizedDescription
+            guard !Task.isCancelled, token == testToken else { return }
+            connectionFeedback = .failure("连接失败，\(error.localizedDescription)")
         }
     }
 }

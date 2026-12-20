@@ -88,6 +88,21 @@ public final class SQLiteFolderRepository: FolderRepository, @unchecked Sendable
         )
     }
 
+    public func reassignPaper(_ paperID: String, removingFrom sources: [String], addingTo destination: String?) async throws {
+        try database.executeTransaction { tx in
+            if let destination {
+                try tx.execute(
+                    "INSERT OR IGNORE INTO paper_folders (folder_id, paper_id, created_at) VALUES (?, ?, ?);",
+                    bindings: [.text(destination), .text(paperID), .text(DateCoding.encode(Date()))]
+                )
+            }
+            for source in sources where source != destination {
+                try tx.execute("DELETE FROM paper_folders WHERE folder_id = ? AND paper_id = ?;",
+                               bindings: [.text(source), .text(paperID)])
+            }
+        }
+    }
+
     public func paperIDs(folderID: String) async throws -> [String] {
         let rows = try database.query(
             "SELECT paper_id FROM paper_folders WHERE folder_id = ?;",

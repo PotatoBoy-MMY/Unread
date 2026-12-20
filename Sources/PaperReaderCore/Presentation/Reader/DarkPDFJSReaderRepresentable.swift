@@ -27,6 +27,13 @@ final class PaperReaderPDFJSWebView: WKWebView {
         set { immersiveContextMenuController.onExitImmersiveMode = newValue }
     }
 
+    override func mouseDown(with event: NSEvent) {
+        if !event.modifierFlags.contains(.control), window?.firstResponder !== self {
+            window?.makeFirstResponder(self)
+        }
+        super.mouseDown(with: event)
+    }
+
     override func willOpenMenu(_ menu: NSMenu, with event: NSEvent) {
         super.willOpenMenu(menu, with: event)
         immersiveContextMenuController.applyExitItemIfNeeded(to: menu)
@@ -42,7 +49,9 @@ struct DarkPDFJSReaderRepresentable: NSViewRepresentable {
     @Binding var zoomScale: Double
     @Binding var selectedContext: PDFSelectionContext?
     @Binding var selectionAnchorRect: CGRect?
+    var isActiveTab = true
     var annotations: [PaperAnnotation] = []
+    var citationHighlightID: String?
     var selectionClearToken: Int = 0
     var searchQuery: String = ""
     var searchNavigationToken: Int = 0
@@ -165,6 +174,7 @@ struct DarkPDFJSReaderRepresentable: NSViewRepresentable {
         private var lastSentPage: Int?
         private var lastSentZoomScale: Double?
         private var highlights = PDFHighlightIndex()
+        private var lastCitationID: String?
         private var lastSentSearchQuery = ""
         private var lastSentSearchNavigationToken = 0
         private var lastSelectionClearToken = 0
@@ -174,7 +184,7 @@ struct DarkPDFJSReaderRepresentable: NSViewRepresentable {
         private weak var activeMagnificationRecognizer: NSMagnificationGestureRecognizer?
         private var needsGestureInstall = true
         private var selectionCommitGate = PDFSelectionCommitGate()
-        private var pointerUpMonitor: Any?
+        private var selectionEventMonitor: Any?
         private var resignObservers: [NSObjectProtocol] = []
         private weak var monitoredWindow: NSWindow?
 
@@ -201,6 +211,7 @@ struct DarkPDFJSReaderRepresentable: NSViewRepresentable {
             lastSentPage = parent.currentPage
             lastSentZoomScale = parent.zoomScale
             highlights = PDFHighlightIndex()
+            lastCitationID = nil
             lastSentSearchQuery = ""
             lastSentSearchNavigationToken = 0
             lastSelectionClearToken = parent.selectionClearToken
@@ -269,6 +280,28 @@ struct DarkPDFJSReaderRepresentable: NSViewRepresentable {
                 if let data = try? JSONEncoder().encode(payloads),
                    let json = String(data: data, encoding: .utf8) {
                     webView.evaluateJavaScript("window.paperReaderSetAnnotations?.(\(json));")
+                }
+            }
+
+            if lastCitationID != parent.citationHighlightID {
+                lastCitationID = parent.citationHighlightID
+                if let id = lastCitationID,
+                   let first = highlights[parent.currentPage].first(where: { $0.id == id })?.rects.first {
+                    // 高亮与滚动目标使用同一组归一化坐标，不依赖页面文字层是否已渲染。
+                    webView.evaluateJavaScript("""
+                    (() => {
+                      const viewer = window.paperReaderPDFViewer;
+                      const container = viewer?.container;
+                      const page = viewer?.getPageView(\(parent.currentPage))?.div;
+                      if (!container || !page) return;
+                      const frame = page.getBoundingClientRect();
+                      const viewport = container.getBoundingClientRect();
+                      const y = frame.top - viewport.top + frame.height * \(1 - first.y - first.height);
+                      const x = frame.left - viewport.left + frame.width * \(first.x);
+                      if (y < 0 || y > viewport.height - 55) container.scrollTop += y - viewport.height * 0.3;
+                      if (x < 0 || x > viewport.width - 24) container.scrollLeft += x - 16;
+                    })()
+                    """)
                 }
             }
 
@@ -463,8 +496,12 @@ struct DarkPDFJSReaderRepresentable: NSViewRepresentable {
 
         @MainActor
         func installPointerSelectionMonitoringIfNeeded(for webView: WKWebView) {
-            if pointerUpMonitor == nil {
-                pointerUpMonitor = NSEvent.addLocalMonitorForEvents(matching: .leftMouseUp) { [weak self] event in
+            if selectionEventMonitor == nil {
+                selectionEventMonitor = NSEvent.addLocalMonitorForEvents(matching: [.leftMouseUp, .keyDown]) { [weak self] event in
+                    if event.type == .keyDown {
+                        guard let self, self.parent.isActiveTab, let web = self.webView else { return event }
+                        return PDFSelectionCopy.handle(event, in: web) ? nil : event
+                    }
                     Task { @MainActor [weak self] in
                         guard let self, self.selectionCommitGate.isPointerSelecting else {
                             return
@@ -517,9 +554,9 @@ struct DarkPDFJSReaderRepresentable: NSViewRepresentable {
 
         @MainActor
         func tearDownPointerSelectionMonitoring() {
-            if let pointerUpMonitor {
-                NSEvent.removeMonitor(pointerUpMonitor)
-                self.pointerUpMonitor = nil
+            if let selectionEventMonitor {
+                NSEvent.removeMonitor(selectionEventMonitor)
+                self.selectionEventMonitor = nil
             }
             for observer in resignObservers {
                 NotificationCenter.default.removeObserver(observer)

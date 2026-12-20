@@ -242,7 +242,7 @@ public struct PaperReadingStatusSlider: View {
                         .foregroundStyle(
                             isSelectedOption
                                 ? palette.activeText
-                                : tokens.textSecondary.opacity(colorScheme == .dark ? 0.74 : 0.80)
+                                : tokens.textSecondary
                         )
                         .frame(
                             width: PaperReadingStatusSliderGeometry.segmentWidth,

@@ -99,7 +99,18 @@ public struct EnrichPaperMetadataUseCase: Sendable {
         guard let original = try await paperRepository.find(id: paperID) else {
             throw AppError.notFound("未找到指定论文。")
         }
+        return try await resolve(original, queryOverride: queryOverride, overwriteExisting: overwriteExisting, save: true)
+    }
 
+    /// 编辑器的联网补全只生成预览。确认保存后再由 UpdatePaperMetadataUseCase 写回。
+    public func preview(draft: Paper, queryOverride: String? = nil) async throws -> Paper {
+        let query = queryOverride?.trimmingCharacters(in: .whitespacesAndNewlines).nilIfEmpty
+        return try await resolve(draft, queryOverride: query, overwriteExisting: query != nil, save: false).paper
+    }
+
+    private func resolve(
+        _ original: Paper, queryOverride: String?, overwriteExisting: Bool, save: Bool
+    ) async throws -> (paper: Paper, sourceName: String) {
         let (local, fileStem) = await localMetadata(for: original)
         let generatedTitle = PaperTitleResolver.looksGeneratedOrNoisyTitle(original.title, fileStem: fileStem)
         let storedIdentifiers = PaperMetadata(doi: original.doi, tags: original.tags)
@@ -112,8 +123,12 @@ public struct EnrichPaperMetadataUseCase: Sendable {
             throw AppError.notFound("未找到匹配的在线题录，主 PDF 也未提供可用的元数据。")
         }
 
-        guard var paper = try await paperRepository.find(id: paperID) else {
-            throw AppError.notFound("未找到指定论文。")
+        var paper = original
+        if save {
+            guard let latest = try await paperRepository.find(id: original.id) else {
+                throw AppError.notFound("未找到指定论文。")
+            }
+            paper = latest
         }
         let incoming = (matched?.metadata ?? .empty).fillingMissingFields(from: local)
         let newTitle = PaperTitleResolver.resolveTitle(
@@ -144,8 +159,11 @@ public struct EnrichPaperMetadataUseCase: Sendable {
             paper.abstract = abstract
         }
         paper.tags = PaperMetadata(tags: paper.tags).fillingMissingFields(from: incoming).tags
-        paper.updatedAt = Date()
-        try await paperRepository.update(paper)
+        if save {
+            try Task.checkCancellation()
+            paper.updatedAt = Date()
+            try await paperRepository.update(paper)
+        }
         return (paper, matched?.sourceName ?? "本地 PDF 解析")
     }
 
@@ -201,6 +219,7 @@ public struct ImportPaperFromIdentifierUseCase: Sendable {
 
         let asset = try await downloadService.downloadPDF(from: pdfURL, suggestedFileName: suggestedName)
         defer { downloadService.removeTemporaryAsset(asset) }
+        try Task.checkCancellation()
 
         return try await importPaperUseCase.execute(
             sourceURL: asset.localURL,

@@ -14,6 +14,8 @@ import SwiftUI
 struct TranslationSettingsView: View {
     @StateObject private var viewModel: TranslationSettingsViewModel
     private let onBack: (() -> Void)?
+    @State private var showsAzureOptions = false
+    @State private var showsModelOptions = false
     @EnvironmentObject private var themeManager: ThemeManager
     @Environment(\.colorScheme) private var colorScheme
 
@@ -29,7 +31,10 @@ struct TranslationSettingsView: View {
             testMicrosoftTranslationUseCase: container.testMicrosoftTranslationUseCase,
             translateSelectionUseCase: container.translateSelectionUseCase,
             testGoogleTranslationUseCase: container.testGoogleTranslationUseCase,
-            engineManager: container.pdfTranslationEngineManager
+            engineManager: container.pdfTranslationEngineManager,
+            listRemoteModelsUseCase: container.listRemoteModelsUseCase,
+            loadModelProfilesUseCase: container.loadModelProfilesUseCase,
+            loadChatPreferencesUseCase: container.loadChatPreferencesUseCase
         ))
     }
 
@@ -38,29 +43,36 @@ struct TranslationSettingsView: View {
 
         VStack(alignment: .leading, spacing: 0) {
             SettingsSubpageHeader(title: "翻译设置", tokens: tokens, onBack: onBack) {
-                HStack(spacing: PaperSpacing.sm) {
-                    if let statusMessage = viewModel.statusMessage {
-                        SettingsPillBadge(text: statusMessage, tokens: tokens)
-                    }
-
-                    Button {
-                        Task {
-                            await viewModel.save()
-                        }
-                    } label: {
-                        Label("保存翻译设置", systemImage: "checkmark")
-                    }
-                    .buttonStyle(PaperGlassButtonStyle(.primary, compact: true))
+                SettingsSaveAction(
+                    title: "保存翻译设置", tokens: tokens, isSaving: viewModel.isSaving,
+                    hasChanges: viewModel.hasUnsavedChanges, didSave: viewModel.statusMessage != nil
+                ) {
+                    Task { await viewModel.save() }
                 }
+                .disabled(viewModel.savedSettings == nil || viewModel.isLoading)
             }
 
-            content(tokens: tokens)
+            if let message = viewModel.errorMessage {
+                SettingsFeedbackLabel(feedback: .failure(message), tokens: tokens)
+                    .padding(.horizontal, PaperSpacing.xl)
+                    .padding(.top, PaperSpacing.md)
+            }
+            if let error = viewModel.loadError {
+                SettingsLoadFailure(message: error, tokens: tokens, retry: viewModel.load)
+            } else if viewModel.isLoading {
+                ProgressView().controlSize(.small)
+                    .frame(maxWidth: .infinity, maxHeight: .infinity)
+            } else {
+                content(tokens: tokens)
+            }
         }
         .background(tokens.backgroundPrimary)
-        .task {
-            await viewModel.load()
+        .disabled(viewModel.isSaving)
+        .onDisappear { viewModel.invalidateModelSource() }
+        .task { await viewModel.load() }
+        .onReceive(NotificationCenter.default.publisher(for: .paperReaderModelProfilesDidChange)) { _ in
+            Task { await viewModel.loadModelProfileCandidates() }
         }
-        .paperErrorAlert("操作失败", message: viewModel.errorMessage ?? "", isPresented: errorBinding)
     }
 
     private func content(tokens: ThemeTokens) -> some View {
@@ -76,255 +88,141 @@ struct TranslationSettingsView: View {
         }
     }
 
-    // MARK: - 翻译服务
-
     private func serviceCard(tokens: ThemeTokens) -> some View {
         PaperCard(tokens: tokens, padding: PaperSpacing.lg) {
-            VStack(alignment: .leading, spacing: PaperSpacing.md) {
-                Label("翻译服务", systemImage: "character.book.closed")
-                    .font(.headline)
-                    .foregroundStyle(tokens.textPrimary)
-
-                PaperDivider(tokens: tokens, strength: .subtle)
-
-                VStack(spacing: 0) {
-                    PaperSettingsRow(tokens: tokens, title: "默认翻译方式", labelWidth: 156) {
-                        SettingsCapsulePicker(
-                            options: TranslationServiceKind.allCases,
-                            selection: $viewModel.serviceKind,
-                            tokens: tokens,
-                            compact: true,
-                            label: \.displayName
-                        )
-                        .onChange(of: viewModel.serviceKind) { _ in
-                            viewModel.clearConnectionTestMessage()
-                        }
-                    }
-
-                    PaperSettingsRowDivider(tokens: tokens, labelWidth: 156)
-
-                    PaperSettingsRow(tokens: tokens, title: "目标语言", labelWidth: 156) {
-                        PaperMenuButton(
-                            tokens: tokens,
-                            title: targetLanguageDisplayName(for: viewModel.targetLanguage),
-                            prominence: .secondary,
-                            size: .compact
-                        ) {
-                            ForEach(Self.targetLanguageOptions, id: \.code) { option in
-                                Button {
-                                    viewModel.targetLanguage = option.code
-                                } label: {
-                                    if viewModel.targetLanguage == option.code {
-                                        Label(option.label, systemImage: "checkmark")
-                                    } else {
-                                        Text(option.label)
-                                    }
+            VStack(alignment: .leading, spacing: 0) {
+                PaperSectionHeader(tokens: tokens, title: "默认翻译方式", systemImage: "character.book.closed") {
+                    SettingsCapsulePicker(
+                        options: TranslationServiceKind.allCases, selection: $viewModel.serviceKind,
+                        tokens: tokens, compact: true, label: { $0 == .llm ? "大模型" : $0.displayName }
+                    )
+                }
+                .padding(.bottom, PaperSpacing.md)
+                PaperDivider(tokens: tokens)
+                PaperSettingsRow(tokens: tokens, title: "目标语言") {
+                    PaperMenuButton(tokens: tokens, title: targetLanguageDisplayName(for: viewModel.targetLanguage)) {
+                        ForEach(Self.targetLanguageOptions, id: \.code) { option in
+                            Button {
+                                viewModel.targetLanguage = option.code
+                            } label: {
+                                if viewModel.targetLanguage == option.code {
+                                    Label(option.label, systemImage: "checkmark")
+                                } else {
+                                    Text(option.label)
                                 }
                             }
                         }
-                    }
-
-                    if viewModel.serviceKind != .llm {
-                        if viewModel.serviceKind == .microsoft {
-                            PaperSettingsRowDivider(tokens: tokens, labelWidth: 156)
-
-                            PaperSettingsRow(tokens: tokens, title: "Azure 密钥 (选填)", labelWidth: 156) {
-                                HStack(spacing: PaperSpacing.sm) {
-                                    PaperAPIKeyField(
-                                        tokens: tokens,
-                                        placeholder: viewModel.hasStoredMicrosoftAPIKey
-                                            ? "已保存，留空沿用"
-                                            : "留空走免密钥通道",
-                                        text: $viewModel.microsoftAPIKey
-                                    )
-
-                                    if viewModel.hasStoredMicrosoftAPIKey {
-                                        Button("清除密钥") {
-                                            viewModel.clearMicrosoftAPIKey()
-                                        }
-                                        .buttonStyle(PaperGlassButtonStyle(.ghost, compact: true))
-                                    }
-                                }
-                            }
-
-                            PaperSettingsRowDivider(tokens: tokens, labelWidth: 156)
-
-                            PaperSettingsRow(tokens: tokens, title: "Azure 接口 (选填)", labelWidth: 156) {
-                                TextField(
-                                    TranslationSettings.defaultMicrosoftEndpointURL,
-                                    text: $viewModel.microsoftEndpointURL
-                                )
-                                .textFieldStyle(.plain)
-                                .disableAutocorrection(true)
-                            }
-
-                            PaperSettingsRowDivider(tokens: tokens, labelWidth: 156)
-
-                            PaperSettingsRow(tokens: tokens, title: "Azure 区域 (选填)", labelWidth: 156) {
-                                TextField("eastus / global", text: $viewModel.microsoftRegion)
-                                    .textFieldStyle(.plain)
-                                    .disableAutocorrection(true)
-                            }
-                        }
-
-                        PaperSettingsRowDivider(tokens: tokens, labelWidth: 156)
-
-                        PaperSettingsRow(tokens: tokens, title: "连通性测试", labelWidth: 156) {
-                            HStack(spacing: PaperSpacing.sm) {
-                                Button {
-                                    Task { await viewModel.testBuiltInServiceConnection() }
-                                } label: {
-                                    if viewModel.isTestingConnection {
-                                        ProgressView().controlSize(.small)
-                                    } else {
-                                        Label(
-                                            viewModel.serviceKind == .microsoft ? "测试微软翻译连接" : "测试谷歌翻译连接",
-                                            systemImage: "bolt.horizontal.circle"
-                                        )
-                                    }
-                                }
-                                .buttonStyle(PaperGlassButtonStyle(.secondary, compact: true))
-                                .disabled(viewModel.isTestingConnection)
-
-                                if let msg = viewModel.connectionTestMessage {
-                                    Text(msg)
-                                        .font(.caption)
-                                        .foregroundStyle(msg.hasPrefix("连接成功") ? tokens.success : tokens.danger)
-                                        .lineLimit(2)
-                                }
-                            }
-                        }
-                    }
-
-                    if viewModel.serviceKind == .llm {
-                        PaperSettingsRowDivider(tokens: tokens, labelWidth: 156)
-
-                        PaperSettingsRow(tokens: tokens, title: "快速填充", labelWidth: 156) {
-                            PaperMenuButton(
-                                tokens: tokens,
-                                title: viewModel.modelProfileCandidates.isEmpty
-                                    ? "暂无模型档案"
-                                    : "从模型档案导入…",
-                                systemImage: "square.and.arrow.down",
-                                prominence: .secondary,
-                                size: .compact
-                            ) {
-                                ForEach(viewModel.modelProfileCandidates) { profile in
-                                    Button(profile.effectiveDisplayName) {
-                                        Task { await viewModel.applyModelProfile(profile) }
-                                    }
-                                }
-                            }
-                            .disabled(viewModel.modelProfileCandidates.isEmpty)
-                        }
-
-                        PaperSettingsRowDivider(tokens: tokens, labelWidth: 156)
-
-                        PaperSettingsRow(tokens: tokens, title: "Provider", labelWidth: 156) {
-                            PaperMenuButton(
-                                tokens: tokens,
-                                title: viewModel.llmProviderKind.displayName,
-                                prominence: .secondary,
-                                size: .compact
-                            ) {
-                                ForEach(LLMProviderKind.allCases, id: \.self) { kind in
-                                    Button {
-                                        viewModel.updateLLMProviderKind(kind)
-                                    } label: {
-                                        if viewModel.llmProviderKind == kind {
-                                            Label(kind.displayName, systemImage: "checkmark")
-                                        } else {
-                                            Text(kind.displayName)
-                                        }
-                                    }
-                                }
-                            }
-                        }
-
-                        if viewModel.llmProviderKind.supportsCustomAPIProtocol {
-                            PaperSettingsRowDivider(tokens: tokens, labelWidth: 156)
-
-                            PaperSettingsRow(tokens: tokens, title: "接口协议", labelWidth: 156) {
-                                PaperMenuButton(
-                                    tokens: tokens,
-                                    title: viewModel.llmAPIProtocol.displayName,
-                                    prominence: .secondary,
-                                    size: .compact
-                                ) {
-                                    ForEach(LLMAPIProtocol.allCases, id: \.self) { proto in
-                                        Button {
-                                            viewModel.llmAPIProtocol = proto
-                                        } label: {
-                                            if viewModel.llmAPIProtocol == proto {
-                                                Label(proto.displayName, systemImage: "checkmark")
-                                            } else {
-                                                Text(proto.displayName)
-                                            }
-                                        }
-                                    }
-                                }
-                            }
-                        }
-
-                        PaperSettingsRowDivider(tokens: tokens, labelWidth: 156)
-
-                        PaperSettingsRow(tokens: tokens, title: "接口地址", labelWidth: 156) {
-                            TextField(viewModel.llmProviderKind.defaultBaseURL, text: $viewModel.llmBaseURL)
-                                .textFieldStyle(.plain)
-                                .disableAutocorrection(true)
-                        }
-
-                        PaperSettingsRowDivider(tokens: tokens, labelWidth: 156)
-
-                        PaperSettingsRow(tokens: tokens, title: "模型名", labelWidth: 156) {
-                            TextField(viewModel.llmProviderKind.modelPlaceholder, text: $viewModel.llmModelName)
-                                .textFieldStyle(.plain)
-                                .disableAutocorrection(true)
-                        }
-
-                        PaperSettingsRowDivider(tokens: tokens, labelWidth: 156)
-
-                        PaperSettingsRow(tokens: tokens, title: "API 密钥", labelWidth: 156) {
-                            PaperAPIKeyField(
-                                tokens: tokens,
-                                placeholder: viewModel.hasStoredAPIKey ? "留空沿用原密钥" : "本地可留空",
-                                text: $viewModel.llmAPIKey
-                            )
-                        }
-
-                        PaperSettingsRowDivider(tokens: tokens, labelWidth: 156)
-
-                        PaperSettingsRow(tokens: tokens, title: "连通性测试", labelWidth: 156) {
-                            HStack(spacing: PaperSpacing.sm) {
-                                Button {
-                                    Task { await viewModel.testConnection() }
-                                } label: {
-                                    if viewModel.isTestingConnection {
-                                        ProgressView().controlSize(.small)
-                                    } else {
-                                        Label("测试翻译模型连接", systemImage: "bolt.horizontal.circle")
-                                    }
-                                }
-                                .buttonStyle(PaperGlassButtonStyle(.secondary, compact: true))
-                                .disabled(viewModel.isTestingConnection)
-
-                                if let msg = viewModel.connectionTestMessage {
-                                    Text(msg)
-                                        .font(.caption)
-                                        .foregroundStyle(msg.hasPrefix("连接成功") ? tokens.success : tokens.danger)
-                                        .lineLimit(2)
-                                }
-                            }
-                        }
-                    }
-
-                    PaperSettingsRowDivider(tokens: tokens, labelWidth: 156)
-
-                    PaperSettingsRow(tokens: tokens, title: "扫描件识别", labelWidth: 156) {
-                        Toggle("Apple Vision OCR", isOn: $viewModel.enableOCRFallback)
-                            .toggleStyle(.switch)
                     }
                 }
+                switch viewModel.serviceKind {
+                case .google:
+                    EmptyView()
+                case .microsoft:
+                    azureOptions(tokens: tokens)
+                case .llm:
+                    translationModel(tokens: tokens)
+                }
+                PaperSettingsRowDivider(tokens: tokens)
+                PaperSettingsRow(tokens: tokens, title: "扫描件识别") {
+                    Toggle("Apple Vision OCR", isOn: $viewModel.enableOCRFallback)
+                        .toggleStyle(.switch)
+                }
+                PaperDivider(tokens: tokens)
+                SettingsConnectionTest(
+                    tokens: tokens, isTesting: viewModel.isTestingConnection, feedback: viewModel.connectionFeedback,
+                    title: viewModel.serviceKind == .llm && viewModel.usesChatModel ? "测试对话模型" : "测试连接"
+                ) {
+                    if viewModel.serviceKind == .llm {
+                        await viewModel.testConnection()
+                    } else {
+                        await viewModel.testBuiltInServiceConnection()
+                    }
+                }
+                .padding(.top, PaperSpacing.md)
+            }
+        }
+    }
+
+    @ViewBuilder private func translationModel(tokens: ThemeTokens) -> some View {
+        PaperSettingsRowDivider(tokens: tokens)
+        PaperSettingsRow(tokens: tokens, title: "对话模型档案") {
+            HStack(spacing: PaperSpacing.sm) {
+                PaperMenuButton(
+                    tokens: tokens, title: viewModel.modelProfileCandidates.isEmpty ? "暂无档案" : "导入并立即应用",
+                    systemImage: "square.and.arrow.down"
+                ) {
+                    ForEach(viewModel.modelProfileCandidates) { profile in
+                        Button(profile.effectiveDisplayName) {
+                            Task { await viewModel.applyModelProfile(profile) }
+                        }
+                    }
+                }
+                .disabled(viewModel.modelProfileCandidates.isEmpty)
+                if let error = viewModel.profilesError {
+                    SettingsFeedbackLabel(feedback: .failure(error), tokens: tokens)
+                    PaperIconButton(tokens: tokens, systemImage: "arrow.clockwise", label: "重新读取档案") {
+                        Task { await viewModel.loadModelProfileCandidates() }
+                    }
+                } else if let feedback = viewModel.importFeedback {
+                    SettingsFeedbackLabel(feedback: feedback, tokens: tokens)
+                }
+            }
+        }
+        PaperSettingsRowDivider(tokens: tokens)
+        SettingsModelFields(
+            tokens: tokens, provider: Binding(get: { viewModel.llmProviderKind }, set: { viewModel.updateLLMProviderKind($0) }),
+            baseURL: $viewModel.llmBaseURL, apiKey: $viewModel.llmAPIKey, modelName: $viewModel.llmModelName,
+            keyPlaceholder: viewModel.apiKeyPlaceholder,
+            modelPlaceholder: viewModel.fallbackProfile == nil ? nil : "留空跟随对话模型",
+            catalog: viewModel.catalog, fetch: viewModel.fetchRemoteModels
+        )
+        if viewModel.usesChatModel {
+            PaperSettingsRowDivider(tokens: tokens)
+            PaperSettingsRow(tokens: tokens, title: "跟随对话模型") {
+                if let profile = viewModel.fallbackProfile {
+                    Text(profile.effectiveDisplayName)
+                        .foregroundStyle(tokens.textSecondary)
+                        .lineLimit(1)
+                        .truncationMode(.middle)
+                        .help(profile.effectiveDisplayName)
+                } else {
+                    SettingsPillBadge(text: "尚未配置对话模型", tokens: tokens, tint: tokens.warning)
+                }
+            }
+        }
+        if viewModel.llmProviderKind.supportsCustomAPIProtocol {
+            PaperSettingsRowDivider(tokens: tokens)
+            SettingsOptions(
+                title: "高级选项", tokens: tokens, summary: viewModel.llmAPIProtocol.displayName,
+                isExpanded: $showsModelOptions
+            ) {
+                SettingsProtocolRow(tokens: tokens, selection: $viewModel.llmAPIProtocol)
+            }
+        }
+    }
+
+    @ViewBuilder private func azureOptions(tokens: ThemeTokens) -> some View {
+        PaperSettingsRowDivider(tokens: tokens)
+        SettingsOptions(
+            title: "Azure 配置", tokens: tokens, summary: viewModel.azureSummary, isExpanded: $showsAzureOptions
+        ) {
+            PaperSettingsRow(tokens: tokens, title: "接口地址") {
+                SettingsTextField(
+                    tokens: tokens, label: "Azure 接口地址", placeholder: TranslationSettings.defaultMicrosoftEndpointURL,
+                    text: $viewModel.microsoftEndpointURL
+                )
+            }
+            PaperSettingsRowDivider(tokens: tokens)
+            PaperSettingsRow(tokens: tokens, title: "Azure 区域") {
+                SettingsTextField(tokens: tokens, label: "Azure 区域", placeholder: "选填，如 eastus", text: $viewModel.microsoftRegion)
+            }
+            PaperSettingsRowDivider(tokens: tokens)
+            PaperSettingsRow(tokens: tokens, title: "Azure 密钥") {
+                SettingsOptionalKeyField(
+                    tokens: tokens, text: $viewModel.microsoftAPIKey, placeholder: "留空使用免密钥通道",
+                    hasStoredKey: viewModel.hasStoredMicrosoftAPIKey, pendingRemoval: viewModel.pendingClearMicrosoftAPIKey,
+                    clear: viewModel.clearMicrosoftAPIKey, undo: viewModel.undoClearMicrosoftAPIKey
+                )
             }
         }
     }
@@ -348,21 +246,30 @@ struct TranslationSettingsView: View {
                     }
 
                     Spacer()
+                    if viewModel.hasPendingGlossaryEntry {
+                        SettingsPillBadge(
+                            text: viewModel.isUpdatingGlossary ? "待更新" : "待添加",
+                            tokens: tokens, tint: tokens.warning
+                        )
+                    }
                 }
 
                 PaperDivider(tokens: tokens, strength: .subtle)
 
                 HStack(spacing: PaperSpacing.sm) {
-                    TextField("原文术语，如 Attention", text: $viewModel.newGlossarySource)
-                        .textFieldStyle(.roundedBorder)
-                    Text("→")
+                    SettingsTextField(tokens: tokens, label: "原文术语", placeholder: "原文术语", text: $viewModel.newGlossarySource)
+                    Image(systemName: "arrow.right")
                         .foregroundStyle(tokens.textTertiary)
-                    TextField("目标译文，如 注意力机制", text: $viewModel.newGlossaryTarget)
-                        .textFieldStyle(.roundedBorder)
-                    Button("添加术语") {
-                        viewModel.addGlossaryEntry()
-                    }
-                    .buttonStyle(PaperGlassButtonStyle(.secondary, compact: true))
+                    SettingsTextField(
+                        tokens: tokens, label: "目标译文", placeholder: "目标译文", text: $viewModel.newGlossaryTarget,
+                        onSubmit: viewModel.addGlossaryEntry
+                    )
+                    Button(viewModel.isUpdatingGlossary ? "更新术语" : "添加术语", action: viewModel.addGlossaryEntry)
+                        .buttonStyle(PaperGlassButtonStyle(.secondary, compact: true))
+                        .fixedSize()
+                }
+                if let error = viewModel.glossaryError {
+                    SettingsFeedbackLabel(feedback: .failure(error), tokens: tokens)
                 }
 
                 if !viewModel.glossary.isEmpty {
@@ -446,8 +353,7 @@ struct TranslationSettingsView: View {
                             .font(.caption.monospacedDigit())
                             .foregroundStyle(tokens.textSecondary)
                     }
-                } else if viewModel.engineStatus?.isReady != true,
-                          let errorDetail = viewModel.engineLastErrorMessage {
+                } else if let errorDetail = viewModel.engineLastErrorMessage {
                     PaperDivider(tokens: tokens, strength: .subtle)
 
                     Label(errorDetail, systemImage: "exclamationmark.triangle")
@@ -491,14 +397,4 @@ struct TranslationSettingsView: View {
         Self.targetLanguageOptions.first(where: { $0.code == code })?.label ?? code
     }
 
-    private var errorBinding: Binding<Bool> {
-        Binding(
-            get: { viewModel.errorMessage != nil },
-            set: { newValue in
-                if !newValue {
-                    viewModel.errorMessage = nil
-                }
-            }
-        )
-    }
 }

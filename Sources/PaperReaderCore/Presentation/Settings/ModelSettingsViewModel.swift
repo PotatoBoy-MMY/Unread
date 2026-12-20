@@ -18,24 +18,43 @@ public final class ModelSettingsViewModel: ObservableObject {
     @Published public var selectedProfileID: String?
     @Published public var providerKind: LLMProviderKind = .openAI {
         didSet {
-            guard !isApplyingProfileToForm else {
+            guard !isApplyingProfileToForm, oldValue != providerKind else {
                 return
             }
+            apiKey = ""
             baseURL = providerKind.defaultBaseURL
             if !providerKind.supportsCustomAPIProtocol {
                 apiProtocol = .providerDefault
             } else if providerKind == .localOpenAI && apiProtocol == .providerDefault {
                 apiProtocol = .openAIChatCompletions
             }
-            fetchedModels = []
-            connectionTestMessage = nil
+            resetDiscovery()
         }
     }
-    @Published public var apiProtocol: LLMAPIProtocol = .providerDefault
-    @Published public var baseURL = LLMProviderKind.openAI.defaultBaseURL
-    @Published public var modelName = ""
-    @Published public var apiKey = ""
-    @Published public var contextWindowTokensText = ""
+    @Published public var apiProtocol: LLMAPIProtocol = .providerDefault {
+        didSet { if oldValue != apiProtocol { resetConnectionTest() } }
+    }
+    @Published public var baseURL = LLMProviderKind.openAI.defaultBaseURL {
+        didSet {
+            guard !isApplyingProfileToForm, oldValue != baseURL,
+                  !ServiceEndpoint.matches(oldValue, baseURL, fallback: providerKind.defaultBaseURL) else { return }
+            apiKey = ""
+            resetDiscovery()
+        }
+    }
+    @Published public var modelName = "" {
+        didSet {
+            guard oldValue != modelName else { return }
+            catalog.clearFeedback()
+            resetConnectionTest()
+        }
+    }
+    @Published public var apiKey = "" {
+        didSet { if oldValue != apiKey && !isApplyingProfileToForm { resetDiscovery() } }
+    }
+    @Published public var contextWindowTokensText = "" {
+        didSet { if oldValue != contextWindowTokensText { errorMessage = nil } }
+    }
     @Published public var supportsVision = false
     @Published public private(set) var isLoading = false
     @Published public private(set) var isSaving = false
@@ -44,6 +63,7 @@ public final class ModelSettingsViewModel: ObservableObject {
     @Published public private(set) var isFetchingModels = false
     @Published public private(set) var fetchedModels: [String] = []
     @Published public private(set) var connectionTestMessage: String?
+    @Published private(set) var connectionFeedback: SettingsFeedback?
     @Published public private(set) var statusMessage: String?
     @Published public var errorMessage: String?
 
@@ -53,6 +73,21 @@ public final class ModelSettingsViewModel: ObservableObject {
     private let testModelConnectionUseCase: TestModelConnectionUseCase?
     private let listRemoteModelsUseCase: ListRemoteModelsUseCase?
     private var isApplyingProfileToForm = false
+    private var selectedProfileHasKey = false
+    private var testRequest = UUID()
+    let catalog = SettingsModelCatalog()
+
+    private func resetConnectionTest() {
+        testRequest = UUID()
+        isTestingConnection = false
+        connectionFeedback = nil
+        if isEditorPresented { errorMessage = nil }
+    }
+
+    private func resetDiscovery() {
+        resetConnectionTest()
+        catalog.reset()
+    }
 
     public init(
         loadModelProfilesUseCase: LoadModelProfilesUseCase,
@@ -66,6 +101,10 @@ public final class ModelSettingsViewModel: ObservableObject {
         self.deleteModelProfileUseCase = deleteModelProfileUseCase
         self.testModelConnectionUseCase = testModelConnectionUseCase
         self.listRemoteModelsUseCase = listRemoteModelsUseCase
+        // 保留已有可观察接口，让通过设置页以外入口打开的模型编辑器也能订阅。
+        catalog.$models.assign(to: &$fetchedModels)
+        catalog.$isLoading.assign(to: &$isFetchingModels)
+        $connectionFeedback.map { $0?.text }.assign(to: &$connectionTestMessage)
     }
 
     public var configuredProfileCountText: String {
@@ -93,16 +132,31 @@ public final class ModelSettingsViewModel: ObservableObject {
     }
 
     public var apiKeyPlaceholder: String {
+        if let profile = selectedProfile, selectedProfileHasKey,
+           profile.matchesEndpoint(provider: providerKind, address: baseURL) {
+            return "留空沿用已有密钥"
+        }
         if !requiresAPIKeyForCurrentForm {
             return "本地可留空"
         }
-        return isEditingExistingProfile ? "留空沿用已有密钥" : "输入 API 密钥"
+        if selectedProfileHasKey { return "接口已变更，请输入对应密钥" }
+        return "请输入 API 密钥"
     }
 
     public var contextWindowHelpText: String {
-        let minimum = ModelProfile.minimumContextWindowTokens / 1_000
-        let maximum = providerKind.maximumContextWindowTokens(modelName: modelName) / 1_000
-        return "范围 \(minimum)k-\(maximum)k tokens"
+        let minimum = ModelProfile.minimumContextWindowTokens
+        let maximum = providerKind.maximumContextWindowTokens(modelName: modelName)
+        return "自动 · \(minimum)–\(maximum) tokens"
+    }
+
+    var advancedSummary: String {
+        let context = contextWindowTokensText.trimmingCharacters(in: .whitespacesAndNewlines)
+        var values = [context.isEmpty ? "自动上下文" : "\(context) tokens"]
+        if supportsVision { values.append("视觉看图") }
+        if providerKind.supportsCustomAPIProtocol, apiProtocol != .providerDefault {
+            values.append(apiProtocol == .openAIResponses ? "Responses" : "Chat Completions")
+        }
+        return values.joined(separator: " · ")
     }
 
     public func load() async {
@@ -110,20 +164,19 @@ public final class ModelSettingsViewModel: ObservableObject {
         defer { isLoading = false }
 
         do {
-            profiles = try await loadModelProfilesUseCase.execute()
-            if isEditorPresented,
-               let selectedProfileID,
-               let selected = profiles.first(where: { $0.id == selectedProfileID }) {
-                applyToForm(profile: selected)
-            } else {
-                applyToForm(profile: nil)
-            }
+            let loaded = try await loadModelProfilesUseCase.execute()
+            try Task.checkCancellation()
+            profiles = loaded
+            if !isEditorPresented { applyToForm(profile: nil) }
+        } catch is CancellationError {
+            return
         } catch {
             errorMessage = error.localizedDescription
         }
     }
 
     public func startNewProfile() {
+        statusMessage = nil
         errorMessage = nil
         applyToForm(profile: nil)
         isEditorPresented = true
@@ -133,6 +186,7 @@ public final class ModelSettingsViewModel: ObservableObject {
         guard let profile = profiles.first(where: { $0.id == profileID }) else {
             return
         }
+        statusMessage = nil
         errorMessage = nil
         applyToForm(profile: profile)
         isEditorPresented = true
@@ -141,7 +195,6 @@ public final class ModelSettingsViewModel: ObservableObject {
     public func dismissEditor() {
         isEditorPresented = false
         errorMessage = nil
-        connectionTestMessage = nil
         applyToForm(profile: nil)
     }
 
@@ -150,15 +203,22 @@ public final class ModelSettingsViewModel: ObservableObject {
             return
         }
         errorMessage = nil
-        connectionTestMessage = nil
         applyToForm(profile: nil)
     }
 
+    enum KeyStatus: String {
+        case saved = "API 密钥已保存"
+        case missing = "缺少 API 密钥"
+        case optional = "无需密钥（本地）"
+    }
+
+    func keyStatus(for profile: ModelProfile) -> KeyStatus {
+        if loadModelProfilesUseCase.apiKeyExists(for: profile) { return .saved }
+        return profile.requiresAPIKey ? .missing : .optional
+    }
+
     public func keyStatusText(for profile: ModelProfile) -> String {
-        if loadModelProfilesUseCase.apiKeyExists(for: profile) {
-            return "API 密钥已保存"
-        }
-        return profile.requiresAPIKey ? "缺少 API 密钥" : "无需密钥（本地）"
+        keyStatus(for: profile).rawValue
     }
 
     @discardableResult
@@ -172,16 +232,17 @@ public final class ModelSettingsViewModel: ObservableObject {
     }
 
     public func save() async {
-        guard !isSaving else {
+        guard !isSaving, !isDeleting else {
             return
         }
         isSaving = true
+        resetConnectionTest()
         errorMessage = nil
         defer { isSaving = false }
 
         do {
             _ = try await saveModelProfileUseCase.execute(
-                existingID: selectedProfile?.id,
+                existingID: selectedProfileID,
                 providerKind: providerKind,
                 baseURL: baseURL,
                 modelName: modelName,
@@ -207,13 +268,16 @@ public final class ModelSettingsViewModel: ObservableObject {
     }
 
     public func testConnection() async {
-        guard let testModelConnectionUseCase else {
+        guard !Task.isCancelled, !isTestingConnection, !isSaving, !isDeleting, let testModelConnectionUseCase else {
             return
         }
+        let token = UUID()
+        testRequest = token
         isTestingConnection = true
         errorMessage = nil
-        connectionTestMessage = nil
-        defer { isTestingConnection = false }
+        catalog.clearFeedback()
+        connectionFeedback = nil
+        defer { if testRequest == token { isTestingConnection = false } }
 
         do {
             let resolvedKey = resolveFormOrStoredAPIKey()
@@ -224,43 +288,27 @@ public final class ModelSettingsViewModel: ObservableObject {
                 modelName: modelName,
                 apiKey: resolvedKey
             )
-            connectionTestMessage = "连接成功 · \(result.modelName) · \(result.latencyMilliseconds) ms"
-            statusMessage = connectionTestMessage
+            guard !Task.isCancelled, testRequest == token else { return }
+            connectionFeedback = .success("连接成功 · \(result.modelName) · \(result.latencyMilliseconds) ms")
         } catch {
-            connectionTestMessage = "连接失败：\(error.localizedDescription)"
+            guard !Task.isCancelled, testRequest == token else { return }
+            connectionFeedback = .failure("连接失败，\(error.localizedDescription)")
         }
     }
 
     public func fetchRemoteModels() async {
-        guard let listRemoteModelsUseCase else {
+        guard !isFetchingModels, !isSaving, !isDeleting, let listRemoteModelsUseCase else {
             return
         }
-        isFetchingModels = true
         errorMessage = nil
-        defer { isFetchingModels = false }
-
-        do {
-            let resolvedKey = resolveFormOrStoredAPIKey()
-            let models = try await listRemoteModelsUseCase.execute(
-                providerKind: providerKind,
-                baseURL: baseURL,
-                apiKey: resolvedKey
-            )
-            fetchedModels = models
-            if models.isEmpty {
-                statusMessage = "远端未返回可选模型，请手动输入模型名。"
-            } else {
-                if modelName.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
-                    modelName = models[0]
-                }
-                statusMessage = "已拉取 \(models.count) 个可用模型。"
-            }
-        } catch {
-            errorMessage = error.localizedDescription
-        }
+        await catalog.load(
+            using: listRemoteModelsUseCase, provider: providerKind,
+            baseURL: baseURL, apiKey: resolveFormOrStoredAPIKey()
+        )
     }
 
     public func deleteProfile(id: String) async {
+        guard !isDeleting, !isSaving else { return }
         isDeleting = true
         errorMessage = nil
         defer { isDeleting = false }
@@ -292,6 +340,7 @@ public final class ModelSettingsViewModel: ObservableObject {
             return typed
         }
         if let selectedProfile,
+           selectedProfile.matchesEndpoint(provider: providerKind, address: baseURL),
            let stored = loadModelProfilesUseCase.readAPIKey(for: selectedProfile) {
             return stored.trimmingCharacters(in: .whitespacesAndNewlines)
         }
@@ -310,10 +359,12 @@ public final class ModelSettingsViewModel: ObservableObject {
     }
 
     private func applyToForm(profile: ModelProfile?) {
+        resetDiscovery()
         isApplyingProfileToForm = true
         defer { isApplyingProfileToForm = false }
 
         selectedProfileID = profile?.id
+        selectedProfileHasKey = profile.map { loadModelProfilesUseCase.apiKeyExists(for: $0) } ?? false
         providerKind = profile?.providerKind ?? .openAI
         apiProtocol = profile?.apiProtocol ?? (providerKind == .localOpenAI ? .openAIChatCompletions : .providerDefault)
         baseURL = profile?.baseURL ?? providerKind.defaultBaseURL
@@ -321,7 +372,5 @@ public final class ModelSettingsViewModel: ObservableObject {
         apiKey = ""
         contextWindowTokensText = profile?.contextWindowTokens.map(String.init) ?? ""
         supportsVision = profile?.supportsVision ?? false
-        fetchedModels = []
-        connectionTestMessage = nil
     }
 }

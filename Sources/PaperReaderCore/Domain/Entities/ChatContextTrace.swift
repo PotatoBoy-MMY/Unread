@@ -226,6 +226,25 @@ public struct ChatContextTrace: Codable, Equatable, Sendable {
     }
 }
 
+/// 仅记录实际发送片段的短摘录。编号在单条回答内有效，无法凭模型输出构造文件路径。
+public struct ChatEvidence: Codable, Equatable, Sendable {
+    public let number: Int
+    public let excerpt: String
+
+    public init(number: Int, excerpt: String) {
+        self.number = number
+        self.excerpt = String(excerpt.trimmingCharacters(in: .whitespacesAndNewlines).prefix(280))
+    }
+
+    public var marker: String { "【S\(number)】" }
+
+    init?(marker: String?, excerpt: String) {
+        guard let marker, marker.hasPrefix("【S"), marker.hasSuffix("】"),
+              let number = Int(marker.dropFirst(2).dropLast()), number > 0, !excerpt.isEmpty else { return nil }
+        self.init(number: number, excerpt: excerpt)
+    }
+}
+
 public struct ChatContextTraceEntry: Identifiable, Codable, Equatable, Sendable {
     public let id: String
     public let sourceType: ContextSourceType
@@ -240,6 +259,7 @@ public struct ChatContextTraceEntry: Identifiable, Codable, Equatable, Sendable 
     public let reason: String
     public let originalTokens: Int
     public let usedTokens: Int
+    public let evidence: ChatEvidence?
 
     public init(
         id: String,
@@ -254,7 +274,8 @@ public struct ChatContextTraceEntry: Identifiable, Codable, Equatable, Sendable 
         decision: ContextSourceDecision,
         reason: String,
         originalTokens: Int,
-        usedTokens: Int
+        usedTokens: Int,
+        evidence: ChatEvidence? = nil
     ) {
         self.id = id
         self.sourceType = sourceType
@@ -269,6 +290,7 @@ public struct ChatContextTraceEntry: Identifiable, Codable, Equatable, Sendable 
         self.reason = reason
         self.originalTokens = originalTokens
         self.usedTokens = usedTokens
+        self.evidence = evidence
     }
 
     public init(entry: ContextCompositionEntry) {
@@ -285,7 +307,8 @@ public struct ChatContextTraceEntry: Identifiable, Codable, Equatable, Sendable 
             decision: entry.decision,
             reason: entry.reason,
             originalTokens: entry.originalTokens,
-            usedTokens: entry.usedTokens
+            usedTokens: entry.usedTokens,
+            evidence: entry.evidence
         )
     }
 }

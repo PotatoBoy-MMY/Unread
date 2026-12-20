@@ -24,13 +24,15 @@ struct ProjectsView: View {
     var body: some View {
         let tokens = themeManager.tokens(for: colorScheme)
 
-        VStack(alignment: .leading, spacing: PaperSpacing.lg) {
-            header(tokens: tokens)
-            PaperDivider(tokens: tokens, strength: .standard)
-            createProjectBar(tokens: tokens)
-            projectList(tokens: tokens)
+        GeometryReader { proxy in
+            VStack(alignment: .leading, spacing: PaperSpacing.lg) {
+                header(tokens: tokens)
+                PaperDivider(tokens: tokens, strength: .standard)
+                createProjectBar(tokens: tokens, width: proxy.size.width)
+                projectList(tokens: tokens)
+            }
+            .padding(24)
         }
-        .padding(24)
         .background(tokens.backgroundPrimary)
         .task {
             await viewModel.load()
@@ -94,21 +96,21 @@ struct ProjectsView: View {
         }
     }
 
-    private func createProjectBar(tokens: ThemeTokens) -> some View {
+    private func createProjectBar(tokens: ThemeTokens, width: CGFloat) -> some View {
         PaperCard(tokens: tokens, padding: PaperSpacing.md, borderStrength: .standard) {
             HStack(spacing: PaperSpacing.sm) {
                 TextField("项目名称", text: $viewModel.newProjectName)
                     .textFieldStyle(.roundedBorder)
-                    .frame(width: 180)
+                    .frame(width: min(180, max(110, width * 0.22)))
                     .focused($isCreatingProjectNameFocused)
                     .onSubmit {
                         guard !isCreateDisabled else { return }
                         Task { await viewModel.createProject() }
                     }
 
-                paperPicker(tokens: tokens)
+                paperPicker(tokens: tokens, maxLabelWidth: min(220, max(80, width - 540)))
 
-                TextField("描述（可选）", text: $viewModel.newProjectDescription, axis: .vertical)
+                TextField("研究目标（可选）", text: $viewModel.newProjectDescription, axis: .vertical)
                     .textFieldStyle(.roundedBorder)
                     .lineLimit(1...3)
 
@@ -128,6 +130,7 @@ struct ProjectsView: View {
                     }
                 }
                 .buttonStyle(PaperGlassButtonStyle(.primary, compact: true))
+                .fixedSize()
                 .disabled(isCreateDisabled)
             }
         }
@@ -148,7 +151,7 @@ struct ProjectsView: View {
     }
 
     /// 主论文选择下拉菜单
-    private func paperPicker(tokens: ThemeTokens) -> some View {
+    private func paperPicker(tokens: ThemeTokens, maxLabelWidth: CGFloat) -> some View {
         let selectedTitle = viewModel.selectedMainPaperID.flatMap { selectedID in
             viewModel.availablePapers.first(where: { $0.id == selectedID })?.title
         }
@@ -159,7 +162,7 @@ struct ProjectsView: View {
             systemImage: "doc.text",
             prominence: .secondary,
             size: .compact,
-            maxLabelWidth: 220
+            maxLabelWidth: maxLabelWidth
         ) {
             if viewModel.availablePapers.isEmpty {
                 Button("论文库中暂无论文") {}
@@ -185,6 +188,7 @@ struct ProjectsView: View {
             }
         }
         .disabled(viewModel.isCreating || viewModel.availablePapers.isEmpty)
+        .help(selectedTitle ?? "主论文")
         .accessibilityLabel("主论文")
     }
 
@@ -279,7 +283,7 @@ struct ProjectsView: View {
                     }
 
                     VStack(alignment: .leading, spacing: 6) {
-                        Text("描述")
+                        Text("研究目标")
                             .font(.caption.weight(.medium))
                             .foregroundStyle(tokens.textSecondary)
                         TextEditor(text: $viewModel.editingProjectDescription)

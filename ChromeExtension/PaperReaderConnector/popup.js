@@ -40,6 +40,7 @@ let savedPaperID = null;
 let savedFolderID = null;
 let isPickerOpen = false;
 let isBusy = false;
+let connectionGeneration = 0;
 let activeIndex = 0;
 let visibleOptions = [];
 
@@ -54,7 +55,9 @@ document.addEventListener("DOMContentLoaded", async () => {
 });
 
 function validatePort(value) {
-  const num = Number.parseInt(String(value).trim(), 10);
+  const text = String(value).trim();
+  if (!/^[0-9]+$/.test(text)) return null;
+  const num = Number(text);
   if (!Number.isInteger(num) || num < 1024 || num > 65535) {
     return null;
   }
@@ -79,6 +82,7 @@ async function loadSavedPort() {
 }
 
 async function applyPortFromInput() {
+  if (isBusy) return;
   const valid = validatePort(portInputEl?.value);
   if (valid === null) {
     setMessage("端口必须是 1024-65535 整数。", true);
@@ -87,8 +91,16 @@ async function applyPortFromInput() {
     }
     return;
   }
+  if (connectorPort !== valid) {
+    savedPaperID = null;
+    savedFolderID = null;
+    selectedFolderID = null;
+    saveButton.textContent = "保存论文";
+  }
   connectorPort = valid;
   portInputEl.value = String(valid);
+  setMessage("");
+  const connecting = initializeConnector();
   try {
     if (typeof chrome !== "undefined" && chrome.storage?.local) {
       await chrome.storage.local.set({ [PORT_STORAGE_KEY]: valid });
@@ -96,9 +108,7 @@ async function applyPortFromInput() {
   } catch {
     // 即使持久化失败仍按当前端口尝试重连
   }
-  setMessage("");
-  statusEl.textContent = "正在连接本机服务...";
-  await initializeConnector();
+  await connecting;
 }
 
 function bindEvents() {
@@ -107,7 +117,7 @@ function bindEvents() {
   });
 
   portInputEl?.addEventListener("keydown", (event) => {
-    if (event.key === "Enter") {
+    if (event.key === "Enter" && !event.isComposing && event.keyCode !== 229) {
       event.preventDefault();
       void applyPortFromInput();
     }
@@ -128,7 +138,7 @@ function bindEvents() {
   });
 
   folderSearch.addEventListener("keydown", (event) => {
-    if (!isPickerOpen) {
+    if (!isPickerOpen || event.isComposing || event.keyCode === 229) {
       return;
     }
 
@@ -172,6 +182,7 @@ function bindEvents() {
   });
 
   document.addEventListener("keydown", (event) => {
+    if (event.defaultPrevented || event.isComposing || event.keyCode === 229) return;
     if (event.key === "Escape" && isPickerOpen) {
       event.preventDefault();
       closePicker({ restoreFocus: true });
@@ -182,7 +193,7 @@ function bindEvents() {
       event.key === "Enter" &&
       !isPickerOpen &&
       !saveButton.disabled &&
-      document.activeElement !== folderTrigger
+      (event.target === document.body || event.target === document.documentElement || event.target === document)
     ) {
       event.preventDefault();
       saveButton.click();
@@ -213,16 +224,16 @@ function bindEvents() {
           folderID: selectedFolderID
         })
       });
-      const result = await response.json().catch(() => ({}));
+      const result = (await response.json().catch(() => null)) ?? {};
 
-      if (!response.ok || result.ok === false) {
+      if (!response.ok || result.ok !== true || !normalizeFolderID(result.paperID)) {
         if (response.status === 404) {
           await loadFolders({ applyDefault: false });
         }
-        throw new Error(result.error || `保存失败：${response.status}`);
+        throw new Error(result.error || (response.ok ? "未确认保存结果，请检查本机论文库。" : `保存失败：${response.status}`));
       }
 
-      savedPaperID = typeof result.paperID === "string" && result.paperID ? result.paperID : null;
+      savedPaperID = normalizeFolderID(result.paperID);
       savedFolderID = normalizeFolderID(result.folderID !== undefined ? result.folderID : selectedFolderID);
       selectedFolderID = savedFolderID;
 
@@ -244,29 +255,41 @@ function bindEvents() {
 }
 
 async function initializeConnector() {
+  const generation = ++connectionGeneration;
+  const baseURL = connectorBaseURL();
+  isConnected = false;
+  closePicker();
+  syncControls();
+  statusEl.textContent = "正在连接本机服务...";
   try {
-    const response = await fetch(`${connectorBaseURL()}/connector/ping`);
-    if (!response.ok) {
+    const response = await fetch(`${baseURL}/connector/ping`);
+    const ping = await response.json().catch(() => ({}));
+    if (generation !== connectionGeneration) return;
+    if (!response.ok || ping?.ok !== true) {
       throw new Error("服务未就绪");
     }
+    if (!await loadFolders({ applyDefault: !savedPaperID, generation, legacy: !(ping.apiVersion >= 2) })) return;
+    if (generation !== connectionGeneration) return;
     isConnected = true;
     statusEl.textContent = `本机服务已连接 (:${connectorPort})`;
-    await loadFolders({ applyDefault: true });
+    renderFolderTrigger();
   } catch {
+    if (generation !== connectionGeneration) return;
     isConnected = false;
     folders = [];
     selectedFolderID = null;
     statusEl.textContent = "请先打开不读论文";
     renderFolderTrigger();
   } finally {
-    syncControls();
+    if (generation === connectionGeneration) syncControls();
   }
 }
 
-async function loadFolders({ applyDefault }) {
+async function loadFolders({ applyDefault, generation = connectionGeneration, legacy = false }) {
   try {
     const response = await fetch(`${connectorBaseURL()}/connector/folders`);
-    if (response.status === 404) {
+    if (generation !== connectionGeneration) return;
+    if (response.status === 404 && legacy) {
       folders = [];
       if (applyDefault) {
         selectedFolderID = null;
@@ -275,15 +298,17 @@ async function loadFolders({ applyDefault }) {
       if (isPickerOpen) {
         renderFolderList();
       }
-      return;
+      return true;
     }
 
     const result = await response.json().catch(() => ({}));
-    if (!response.ok || result.ok === false) {
-      throw new Error(result.error || `加载文件夹失败：${response.status}`);
+    if (generation !== connectionGeneration) return;
+    if (!response.ok || result?.ok !== true || !Array.isArray(result.folders) ||
+        result.folders.some(folder => !normalizeFolderID(folder?.id) || typeof folder.name !== "string")) {
+      throw new Error("文件夹列表不可用");
     }
 
-    folders = Array.isArray(result.folders) ? result.folders : [];
+    folders = result.folders;
     const lastFolderID = normalizeFolderID(result.lastFolderID);
 
     if (applyDefault) {
@@ -296,19 +321,22 @@ async function loadFolders({ applyDefault }) {
     if (isPickerOpen) {
       renderFolderList();
     }
+    return true;
   } catch {
+    if (generation !== connectionGeneration) return;
+    isConnected = false;
     folders = [];
-    if (applyDefault || (selectedFolderID && !hasFolder(selectedFolderID))) {
-      selectedFolderID = null;
-    }
+    closePicker();
+    statusEl.textContent = "文件夹加载失败，请重新连接";
     renderFolderTrigger();
-    if (isPickerOpen) {
-      renderFolderList();
-    }
+    syncControls();
+    return false;
   }
 }
 
 function syncControls() {
+  portApplyEl.disabled = isBusy;
+  portInputEl.disabled = isBusy;
   folderTrigger.disabled = !isConnected || isBusy;
   saveButton.disabled = isBusy || Boolean(savedPaperID) || !isConnected || !currentCandidate?.pdfURL;
 }
@@ -484,6 +512,7 @@ function updateActiveOptionUI({ scrollIntoView }) {
 }
 
 async function handleFolderSelect(nextFolderID) {
+  if (!isConnected || isBusy) return;
   const normalizedNext = normalizeFolderID(nextFolderID);
   closePicker();
 
@@ -515,9 +544,9 @@ async function handleFolderSelect(nextFolderID) {
         targetFolderID: normalizedNext
       })
     });
-    const result = await response.json().catch(() => ({}));
+    const result = (await response.json().catch(() => null)) ?? {};
 
-    if (!response.ok || result.ok === false) {
+    if (!response.ok || result.ok !== true || result.paperID !== savedPaperID) {
       if (response.status === 404) {
         await loadFolders({ applyDefault: false });
       }

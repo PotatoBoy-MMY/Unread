@@ -2,7 +2,7 @@
 //  SQLiteDatabase.swift
 //  PaperReaderCore
 //
-//  作用：封装本机 SQLite3 数据库连接、串行队列事务、FTS5 全文索引及版本化 Schema 迁移（V1-V24）。
+//  作用：封装本机 SQLite3 数据库连接、串行队列事务、FTS5 全文索引及版本化 Schema 迁移。
 //  运行：由 AppContainer 在应用启动时以 Application Support 下的 sqlite 文件初始化。
 //  输入：SQL 语句与参数绑定（SQLiteBinding）。
 //  输出：查询结果行字典或事务执行结果。
@@ -246,6 +246,12 @@ public final class SQLiteDatabase: @unchecked Sendable {
         }
         if !appliedVersions.contains(24) {
             try applyMigration(version: 24, migrateV24)
+        }
+        if !appliedVersions.contains(25) {
+            try applyMigration(version: 25, migrateV25)
+        }
+        if !appliedVersions.contains(26) {
+            try applyMigration(version: 26, migrateV26)
         }
     }
 
@@ -1033,6 +1039,15 @@ public final class SQLiteDatabase: @unchecked Sendable {
         UPDATE chat_sessions
         SET thinking_enabled = 1;
         """)
+    }
+
+    /// 旧对话保留原有语义。项目新问题记录发送时的文档位置与检索范围。
+    private func migrateV25() throws {
+        try addColumnIfNeeded(table: "chat_messages", column: "project_turn_json", definition: "TEXT")
+    }
+
+    private func migrateV26() throws {
+        try addColumnIfNeeded(table: "papers", column: "reading_seconds", definition: "REAL NOT NULL DEFAULT 0")
     }
 
     private func supportsFTS5() -> Bool {

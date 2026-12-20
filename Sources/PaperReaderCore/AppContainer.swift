@@ -23,6 +23,7 @@ public final class AppContainer {
     let resolveAttachmentFileUseCase: ResolveAttachmentFileUseCase
     let loadPaperForReadingUseCase: LoadPaperForReadingUseCase
     let saveReaderStateUseCase: SaveReaderStateUseCase
+    let readingTimeTracker: ReadingTimeTracker
     let loadChatUseCase: LoadChatUseCase
     let createChatSessionUseCase: CreateChatSessionUseCase
     let saveChatSessionConfigurationUseCase: SaveChatSessionConfigurationUseCase
@@ -136,6 +137,7 @@ public final class AppContainer {
         resolveAttachmentFileUseCase: ResolveAttachmentFileUseCase,
         loadPaperForReadingUseCase: LoadPaperForReadingUseCase,
         saveReaderStateUseCase: SaveReaderStateUseCase,
+        recordReadingTimeUseCase: RecordReadingTimeUseCase,
         loadChatUseCase: LoadChatUseCase,
         createChatSessionUseCase: CreateChatSessionUseCase,
         saveChatSessionConfigurationUseCase: SaveChatSessionConfigurationUseCase,
@@ -246,6 +248,7 @@ public final class AppContainer {
         self.resolveAttachmentFileUseCase = resolveAttachmentFileUseCase
         self.loadPaperForReadingUseCase = loadPaperForReadingUseCase
         self.saveReaderStateUseCase = saveReaderStateUseCase
+        self.readingTimeTracker = ReadingTimeTracker(recorder: recordReadingTimeUseCase)
         self.loadChatUseCase = loadChatUseCase
         self.createChatSessionUseCase = createChatSessionUseCase
         self.saveChatSessionConfigurationUseCase = saveChatSessionConfigurationUseCase
@@ -349,7 +352,11 @@ public final class AppContainer {
     }
 
     public static func makeLive() throws -> AppContainer {
-        let storage = try LocalFileStorageService.applicationSupport()
+        try makeLive(storage: LocalFileStorageService.applicationSupport(), connectServices: true)
+    }
+
+    /// 让冒烟测试使用独立文库，验证迁移时不接触用户数据或本机的模型配置。
+    package static func makeLive(storage: LocalFileStorageService, connectServices: Bool = false) throws -> AppContainer {
         let databaseURL = storage.baseURL.appendingPathComponent("paperreader.sqlite", isDirectory: false)
         let database = try SQLiteDatabase(url: databaseURL)
 
@@ -465,13 +472,15 @@ public final class AppContainer {
         let mcpService = DefaultMCPService(serverRepository: mcpServerRepository, keychainService: keychainService)
 
         // 异步后台加载已配置的 MCP 服务器
-        Task {
-            do {
-                try await mcpService.reloadServers()
-            } catch {
-                #if DEBUG
-                print("[AppContainer] 初始化 MCP 服务失败: \(error.localizedDescription)")
-                #endif
+        if connectServices {
+            Task {
+                do {
+                    try await mcpService.reloadServers()
+                } catch {
+                    #if DEBUG
+                    print("[AppContainer] 初始化 MCP 服务失败: \(error.localizedDescription)")
+                    #endif
+                }
             }
         }
 
@@ -638,6 +647,7 @@ public final class AppContainer {
                 return paper
             }
         )
+        if connectServices {
             do {
                 try browserConnectorServer.start()
             } catch {
@@ -645,10 +655,11 @@ public final class AppContainer {
                 print("[AppContainer] 浏览器抓取服务启动失败: \(error.localizedDescription)")
                 #endif
             }
-            let appUpdateFeedService = GitHubReleaseUpdateService()
-            let appUpdateInstallService = MacOSAppUpdateInstallService()
-            let checkForAppUpdateUseCase = CheckForAppUpdateUseCase(feedService: appUpdateFeedService)
-            let performAppUpdateUseCase = PerformAppUpdateUseCase(installService: appUpdateInstallService)
+        }
+        let appUpdateFeedService = GitHubReleaseUpdateService()
+        let appUpdateInstallService = MacOSAppUpdateInstallService()
+        let checkForAppUpdateUseCase = CheckForAppUpdateUseCase(feedService: appUpdateFeedService)
+        let performAppUpdateUseCase = PerformAppUpdateUseCase(installService: appUpdateInstallService)
 
         return AppContainer(
             runtimeConfiguration: .localOpenSource,
@@ -667,9 +678,11 @@ public final class AppContainer {
                 attachmentRepository: attachmentRepository,
                 readerStateRepository: readerStateRepository,
                 fileStorageService: storage,
-                sourceTextExtractionService: sourceTextExtractionService
+                sourceTextExtractionService: sourceTextExtractionService,
+                excerptLocator: PDFKitExcerptLocator()
             ),
             saveReaderStateUseCase: SaveReaderStateUseCase(readerStateRepository: readerStateRepository),
+            recordReadingTimeUseCase: RecordReadingTimeUseCase(repository: paperRepository),
             loadChatUseCase: LoadChatUseCase(chatRepository: chatRepository),
             createChatSessionUseCase: CreateChatSessionUseCase(chatRepository: chatRepository),
             saveChatSessionConfigurationUseCase: SaveChatSessionConfigurationUseCase(chatRepository: chatRepository),
@@ -900,7 +913,6 @@ public final class AppContainer {
 
     public func flushPendingStateBeforeTerminate(timeoutNanoseconds: UInt64 = 2_500_000_000) async {
         let handlers = Array(beforeTerminateFlushHandlers.values)
-        guard !handlers.isEmpty else { return }
         final class ResumeGate: @unchecked Sendable {
             private let lock = NSLock()
             private var resumed = false
@@ -925,6 +937,7 @@ public final class AppContainer {
         await withCheckedContinuation { (continuation: CheckedContinuation<Void, Never>) in
             let gate = ResumeGate(continuation)
             Task { @MainActor in
+                await readingTimeTracker.finish()
                 for handler in handlers {
                     await handler()
                 }

@@ -92,8 +92,7 @@ public struct DefaultLLMToolExecutor: LLMToolExecutor {
     }
 
     public func getTools(for context: LLMToolExecutionContext) async -> [LLMTool] {
-        let hasCurrentPaper = !context.session.paperID.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
-            && context.session.sessionScope != .project
+        let hasCurrentPaper = !context.currentPaperID.isEmpty
         let hasProjectContext = (context.projectID ?? context.session.projectID) != nil
         return await buildTools(
             hasCurrentPaper: hasCurrentPaper,
@@ -229,7 +228,7 @@ public struct DefaultLLMToolExecutor: LLMToolExecutor {
         if paperRepository != nil {
             staticTools.append(LLMTool(
                 name: ToolName.searchLibraryPapers,
-                description: "Search across the user's local paper library by title, authors, tags, year, or indexed full text.",
+                description: "Search local paper metadata or full text. Project chats are limited to files in the active project.",
                 parameters: .object([
                     "type": .string("object"),
                     "additionalProperties": .bool(false),
@@ -361,14 +360,14 @@ public struct DefaultLLMToolExecutor: LLMToolExecutor {
             return (toolError(tool: ToolName.searchPaperText, error: "query is too long."), true)
         }
 
-        let rawScope = arguments["scope"]?.stringValue ?? "current"
+        let rawScope = arguments["scope"]?.stringValue ?? (context.session.sessionScope == .project ? "project" : "current")
         guard rawScope == "current" || rawScope == "project" else {
             return (toolError(tool: ToolName.searchPaperText, error: "scope must be current or project."), true)
         }
         let effectiveProjectID = context.projectID ?? context.session.projectID
         let isProjectSession = context.session.sessionScope == .project
             || context.session.paperID.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
-        let scope = (rawScope == "current" && isProjectSession) ? "project" : rawScope
+        let scope = (rawScope == "current" && isProjectSession && context.currentPaperID.isEmpty) ? "project" : rawScope
         guard scope != "project" || effectiveProjectID != nil else {
             return (toolError(tool: ToolName.searchPaperText, error: "No active project for project search."), true)
         }
@@ -474,7 +473,7 @@ public struct DefaultLLMToolExecutor: LLMToolExecutor {
            (attachments.isEmpty ? policy.excludes(paperID: paper.id, attachmentID: nil) : visibleAttachments.isEmpty) {
             return (toolError(tool: ToolName.getPaperOutline, error: "Target paper is excluded from the active project."), true)
         }
-        let activeAttachmentID = (targetPaperID == context.session.paperID
+        let activeAttachmentID = (targetPaperID == context.currentPaperID
             ? context.currentAttachmentID.flatMap { id in visibleAttachments.first(where: { $0.id == id })?.id }
             : nil)
             ?? visibleAttachments.first(where: { $0.id == paper.mainAttachmentID })?.id
@@ -503,7 +502,7 @@ public struct DefaultLLMToolExecutor: LLMToolExecutor {
             year: paper.year,
             venue: paper.venue,
             doi: paper.doi,
-            abstract: paper.abstract,
+            abstract: policy.excludes(paperID: paper.id, attachmentID: nil) ? nil : paper.abstract,
             attachments: visibleAttachments.map {
                 PaperOutlineAttachmentPayload(
                     attachmentID: $0.id,
@@ -565,7 +564,7 @@ public struct DefaultLLMToolExecutor: LLMToolExecutor {
             } else {
                 nil
             }
-            resolvedAttachment = (targetPaperID == context.session.paperID
+            resolvedAttachment = (targetPaperID == context.currentPaperID
                 ? context.currentAttachmentID.flatMap { id in visibleAttachments.first(where: { $0.id == id }) }
                 : nil)
                 ?? mainAttachment.flatMap { main in visibleAttachments.first(where: { $0.id == main.id }) }
@@ -651,7 +650,7 @@ public struct DefaultLLMToolExecutor: LLMToolExecutor {
                     )
                 }
             }
-            if let paperNoteRepository {
+            if let paperNoteRepository, !policy.excludes(paperID: targetPaperID, attachmentID: nil) {
                 let notes = (try? await paperNoteRepository.list(paperID: targetPaperID)) ?? []
                 let specificNoteID = arguments["note_id"]?.stringValue?.trimmingCharacters(in: .whitespacesAndNewlines)
                 for note in notes.prefix(10) {
@@ -722,9 +721,19 @@ public struct DefaultLLMToolExecutor: LLMToolExecutor {
 
         let policy = try await exclusionPolicy(for: context)
         let allPapers = try await paperRepository.list()
+        let memberIDs: Set<String>?
+        if context.session.sessionScope == .project {
+            guard let id = context.session.projectID, context.projectID == nil || context.projectID == id else {
+                return (toolError(tool: ToolName.searchLibraryPapers, error: "缺少有效的项目。"), true)
+            }
+            memberIDs = Set(try await buildProjectContextUseCase.memberPaperIDs(projectID: id))
+        } else {
+            memberIDs = nil
+        }
         var visiblePapers: [Paper] = []
         var scopes: [PaperTextSearchScope] = []
         for paper in allPapers {
+            if let memberIDs, !memberIDs.contains(paper.id) { continue }
             if policy.excludes(paperID: paper.id, attachmentID: nil) {
                 continue
             }
@@ -835,8 +844,11 @@ public struct DefaultLLMToolExecutor: LLMToolExecutor {
             guard let visualContextProvider else {
                 return (toolError(tool: ToolName.analyzeCurrentVisual, error: "No visual context provider is configured."), true)
             }
-            let currentPaperID = context.session.paperID.trimmingCharacters(in: .whitespacesAndNewlines)
-            guard !currentPaperID.isEmpty, context.session.sessionScope != .project else {
+            let currentPaperID = context.currentPaperID
+            let policy = try await exclusionPolicy(for: context)
+            guard !currentPaperID.isEmpty,
+                  !policy.excludes(paperID: currentPaperID, attachmentID: context.currentAttachmentID),
+                  try await resolveAllowedPaperID(requestedPaperID: currentPaperID, context: context) != nil else {
                 return (toolError(tool: ToolName.analyzeCurrentVisual, error: "当前为项目级对话，未附带图片且未打开具体论文页面，无法执行视觉分析。"), true)
             }
             asset = try await visualContextProvider.prepareCurrentVisual(
@@ -931,7 +943,7 @@ public struct DefaultLLMToolExecutor: LLMToolExecutor {
 
         let snapshot = try await buildProjectContextUseCase.execute(
             projectID: projectID,
-            currentPaperID: context.session.paperID,
+            currentPaperID: context.currentPaperID,
             maxRelatedPapers: nil
         )
         let payload = ProjectContextPayload(
@@ -974,56 +986,39 @@ public struct DefaultLLMToolExecutor: LLMToolExecutor {
     }
 
     private func resolveAllowedPaperID(requestedPaperID: String?, context: LLMToolExecutionContext) async throws -> String? {
-        let currentPaperID = context.session.paperID.trimmingCharacters(in: .whitespacesAndNewlines)
-        let effectiveProjectID = context.projectID ?? context.session.projectID
+        let current = context.currentPaperID.trimmingCharacters(in: .whitespacesAndNewlines)
+        let target = requestedPaperID?.trimmingCharacters(in: .whitespacesAndNewlines)
+        let selected = target.flatMap { $0.isEmpty ? nil : $0 } ?? current
         let policy = try await exclusionPolicy(for: context)
-
-        var allowedIDs: [String] = []
-        if !currentPaperID.isEmpty, await isPaperAccessible(currentPaperID, policy: policy) {
-            allowedIDs.append(currentPaperID)
+        if context.session.sessionScope == .paper, !selected.isEmpty, selected == current {
+            return await isPaperAccessible(selected, policy: policy) ? selected : nil
         }
-        if let effectiveProjectID {
-            let snapshot = try await buildProjectContextUseCase.execute(
-                projectID: effectiveProjectID,
-                currentPaperID: currentPaperID,
-                maxRelatedPapers: nil
-            )
-            for item in snapshot.papers {
-                if await isPaperAccessible(item.paper.id, policy: policy) {
-                    allowedIDs.append(item.paper.id)
-                }
-            }
+        guard let projectID = context.projectID ?? context.session.projectID else { return nil }
+        let members = try await buildProjectContextUseCase.memberPaperIDs(projectID: projectID)
+        if !selected.isEmpty {
+            guard members.contains(selected), await isPaperAccessible(selected, policy: policy) else { return nil }
+            return selected
         }
-
-        if let requested = requestedPaperID?.trimmingCharacters(in: .whitespacesAndNewlines),
-           !requested.isEmpty {
-            return allowedIDs.contains(requested) ? requested : nil
-        }
-        return allowedIDs.first
+        for id in members where await isPaperAccessible(id, policy: policy) { return id }
+        return nil
     }
 
     private func sourcePaperIDs(scope: String, context: LLMToolExecutionContext) async throws -> [String] {
-        let currentPaperID = context.session.paperID.trimmingCharacters(in: .whitespacesAndNewlines)
+        if scope != "project" {
+            guard !context.currentPaperID.isEmpty,
+                  let id = try await resolveAllowedPaperID(requestedPaperID: context.currentPaperID, context: context) else { return [] }
+            return [id]
+        }
+        guard let projectID = context.projectID ?? context.session.projectID else { return [] }
         let policy = try await exclusionPolicy(for: context)
-        var ids: [String] = []
-        if !currentPaperID.isEmpty, await isPaperAccessible(currentPaperID, policy: policy) {
-            ids.append(currentPaperID)
+        var ids = try await buildProjectContextUseCase.memberPaperIDs(projectID: projectID)
+        if context.session.sessionScope == .paper, !context.currentPaperID.isEmpty, !ids.contains(context.currentPaperID) {
+            ids.insert(context.currentPaperID, at: 0)
         }
-        guard scope == "project", let projectID = context.projectID ?? context.session.projectID else {
-            return ids
-        }
-
-        let snapshot = try await buildProjectContextUseCase.execute(
-            projectID: projectID,
-            currentPaperID: currentPaperID,
-            maxRelatedPapers: nil
-        )
-        for item in snapshot.papers {
-            if await isPaperAccessible(item.paper.id, policy: policy) {
-                ids.append(item.paper.id)
-            }
-        }
-        return Array(NSOrderedSet(array: ids).compactMap { $0 as? String })
+        guard policy.hasExclusions else { return ids }
+        var allowed: [String] = []
+        for id in ids where await isPaperAccessible(id, policy: policy) { allowed.append(id) }
+        return allowed
     }
 
     private func pageLabel(start: Int, end: Int) -> String {

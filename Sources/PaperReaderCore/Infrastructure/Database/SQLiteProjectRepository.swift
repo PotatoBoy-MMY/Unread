@@ -175,6 +175,7 @@ public final class SQLiteProjectRepository: ProjectRepository, @unchecked Sendab
                 bindings: [.text(projectID), .text(paperID), .text(projectID), .text(paperID)]
             )
             if changes > 0 {
+                try transaction.invalidateProjectSummaries(projectID)
                 try transaction.execute(
                     """
                     DELETE FROM project_source_preferences
@@ -205,7 +206,7 @@ public final class SQLiteProjectRepository: ProjectRepository, @unchecked Sendab
             """,
             bindings: [.text(projectID)]
         )
-        return try rows.map(PaperRowMapper.fromRow)
+        return try rows.map(Paper.fromRow)
     }
 
     public func paperRefs(projectID: String) async throws -> [ProjectPaperRef] {
@@ -236,27 +237,6 @@ public final class SQLiteProjectRepository: ProjectRepository, @unchecked Sendab
             bindings: [.text(paperID)]
         )
         return try rows.map(ResearchProject.fromRow)
-    }
-}
-
-private enum PaperRowMapper {
-    static func fromRow(_ row: [String: SQLiteValue]) throws -> Paper {
-        let statusRaw = row.optionalText("reading_status") ?? PaperReadingStatus.unread.rawValue
-        return Paper(
-            id: try row.requiredText("id"),
-            title: try row.requiredText("title"),
-            authors: JSONCoding.decodeStrings(try row.requiredText("authors_json")),
-            year: row.optionalInt("year"),
-            venue: row.optionalText("venue"),
-            doi: row.optionalText("doi"),
-            abstract: row.optionalText("abstract"),
-            tags: JSONCoding.decodeStrings(try row.requiredText("tags_json")),
-            mainAttachmentID: row.optionalText("main_attachment_id"),
-            readingStatus: PaperReadingStatus(rawValue: statusRaw) ?? .unread,
-            lastOpenedAt: row.optionalText("last_opened_at").map(DateCoding.decode),
-            createdAt: DateCoding.decode(try row.requiredText("created_at")),
-            updatedAt: DateCoding.decode(try row.requiredText("updated_at"))
-        )
     }
 }
 

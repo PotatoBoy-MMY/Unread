@@ -212,8 +212,8 @@ public final class SQLiteChatRepository: ChatRepository, @unchecked Sendable {
 
     private static let insertMessage = """
         INSERT INTO chat_messages (
-            id, session_id, role, content, reasoning_content, context_refs_json, attachments_json, token_usage_json, context_trace_json, created_at
-        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?);
+            id, session_id, role, content, reasoning_content, context_refs_json, attachments_json, token_usage_json, context_trace_json, project_turn_json, created_at
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?);
         """
 
     public func appendMessage(_ message: ChatMessage) async throws {
@@ -336,6 +336,7 @@ private extension ChatMessage {
             .text(JSONCoding.encode(attachments, fallback: "[]")),
             tokenUsage.map { .text(JSONCoding.encode($0)) } ?? .null,
             contextTrace.map { .text(JSONCoding.encode($0)) } ?? .null,
+            projectTurn.map { .text(JSONCoding.encode($0)) } ?? .null,
             .text(DateCoding.encode(createdAt))
         ]
     }
@@ -351,6 +352,7 @@ private extension ChatMessage {
             attachments: JSONCoding.decode([ChatMessageAttachment].self, from: row.optionalText("attachments_json")) ?? [],
             tokenUsage: JSONCoding.decode(TokenUsage.self, from: row.optionalText("token_usage_json")),
             contextTrace: JSONCoding.decode(ChatContextTrace.self, from: row.optionalText("context_trace_json")),
+            projectTurn: JSONCoding.decode(ProjectTurnContext.self, from: row.optionalText("project_turn_json")),
             createdAt: DateCoding.decode(try row.requiredText("created_at"))
         )
     }

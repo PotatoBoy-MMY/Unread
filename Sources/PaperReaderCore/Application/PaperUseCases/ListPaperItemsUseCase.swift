@@ -43,6 +43,7 @@ public enum PaperLibraryItemLoader {
         var items: [PaperLibraryItem] = []
         items.reserveCapacity(papers.count)
         for paper in papers {
+            try Task.checkCancellation()
             let paperAttachment = try await attachmentRepository.mainAttachment(for: paper)
             let supplementaryAttachments = try await attachmentRepository.supplementaryAttachments(for: paper.id)
             let readerState: ReaderState?

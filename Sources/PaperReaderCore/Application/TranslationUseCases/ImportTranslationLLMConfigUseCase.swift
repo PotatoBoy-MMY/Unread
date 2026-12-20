@@ -56,11 +56,12 @@ public struct ImportTranslationLLMConfigUseCase: Sendable {
             serviceKind: serviceKind,
             targetLanguage: targetLanguage,
             llmProviderKind: profile.providerKind,
-            llmBaseURL: profile.baseURL,
+            llmBaseURL: profile.baseURL ?? "",
             llmModelName: profile.modelName,
             llmAPIKey: apiKey,
             llmTemperature: profile.temperature,
-            llmAPIProtocol: profile.apiProtocol
+            llmAPIProtocol: profile.apiProtocol,
+            retainExistingLLMKey: false
         )
     }
 }

@@ -9,5 +9,15 @@ public protocol FolderRepository: Sendable {
     func children(of parentID: String?) async throws -> [Folder]
     func addPaper(folderID: String, paperID: String) async throws
     func removePaper(folderID: String, paperID: String) async throws
+    func reassignPaper(_ paperID: String, removingFrom sources: [String], addingTo destination: String?) async throws
     func paperIDs(folderID: String) async throws -> [String]
+}
+
+public extension FolderRepository {
+    func reassignPaper(_ paperID: String, removingFrom sources: [String], addingTo destination: String?) async throws {
+        if let destination { try await addPaper(folderID: destination, paperID: paperID) }
+        for source in sources where source != destination {
+            try await removePaper(folderID: source, paperID: paperID)
+        }
+    }
 }

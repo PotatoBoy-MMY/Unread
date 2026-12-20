@@ -107,8 +107,15 @@ public struct MovePaperToFolderUseCase: Sendable {
         self.folderRepository = folderRepository
     }
 
-    public func execute(paperID: String, folderID: String) async throws {
-        try await folderRepository.addPaper(folderID: folderID, paperID: paperID)
+    public func execute(paperID: String, folderID: String, from source: String? = nil) async throws {
+        guard let source, source != folderID else {
+            try await folderRepository.addPaper(folderID: folderID, paperID: paperID)
+            return
+        }
+        let folders = try await folderRepository.list()
+        let branch = FolderHierarchy.subtreeIDs(rootID: source, in: folders)
+        try Task.checkCancellation()
+        try await folderRepository.reassignPaper(paperID, removingFrom: branch, addingTo: folderID)
     }
 }
 
@@ -127,9 +134,8 @@ public struct RemovePaperFromFolderUseCase: Sendable {
             return
         }
         let allFolders = try await folderRepository.list()
-        for targetFolderID in FolderHierarchy.subtreeIDs(rootID: folderID, in: allFolders) {
-            try await folderRepository.removePaper(folderID: targetFolderID, paperID: paperID)
-        }
+        let branch = FolderHierarchy.subtreeIDs(rootID: folderID, in: allFolders)
+        try await folderRepository.reassignPaper(paperID, removingFrom: branch, addingTo: nil)
     }
 }
 
@@ -160,12 +166,8 @@ public struct ReassignPaperFolderUseCase: Sendable {
             return
         }
 
-        if let previousID {
-            try await folderRepository.removePaper(folderID: previousID, paperID: paperID)
-        }
-        if let targetID {
-            try await folderRepository.addPaper(folderID: targetID, paperID: paperID)
-        }
+        try Task.checkCancellation()
+        try await folderRepository.reassignPaper(paperID, removingFrom: [previousID].compactMap { $0 }, addingTo: targetID)
     }
 
     private func normalizeFolderID(_ raw: String?) -> String? {
@@ -206,8 +208,10 @@ public struct ListPapersInFolderUseCase: Sendable {
             var seenPaperIDs: Set<String> = []
             var collected: [Paper] = []
             for targetFolderID in targetFolderIDs {
+                try Task.checkCancellation()
                 let paperIDs = try await folderRepository.paperIDs(folderID: targetFolderID)
                 for pid in paperIDs where seenPaperIDs.insert(pid).inserted {
+                    try Task.checkCancellation()
                     if let paper = try await paperRepository.find(id: pid) {
                         collected.append(paper)
                     }

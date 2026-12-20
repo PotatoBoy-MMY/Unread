@@ -1,5 +1,19 @@
 import Foundation
 
+extension SQLiteTransaction {
+    /// 摘要没有逐句来源。成员或附件移除时仅失效派生的摘要缓存，原消息与手写笔记保留。
+    func invalidateProjectSummaries(_ projectID: String) throws {
+        try execute(
+            "DELETE FROM project_context_summaries WHERE project_id = ?;",
+            bindings: [.text(projectID)]
+        )
+        try execute(
+            "DELETE FROM chat_session_summaries WHERE session_id IN (SELECT id FROM chat_sessions WHERE project_id = ?);",
+            bindings: [.text(projectID)]
+        )
+    }
+}
+
 public final class SQLiteChatMemoryRepository: ChatMemoryRepository, @unchecked Sendable {
     private let database: SQLiteDatabase
 

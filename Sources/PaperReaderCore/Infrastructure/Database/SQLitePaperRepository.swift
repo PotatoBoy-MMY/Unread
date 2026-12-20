@@ -11,7 +11,7 @@
 
 import Foundation
 
-public final class SQLitePaperRepository: PaperRepository, @unchecked Sendable {
+public final class SQLitePaperRepository: PaperRepository, PaperReadingTimeRepository, @unchecked Sendable {
     private let database: SQLiteDatabase
 
     public init(database: SQLiteDatabase) {
@@ -23,8 +23,8 @@ public final class SQLitePaperRepository: PaperRepository, @unchecked Sendable {
             """
             INSERT INTO papers (
                 id, title, authors_json, year, venue, doi, abstract, tags_json, main_attachment_id,
-                reading_status, last_opened_at, created_at, updated_at
-            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?);
+                reading_status, last_opened_at, reading_seconds, created_at, updated_at
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?);
             """,
             bindings: paper.bindings
         )
@@ -70,6 +70,15 @@ public final class SQLitePaperRepository: PaperRepository, @unchecked Sendable {
         return updated
     }
 
+    // 独立累加，不改变题录排序，也不允许题录更新覆盖已累计时长。
+    public func addReadingTime(paperID: String, seconds: TimeInterval) async throws -> TimeInterval? {
+        let rows = try database.query(
+            "UPDATE papers SET reading_seconds = reading_seconds + ? WHERE id = ? RETURNING reading_seconds;",
+            bindings: [.double(seconds), .text(paperID)]
+        )
+        return try rows.first?.requiredDouble("reading_seconds")
+    }
+
     public func list() async throws -> [Paper] {
         let rows = try database.query("SELECT * FROM papers ORDER BY updated_at DESC;")
         return try rows.map(Paper.fromRow)
@@ -100,8 +109,8 @@ public final class SQLitePaperRepository: PaperRepository, @unchecked Sendable {
     }
 }
 
-private extension Paper {
-    var bindings: [SQLiteBinding] {
+extension Paper {
+    fileprivate var bindings: [SQLiteBinding] {
         [
             .text(id),
             .text(title),
@@ -114,6 +123,7 @@ private extension Paper {
             mainAttachmentID.map { .text($0) } ?? .null,
             .text(readingStatus.rawValue),
             lastOpenedAt.map { .text(DateCoding.encode($0)) } ?? .null,
+            .double(readingTime),
             .text(DateCoding.encode(createdAt)),
             .text(DateCoding.encode(updatedAt))
         ]
@@ -133,6 +143,7 @@ private extension Paper {
             mainAttachmentID: row.optionalText("main_attachment_id"),
             readingStatus: PaperReadingStatus(rawValue: statusRaw) ?? .unread,
             lastOpenedAt: row.optionalText("last_opened_at").map(DateCoding.decode),
+            readingTime: try row.requiredDouble("reading_seconds"),
             createdAt: DateCoding.decode(try row.requiredText("created_at")),
             updatedAt: DateCoding.decode(try row.requiredText("updated_at"))
         )

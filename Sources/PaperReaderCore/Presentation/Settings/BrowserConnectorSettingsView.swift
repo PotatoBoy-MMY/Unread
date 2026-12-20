@@ -20,6 +20,8 @@ struct BrowserConnectorSettingsView: View {
     @State private var portInput = ""
     @State private var isRestartingPort = false
     @State private var isTestingHealth = false
+    @State private var healthRequest = UUID()
+    @State private var extensionDirectoryURL: URL?
     @State private var healthResultMessage: String?
     @State private var healthResultSucceeded = false
     @State private var bannerErrorMessage: String?
@@ -77,14 +79,18 @@ struct BrowserConnectorSettingsView: View {
         }
         .background(tokens.backgroundPrimary)
         .onAppear {
+            extensionDirectoryURL = LocalFileStorageService.browserConnectorExtensionURL()
             if portInput.isEmpty {
                 let port = container.browserConnectorServer?.port ?? LocalBrowserConnectorHTTPServer.loadSavedPort()
                 portInput = String(port)
             }
             bannerErrorMessage = container.browserConnectorServer?.lastErrorMessage
         }
+        .onChange(of: portInput) { _ in invalidateHealthCheck() }
+        .onDisappear { invalidateHealthCheck() }
         .onReceive(NotificationCenter.default.publisher(for: .paperReaderBrowserConnectorDidChange)) { _ in
             refreshNonce &+= 1
+            invalidateHealthCheck()
             if !isRestartingPort {
                 bannerErrorMessage = container.browserConnectorServer?.lastErrorMessage
                 if let activePort = container.browserConnectorServer?.port {
@@ -137,12 +143,14 @@ struct BrowserConnectorSettingsView: View {
                                 .foregroundStyle(tokens.textSecondary)
                             TextField("23192", text: $portInput)
                                 .textFieldStyle(.roundedBorder)
-                                .frame(width: 110)
+                                .frame(minWidth: 74, idealWidth: 90, maxWidth: 110)
+                                .disabled(isRestartingPort)
 
                             Button("保存并重启") {
                                 restartWithCurrentPort()
                             }
                             .buttonStyle(PaperGlassButtonStyle(.primary, compact: true))
+                            .fixedSize()
                             .disabled(server == nil || isRestartingPort)
 
                             Button {
@@ -155,7 +163,8 @@ struct BrowserConnectorSettingsView: View {
                                 }
                             }
                             .buttonStyle(PaperGlassButtonStyle(.secondary, compact: true))
-                            .disabled(server == nil || isTestingHealth)
+                            .fixedSize()
+                            .disabled(server == nil || isTestingHealth || isRestartingPort)
                         }
                     }
                 }
@@ -176,9 +185,7 @@ struct BrowserConnectorSettingsView: View {
     }
 
     private func extensionDirectoryCard(tokens: ThemeTokens) -> some View {
-        let resolvedURL = Self.resolveExtensionDirectoryURL()
-
-        return PaperCard(tokens: tokens, padding: PaperSpacing.lg) {
+        PaperCard(tokens: tokens, padding: PaperSpacing.lg) {
             VStack(alignment: .leading, spacing: PaperSpacing.md) {
                 HStack(spacing: PaperSpacing.sm) {
                     Label("Chrome 扩展", systemImage: "puzzlepiece.extension")
@@ -197,7 +204,7 @@ struct BrowserConnectorSettingsView: View {
 
                 PaperDivider(tokens: tokens, strength: .subtle)
 
-                Text(resolvedURL?.path ?? "ChromeExtension/PaperReaderConnector")
+                Text(extensionDirectoryURL?.path ?? "ChromeExtension/PaperReaderConnector")
                     .font(.system(.caption, design: .monospaced))
                     .foregroundStyle(tokens.textSecondary)
                     .textSelection(.enabled)
@@ -217,6 +224,7 @@ struct BrowserConnectorSettingsView: View {
             return
         }
         guard !isRestartingPort else { return }
+        invalidateHealthCheck()
         statusFeedbackMessage = nil
         bannerErrorMessage = nil
         let trimmed = portInput.trimmingCharacters(in: .whitespacesAndNewlines)
@@ -239,75 +247,40 @@ struct BrowserConnectorSettingsView: View {
         }
     }
 
-    private func testHealthEndpoint() async {
-        guard let server = container.browserConnectorServer else {
-            return
-        }
-        isTestingHealth = true
+    private func invalidateHealthCheck() {
+        healthRequest = UUID()
+        isTestingHealth = false
         healthResultMessage = nil
-        defer { isTestingHealth = false }
+    }
 
-        let targetURL = server.endpointURL.appendingPathComponent("health")
-        var request = URLRequest(url: targetURL)
-        request.httpMethod = "GET"
-        request.timeoutInterval = 3
-
-        let start = Date()
+    private func testHealthEndpoint() async {
+        guard let server = container.browserConnectorServer, !isTestingHealth, !isRestartingPort else { return }
+        invalidateHealthCheck()
+        let request = healthRequest
+        let port = server.port
+        isTestingHealth = true
+        defer { if request == healthRequest { isTestingHealth = false } }
         do {
-            let (data, response) = try await URLSession.shared.data(for: request)
-            let elapsedMs = max(1, Int(Date().timeIntervalSince(start) * 1000))
-            guard let http = response as? HTTPURLResponse, http.statusCode == 200 else {
-                let code = (response as? HTTPURLResponse)?.statusCode ?? -1
-                healthResultSucceeded = false
-                healthResultMessage = "连通性检测失败：HTTP \(code)"
-                bannerErrorMessage = server.lastErrorMessage
-                refreshNonce += 1
-                return
-            }
-            let payload = (try? JSONSerialization.jsonObject(with: data) as? [String: Any]) ?? [:]
-            let reportedPort = (payload["port"] as? Int).map(String.init) ?? String(server.port)
+            let health = try await server.checkHealth()
+            guard !Task.isCancelled, request == healthRequest, health.port == port, server.port == port else { return }
             healthResultSucceeded = true
-            healthResultMessage = "连接正常 · 端口 \(reportedPort) · 耗时 \(elapsedMs) ms"
+            healthResultMessage = "连接正常 · 端口 \(health.port) · 耗时 \(health.latencyMs) ms"
             bannerErrorMessage = nil
-            refreshNonce += 1
         } catch {
+            guard !Task.isCancelled, request == healthRequest, server.port == port else { return }
             healthResultSucceeded = false
             healthResultMessage = "连通性检测失败：\(error.localizedDescription)"
-            bannerErrorMessage = server.lastErrorMessage ?? error.localizedDescription
-            refreshNonce += 1
+            bannerErrorMessage = server.lastErrorMessage
         }
     }
 
     private func revealExtensionDirectory() {
-        if let directoryURL = Self.resolveExtensionDirectoryURL() {
+        if let directoryURL = LocalFileStorageService.browserConnectorExtensionURL() {
+            extensionDirectoryURL = directoryURL
             NSWorkspace.shared.activateFileViewerSelecting([directoryURL])
             bannerErrorMessage = nil
         } else {
             bannerErrorMessage = "未能自动定位 ChromeExtension/PaperReaderConnector 目录，请从源码根目录加载未打包扩展。"
         }
-    }
-
-    private static func resolveExtensionDirectoryURL() -> URL? {
-        let fm = FileManager.default
-        var candidates: [URL] = []
-
-        if let resourceURL = Bundle.main.resourceURL {
-            candidates.append(resourceURL.appendingPathComponent("ChromeExtension/PaperReaderConnector", isDirectory: true))
-        }
-        candidates.append(
-            URL(fileURLWithPath: fm.currentDirectoryPath, isDirectory: true)
-                .appendingPathComponent("ChromeExtension/PaperReaderConnector", isDirectory: true)
-        )
-
-        var cursor = URL(fileURLWithPath: #filePath)
-        for _ in 0..<6 {
-            cursor = cursor.deletingLastPathComponent()
-            candidates.append(cursor.appendingPathComponent("ChromeExtension/PaperReaderConnector", isDirectory: true))
-        }
-
-        for candidate in candidates where fm.fileExists(atPath: candidate.path) {
-            return candidate
-        }
-        return nil
     }
 }

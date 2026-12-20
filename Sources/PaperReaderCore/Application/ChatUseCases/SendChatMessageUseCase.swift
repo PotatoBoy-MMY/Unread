@@ -138,6 +138,7 @@ public struct SendChatMessageUseCase: Sendable {
         allowToolCalls: Bool = true
     ) async throws -> ChatMessage {
         try Task.checkCancellation()
+        let allowToolCalls = allowToolCalls && userMessage.projectTurn?.scope != .selectionsOnly
         var configuredSession = session
         configuredSession.modelProfileID = modelProfileID
         configuredSession.thinkingEnabled = thinkingEnabled
@@ -149,7 +150,8 @@ public struct SendChatMessageUseCase: Sendable {
             thinkingEffort: thinkingEffort,
             selectedSkillID: configuredSession.selectedSkillID
         )
-        try await chatRepository.appendMessage(userMessage)
+        let validateSourcesFirst = session.sessionScope == .project
+        if !validateSourcesFirst { try await chatRepository.appendMessage(userMessage) }
 
         let context = try await contextBuilder.buildContext(request: ContextBuildRequest(
             session: configuredSession,
@@ -164,6 +166,7 @@ public struct SendChatMessageUseCase: Sendable {
         ))
         var contextTrace = context.composition.map(ChatContextTrace.init(composition:))
         try Task.checkCancellation()
+        if validateSourcesFirst { try await chatRepository.appendMessage(userMessage) }
 
         let completion = try await completeWithToolLoop(
             modelProfileID: modelProfileID,
@@ -176,7 +179,8 @@ public struct SendChatMessageUseCase: Sendable {
                 currentAttachmentID: currentAttachmentID,
                 projectID: projectID ?? configuredSession.projectID,
                 contextRefs: userMessage.contextRefs,
-                userAttachments: userMessage.attachments
+                userAttachments: userMessage.attachments,
+                projectFocus: userMessage.projectTurn?.current
             ),
             clientRequestIDBase: userMessage.id,
             userText: userMessage.content,
@@ -205,10 +209,12 @@ public struct SendChatMessageUseCase: Sendable {
             createdAt: Date()
         )
         try await chatRepository.appendMessage(assistantMessage)
-        await updateChatMemoryIfNeeded(
-            session: configuredSession,
-            messages: currentMessages + [userMessage, assistantMessage]
-        )
+        if context.allowsMemoryUpdate, userMessage.projectTurn?.scope != .selectionsOnly {
+            await updateChatMemoryIfNeeded(
+                session: configuredSession,
+                messages: currentMessages + [userMessage, assistantMessage]
+            )
+        }
 
         return assistantMessage
     }
@@ -230,6 +236,7 @@ public struct SendChatMessageUseCase: Sendable {
         onEvent: @Sendable @escaping (SendChatMessageStreamEvent) async -> Void
     ) async throws {
         try Task.checkCancellation()
+        let allowToolCalls = allowToolCalls && userMessage.projectTurn?.scope != .selectionsOnly
         guard userMessage.sessionID == session.id, userMessage.role == .user,
               currentMessages.allSatisfy({ $0.sessionID == session.id }),
               replacingMessageIDs?.isEmpty != true else {
@@ -254,7 +261,8 @@ public struct SendChatMessageUseCase: Sendable {
             currentAttachmentID: currentAttachmentID,
             projectID: projectID ?? configuredSession.projectID,
             contextRefs: userMessage.contextRefs,
-            userAttachments: userMessage.attachments
+            userAttachments: userMessage.attachments,
+            projectFocus: userMessage.projectTurn?.current
         )
         let available = allowToolCalls ? (await toolExecutor?.getTools(for: toolContext) ?? []) : []
         let tools = try ChatMention.tools(
@@ -263,7 +271,8 @@ public struct SendChatMessageUseCase: Sendable {
         )
 
         try Task.checkCancellation()
-        if replacingMessageIDs == nil {
+        let validateSourcesFirst = session.sessionScope == .project
+        if replacingMessageIDs == nil, !validateSourcesFirst {
             try await chatRepository.appendMessage(userMessage)
             await onEvent(.userMessageSaved(messageID: userMessage.id))
         }
@@ -281,6 +290,11 @@ public struct SendChatMessageUseCase: Sendable {
             automaticContextEnabled: includeAutomaticContext,
             includeStoredSummaries: replacingMessageIDs == nil
         ))
+        try Task.checkCancellation()
+        if replacingMessageIDs == nil, validateSourcesFirst {
+            try await chatRepository.appendMessage(userMessage)
+            await onEvent(.userMessageSaved(messageID: userMessage.id))
+        }
         var contextTrace = context.composition.map(ChatContextTrace.init(composition:))
         if let contextTrace {
             await onEvent(.contextPrepared(contextTrace))
@@ -489,7 +503,7 @@ public struct SendChatMessageUseCase: Sendable {
         }
         await onEvent(.assistantCompleted(assistant))
         if !cancelled, let streamFailure { throw streamFailure }
-        if !cancelled {
+        if !cancelled, context.allowsMemoryUpdate, userMessage.projectTurn?.scope != .selectionsOnly {
             scheduleChatMemoryUpdate(
                 session: configuredSession,
                 messages: currentMessages + [userMessage, assistant]
@@ -614,6 +628,7 @@ public struct SendChatMessageUseCase: Sendable {
                 messages: messages,
                 toolContext: toolContext,
                 remainingToolTokens: remainingToolTokens,
+                firstEvidenceNumber: (context.composition?.entries.compactMap { $0.evidence?.number }.max() ?? 0) + toolTraceEntries.count + 1,
                 onToolStep: onToolStep
             )
             messages = round.messages
@@ -766,6 +781,7 @@ public struct SendChatMessageUseCase: Sendable {
                 messages: messages,
                 toolContext: toolContext,
                 remainingToolTokens: remainingToolTokens,
+                firstEvidenceNumber: (context.composition?.entries.compactMap { $0.evidence?.number }.max() ?? 0) + toolTraceEntries.count + 1,
                 onToolStep: { _ in }
             )
             messages = round.messages
@@ -810,6 +826,7 @@ public struct SendChatMessageUseCase: Sendable {
         messages: [LLMMessage],
         toolContext: LLMToolExecutionContext,
         remainingToolTokens: Int,
+        firstEvidenceNumber: Int,
         onToolStep: (AgentToolStep) async -> Void
     ) async throws -> ToolRoundResult {
         guard let toolExecutor else {
@@ -875,7 +892,10 @@ public struct SendChatMessageUseCase: Sendable {
                 }
             }
             let elapsedMs = max(0, Int((Date().timeIntervalSince(startedAt) * 1_000).rounded()))
-            let budgeted = budgetedToolResult(result, remainingToolTokens: remainingToolTokens)
+            let number = firstEvidenceNumber + toolTraceEntries.count
+            let labeled = toolContext.session.sessionScope == .project
+                ? labelSourceResult(result, startingAt: number) : result
+            let budgeted = budgetedToolResult(labeled, remainingToolTokens: remainingToolTokens)
             remainingToolTokens = max(0, remainingToolTokens - budgeted.usedTokens)
 
             let finishedStep = makeFinishedToolStep(
@@ -890,7 +910,7 @@ public struct SendChatMessageUseCase: Sendable {
 
             toolTraceEntries.append(contentsOf: traceEntries(
                 for: budgeted.result,
-                rawResult: result,
+                rawResult: labeled,
                 originalTokens: budgeted.originalTokens,
                 usedTokens: budgeted.usedTokens
             ))
@@ -1006,15 +1026,30 @@ public struct SendChatMessageUseCase: Sendable {
         )
     }
 
+    /// 只给内置检索、精读工具的真实返回值编号。先注入再裁剪，避免为未提供给模型的结果生成可点击引用。
+    private func labelSourceResult(_ result: LLMToolResult, startingAt number: Int) -> LLMToolResult {
+        guard !result.isError, ["read_paper_pages", "search_paper_text"].contains(result.toolName),
+              var object = try? JSONSerialization.jsonObject(with: Data(result.content.utf8)) as? [String: Any],
+              object["tool"] as? String == result.toolName else { return result }
+        if var hits = object["results"] as? [[String: Any]] {
+            for index in hits.indices { hits[index]["citation"] = "【S\(number + index)】" }
+            object["results"] = hits
+        } else if let text = object["text"] as? String, !text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+            object["citation"] = "【S\(number)】"
+        }
+        guard let data = try? JSONSerialization.data(withJSONObject: object, options: .sortedKeys),
+              let content = String(data: data, encoding: .utf8) else { return result }
+        return LLMToolResult(toolCallID: result.toolCallID, toolName: result.toolName, content: content)
+    }
+
     private func budgetedToolResult(
         _ result: LLMToolResult,
         remainingToolTokens: Int
     ) -> (result: LLMToolResult, originalTokens: Int, usedTokens: Int) {
         let originalTokens = ContextBudget.estimatedTokens(for: result.content)
         guard originalTokens <= remainingToolTokens else {
-            if remainingToolTokens >= ToolLoop.minimumTruncatedTokens {
-                let truncated = structurallyTruncatedSearchPayload(from: result.content, tokenLimit: remainingToolTokens)
-                    ?? truncatedText(result.content, tokenLimit: remainingToolTokens)
+            if remainingToolTokens >= ToolLoop.minimumTruncatedTokens,
+               let truncated = trimmedToolContent(result, tokenLimit: remainingToolTokens) {
                 return (
                     LLMToolResult(
                         toolCallID: result.toolCallID,
@@ -1039,6 +1074,35 @@ public struct SendChatMessageUseCase: Sendable {
             )
         }
         return (result, originalTokens, originalTokens)
+    }
+
+    /// 保持可引用的工具结果为合法 JSON。连元数据也放不下时，整条走预算耗尽分支。
+    private func trimmedToolContent(_ result: LLMToolResult, tokenLimit: Int) -> String? {
+        if !result.isError, result.toolName == "search_paper_text" {
+            return structurallyTruncatedSearchPayload(from: result.content, tokenLimit: tokenLimit)
+        }
+        guard !result.isError, result.toolName == "read_paper_pages",
+              var object = try? JSONSerialization.jsonObject(with: Data(result.content.utf8)) as? [String: Any],
+              let text = object["text"] as? String else {
+            return truncatedText(result.content, tokenLimit: tokenLimit)
+        }
+        object["truncated"] = true
+        var best: String?
+        var lower = 1
+        var upper = min(text.count, tokenLimit * 4)
+        while lower <= upper {
+            let midpoint = (lower + upper) / 2
+            object["text"] = String(text.prefix(midpoint))
+            guard let data = try? JSONSerialization.data(withJSONObject: object, options: .sortedKeys) else { break }
+            let json = String(decoding: data, as: UTF8.self)
+            if ContextBudget.estimatedTokens(for: json) <= tokenLimit {
+                best = json
+                lower = midpoint + 1
+            } else {
+                upper = midpoint - 1
+            }
+        }
+        return best
     }
 
     private func structurallyTruncatedSearchPayload(from rawJSON: String, tokenLimit: Int) -> String? {
@@ -1129,6 +1193,8 @@ public struct SendChatMessageUseCase: Sendable {
                         decision = .included
                     }
                 }
+                let hasPages = item.sourceKind == nil || item.sourceKind == PaperTextSourceKind.paperPDF.rawValue
+                    || item.sourceKind == PaperTextSourceKind.supplementaryPDF.rawValue
                 return ContextCompositionEntry(
                     sourceID: "tool:\(result.toolCallID):\(item.rank)",
                     sourceType: .toolResult,
@@ -1136,19 +1202,23 @@ public struct SendChatMessageUseCase: Sendable {
                     paperID: item.paperID,
                     attachmentID: item.attachmentID,
                     paperTitle: item.title,
-                    pageStart: item.pageStart,
-                    pageEnd: item.pageEnd,
+                    pageStart: hasPages ? item.pageStart : nil,
+                    pageEnd: hasPages ? item.pageEnd : nil,
                     score: item.score,
                     decision: decision,
                     reason: "returned by \(result.toolName) within global tool budget",
                     originalTokens: itemOriginalTokens,
-                    usedTokens: itemUsedTokens
+                    usedTokens: itemUsedTokens,
+                    evidence: keptByRank[item.rank].flatMap { ChatEvidence(marker: $0.citation, excerpt: $0.text.commonPrefix(with: item.text)) }
                 )
             }
         }
 
         if let readPayload = try? JSONDecoder().decode(ReadPagesTracePayload.self, from: Data(rawResult.content.utf8)),
            readPayload.tool == "read_paper_pages" {
+            let sent = try? JSONDecoder().decode(ReadPagesTracePayload.self, from: Data(result.content.utf8))
+            let decision: ContextSourceDecision = result.isError || sent == nil || usedTokens == 0
+                ? .dropped : (usedTokens < originalTokens ? .truncated : .included)
             let pageText = readPayload.startPage == readPayload.endPage
                 ? "第 \(readPayload.startPage) 页"
                 : "第 \(readPayload.startPage)-\(readPayload.endPage) 页"
@@ -1162,10 +1232,11 @@ public struct SendChatMessageUseCase: Sendable {
                     paperTitle: readPayload.paperTitle,
                     pageStart: readPayload.pageStart,
                     pageEnd: readPayload.pageEnd,
-                    decision: usedTokens > 0 ? .included : .dropped,
+                    decision: decision,
                     reason: "returned by \(result.toolName) within global tool budget",
                     originalTokens: originalTokens,
-                    usedTokens: usedTokens
+                    usedTokens: usedTokens,
+                    evidence: sent.flatMap { ChatEvidence(marker: $0.citation, excerpt: $0.text ?? "") }
                 )
             ]
         }
@@ -1267,6 +1338,7 @@ private struct ToolSearchTracePayload: Codable {
 }
 
 private struct ToolSearchTraceResult: Codable {
+    var citation: String?
     let rank: Int
     let paperID: String
     let attachmentID: String?
@@ -1284,6 +1356,8 @@ private struct ToolSearchTraceResult: Codable {
 }
 
 private struct ReadPagesTracePayload: Codable {
+    let citation: String?
+    let text: String?
     let tool: String
     let paperID: String
     let paperTitle: String

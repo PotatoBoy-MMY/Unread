@@ -1,0 +1,168 @@
+[hidden], body:not([data-mode="markdown"]) :is(#toolbar, #editorWrap, #markdownPreview, #mathLivePreview),
+body[data-mode="markdown"] .outline-actions { display: none !important }
+:root {
+  --line: var(--pr-border);
+  --hover: var(--pr-btn-hover);
+  --muted: var(--pr-fg-muted);
+  --surface: var(--pr-toolbar-bg);
+  --shadow: 0 5px 22px rgba(0,0,0,.12), 0 1px 4px rgba(0,0,0,.06);
+}
+button, textarea, input { font: inherit; color: inherit; background: transparent; border: 0 }
+button { cursor: pointer; display: inline-flex; align-items: center; justify-content: center; border-radius: 6px }
+button:enabled:hover, button.highlight { background: var(--hover); color: var(--pr-fg) }
+button:disabled { opacity: .42; cursor: default }
+button:focus-visible, .rendered:focus-visible, .document-name:focus-visible {
+  outline: 2px solid var(--muted); outline-offset: 1px
+}
+button, .modes, .gutter, .map-node, .map-tools, .floating, #shortcutList { -webkit-user-select: none; user-select: none }
+.glyph {
+  width: 16px; height: 16px; flex: none; stroke: currentColor; stroke-width: 1.75;
+  fill: none; stroke-linecap: round; stroke-linejoin: round; pointer-events: none
+}
+.glyph.more { stroke-width: 3.4 }
+#noteBar, #breadcrumbs, .modes, .outline-actions, .map-tools { display: flex; align-items: center; flex: none; gap: 2px }
+#noteBar { padding: 7px 12px; justify-content: space-between; font-size: 12px; color: var(--muted); gap: 4px }
+.modes { padding: 2px; border-radius: 8px; background: var(--surface) }
+.modes button { padding: 0 10px; gap: 5px; height: 26px; white-space: nowrap; font-weight: 500 }
+.modes button[aria-pressed="true"] {
+  background: var(--pr-bg); color: var(--pr-fg); box-shadow: 0 1px 3px #0001, 0 0 0 .5px var(--line)
+}
+.modes .glyph { width: 14px; height: 14px }
+.outline-actions button, .map-tools button, #shortcutList button { width: 28px; height: 27px }
+#breadcrumbs { font-size: 12px; padding: 0 10px 4px; color: var(--muted); overflow: hidden }
+#breadcrumbs button { min-width: 0; padding: 4px; display: block; text-overflow: ellipsis; overflow: hidden; white-space: nowrap }
+#breadcrumbs button:first-child { flex: none; line-height: 0 }
+#breadcrumbs button:disabled { color: var(--pr-fg); opacity: 1 }
+#breadcrumbs > .glyph { width: 12px; opacity: .6 }
+#outlineView, #mapView { position: relative; flex: 1; min-height: 0; outline: none; isolation: isolate }
+#outlineView { overflow: auto; overscroll-behavior: contain; cursor: text }
+#outlinePage {
+  --dot: 24px;
+  --step: clamp(13px, calc((100vw - 175px) / var(--levels, 1)), 27px);
+  font-size: 15px; line-height: 1.62; max-width: 840px; min-height: 100%;
+  padding: clamp(18px, 4vw, 40px) clamp(16px, 5vw, 48px) 24vh clamp(44px, 8vw, 74px);
+  margin: auto; overflow-wrap: anywhere
+}
+#outlinePage .document-name {
+  padding-left: 3px; font-size: clamp(21px, 5vw, 30px); line-height: 1.34;
+  letter-spacing: -.02em; font-weight: 680; margin-bottom: 22px; text-wrap: pretty
+}
+.document-title-input { display: block; width: 100%; min-width: 0; outline: none; user-select: text; -webkit-user-select: text }
+.topic-branch { position: relative; min-width: 96px }
+.topic-line { display: flex; position: relative; align-items: flex-start; padding: 4px 0; border-radius: 5px }
+.topic-line[data-heading="1"] { --title-size: 1.5em; --weight: 680; padding-top: 9px }
+.topic-line[data-heading="2"] { --title-size: 1.26em; --weight: 650; padding-top: 7px }
+.topic-line[data-heading="3"] { --title-size: 1.12em; --weight: 600; padding-top: 5px }
+.topic-line:is([data-heading="4"],[data-heading="5"],[data-heading="6"]) { --weight: 600 }
+.topic-line .title { font-size: var(--title-size, 1em); font-weight: var(--weight, 400) }
+.topic-line .topic-text { flex: 1; min-width: 0; padding-left: 5px }
+.topic-field { position: relative; display: grid; grid-template-columns: minmax(0, 1fr); min-width: 0 }
+.topic-field .rendered, .topic-input, .topic-field[data-measure]::after {
+  white-space: pre-wrap; overflow-wrap: anywhere; word-break: break-word; tab-size: 4; font: inherit;
+  letter-spacing: inherit; grid-area: 1/1; width: 100%; min-width: 0; margin: 0; padding: 0; text-align: inherit
+}
+.topic-field[data-measure]::after {
+  content: attr(data-measure) ' '; visibility: hidden; pointer-events: none
+}
+.topic-input {
+  outline: 0; display: block; resize: none; overflow: hidden; align-self: stretch; caret-color: var(--pr-fg);
+  user-select: text; -webkit-user-select: text; border-radius: 0; -webkit-appearance: none; scroll-margin-block: 26px
+}
+.topic-input::placeholder, .placeholder { color: var(--pr-placeholder); font-weight: 400 }
+.topic-line.done .title, .map-node.done .title { opacity: .56; text-decoration: line-through }
+.done .title textarea { text-decoration: line-through }
+.task-check {
+  border-radius: 4px; width: 15px; height: 15px; border: 1.4px solid var(--pr-placeholder);
+  margin: 5px 2px 0 5px; flex: none
+}
+.task-check[aria-checked="true"] { color: var(--pr-bg); background: var(--muted); border-color: transparent }
+.task-check .glyph { width: 13px; height: 13px; stroke-width: 2.7 }
+.gutter { width: var(--dot); position: relative; flex: none; height: 1.62em; color: var(--pr-placeholder); font-size: var(--title-size, 1em) }
+.gutter button { position: absolute; top: 50%; transform: translateY(-50%); width: 19px; height: 22px; border-radius: 5px }
+.gutter button:focus-visible { opacity: 1 }
+.topic-options { right: calc(100% + 19px); opacity: 0 }
+.topic-fold { right: 100%; opacity: 0 }
+.topic-fold[aria-expanded="false"] { opacity: 1 }
+.topic-fold .glyph { width: 14px; height: 14px; stroke-width: 2.3 }
+.topic-line:is(:hover,:focus-within) .gutter button { opacity: 1 }
+.gutter .dot { width: var(--dot); cursor: pointer; touch-action: none; border-radius: 50% }
+.dot::before { content: ''; display: block; width: 6px; height: 6px; background: currentColor; border-radius: 50% }
+.dot.folded::before { box-shadow: 0 0 0 4px var(--line) }
+.topic-children { margin-left: var(--step) }
+.topic-branch:has(> .topic-children)::before {
+  content: ''; position: absolute; width: 1px; top: 32px; bottom: 1px;
+  left: calc(var(--dot) / 2 - .5px); background: var(--line); pointer-events: none
+}
+.topic-branch.focused-root > .topic-line {
+  --title-size: clamp(20px, 5vw, 28px); --weight: 660; margin-bottom: 14px
+}
+.topic-branch.focused-root > .topic-children { margin-left: 0 }
+.topic-branch.focused-root::before { display: none }
+.append-topic {
+  width: var(--dot); margin-top: 6px; height: 24px; color: var(--pr-placeholder); opacity: .68
+}
+.topic-field.note { font-size: .9em; line-height: 1.58; color: var(--muted); margin: 3px 0 2px }
+.topic-field .rendered.note-body { white-space: normal; overflow-x: auto; max-width: 100% }
+.note-body > * + * { margin-top: 5px }
+.note-body :is(ul,ol) { padding-left: 18px }
+.note-body blockquote, .map-description { border-left: 2px solid var(--line); padding-left: 8px }
+.rendered img { border-radius: 6px; max-width: 100%; max-height: 380px; display: block }
+.rendered a, .map-description a { color: inherit; cursor: pointer; text-underline-offset: 3px }
+.rendered a.page-link, .map-description a.page-link {
+  font-size: .91em; background: var(--hover); border-radius: 4px; padding: 1px 4px; font-weight: 500
+}
+.rendered code, .rendered pre { border-radius: 4px; background: var(--surface); font-size: .9em; padding: 1px 3px }
+.rendered pre { overflow: auto; padding: 9px }
+.rendered pre code { padding: 0; font-size: inherit }
+.rendered table { border-collapse: collapse; font-size: .95em }
+.rendered :is(td,th) { padding: 4px 9px; border: 1px solid var(--line); text-align: left }
+.rendered th { background: var(--surface) }
+.rendered .math-block { padding: 8px 0; font-size: 1.08em; overflow-x: auto }
+.rendered math { font-family: math; white-space: normal }
+.rendered .task-item { list-style: none }
+.rendered .task-item input { margin-right: 6px }
+
+.floating, #shortcutList {
+  background: var(--pr-bg); color: var(--pr-fg); border: 1px solid var(--line);
+  border-radius: 10px; box-shadow: var(--shadow); padding: 4px
+}
+.floating { position: fixed; z-index: 10 }
+#popup { width: 192px; font-size: 13px; overflow: auto; max-height: calc(100vh - 12px) }
+#popup button { width: 100%; gap: 9px; justify-content: flex-start; padding: 6px 8px }
+#popup button[data-cmd=remove] { color: #df514a }
+#popup hr { height: 1px; border: 0; margin: 4px 5px; background: var(--line) }
+kbd { margin-left: auto; color: var(--muted); font: 12px -apple-system, sans-serif; white-space: nowrap }
+#formatBar { display: flex; gap: 1px; font-size: 13px }
+#formatBar button { width: 28px; height: 27px }
+#formatBar .bold { font-weight: 750 }
+#formatBar .italic { font-family: Georgia, serif; font-style: italic }
+#formatBar .underline { text-decoration: underline }
+#formatBar .strike { text-decoration: line-through }
+#shortcutList { margin: auto; width: min(350px, 93vw); max-height: 84vh; padding: 0 15px 12px; font-size: 13px }
+#shortcutList::backdrop { background: #0003 }
+#shortcutList :is(header,div) { display: flex; align-items: center; justify-content: space-between; padding: 6px 0 }
+#shortcutList header { position: sticky; top: 0; background: var(--pr-bg); font-size: 15px; font-weight: 600; border-bottom: 1px solid var(--line) }
+#noteError { padding: 6px 12px; color: #df514a; font-size: 12px }
+.topic-ghost { top: 0; left: 0; font-size: 13px; padding: 6px 12px; pointer-events: none; max-width: 60vw; white-space: nowrap; overflow: hidden; text-overflow: ellipsis }
+[data-topic].moving { opacity: .38 }
+[data-drop="child"] { outline: 2px solid var(--pr-accent); outline-offset: 1px }
+[data-drop="before"]::after, [data-drop="after"]::after {
+  content: ''; position: absolute; left: 0; width: 100%; height: 2px; background: var(--pr-accent); border-radius: 1px
+}
+[data-drop="before"]::after { top: -2px }
+[data-drop="after"]::after { bottom: -2px }
+@media (max-width: 420px) {
+  #noteBar { padding: 6px 8px; font-size: 11.5px }
+  .modes button { padding: 0 7px; gap: 4px }
+  #outlinePage { --dot: 20px; font-size: 14px; padding: 14px 13px 22vh 37px }
+  #outlinePage .document-name { margin: 0 0 16px -3px }
+  .gutter button:not(.dot) { width: 17px }
+  .topic-options { right: calc(100% + 17px) }
+  .topic-line { padding: 4px 0 }
+}
+@media (max-width: 335px) {
+  .modes .glyph { display: none }
+  .modes button { padding: 0 6px }
+  #noteBar { padding-inline: 6px }
+  .outline-actions button { width: 25px }
+}

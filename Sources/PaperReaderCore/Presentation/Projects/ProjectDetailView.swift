@@ -6,25 +6,30 @@
 //  运行：从 ProjectsView 或论文库信息栏点击某个研究项目后进入。
 //  输入：projectID、AppContainer 与导航/删除/跨论文跳转回调。
 //  输出：可交互的项目工作区、RAG 索引控制面板与可拖拽调宽的右侧多篇论文问答抽屉。
-//  注意事项：点击项目对话中的引用角标可通过 onOpenCitationPaper 直接跳转到对应论文和页码。
+//  注意事项：项目内的来源跳转不离开工作台。只有主动选择单篇阅读器才切换到独立会话。
 //
 
 import AppKit
+import Combine
 import SwiftUI
 
 /// 项目级笔记块编辑器的最小高度。
 private let projectNoteEditorMinHeight: CGFloat = 260
 
 struct ProjectDetailView: View {
-    private static let minChatDrawerWidth: Double = 320
-    private static let maxChatDrawerWidth: Double = 640
-
     private let container: AppContainer
     private let projectID: String
     @StateObject private var viewModel: ProjectDetailViewModel
     /// 项目笔记块编辑器控制器
     @StateObject private var noteEditorController = BlockEditorController()
     @State private var pendingJumpPage: Int?
+    @State private var navigation = ProjectWorkspaceNavigation()
+    @State private var showsFiles = true
+    @State private var isManagingPapers = false
+    @State private var hasOpenedNotes = false
+    @State private var didDeleteProject = false
+    @State private var sourceRevision: UUID?
+    @AppStorage private var resumeFileID: String
     @ObservedObject private var commandRelay = AppCommandRelay.shared
     @State private var isShowingAddPaperSheet = false
     @State private var isShowingDeleteConfirmation = false
@@ -48,41 +53,8 @@ struct ProjectDetailView: View {
     ) {
         self.container = container
         self.projectID = projectID
-        _viewModel = StateObject(wrappedValue: ProjectDetailViewModel(
-            projectID: projectID,
-            loadProjectDetailUseCase: container.loadProjectDetailUseCase,
-            updateProjectUseCase: container.updateProjectUseCase,
-            deleteProjectUseCase: container.deleteProjectUseCase,
-            listPapersUseCase: container.listPapersUseCase,
-            listFoldersUseCase: container.listFoldersUseCase,
-            listPapersInFolderUseCase: container.listPapersInFolderUseCase,
-            addPaperToProjectUseCase: container.addPaperToProjectUseCase,
-            addPapersToProjectUseCase: container.addPapersToProjectUseCase,
-            setProjectMainPaperUseCase: container.setProjectMainPaperUseCase,
-            reorderProjectPapersUseCase: container.reorderProjectPapersUseCase,
-            removePaperFromProjectUseCase: container.removePaperFromProjectUseCase,
-            loadProjectNoteUseCase: container.loadProjectNoteUseCase,
-            saveProjectNoteUseCase: container.saveProjectNoteUseCase,
-            listProjectSourceIndexStatusUseCase: container.listProjectSourceIndexStatusUseCase,
-            setProjectSourceExclusionUseCase: container.setProjectSourceExclusionUseCase,
-            warmProjectTextIndexesUseCase: container.warmProjectTextIndexesUseCase,
-            rebuildPaperTextIndexUseCase: container.rebuildPaperTextIndexUseCase,
-            loadChatUseCase: container.loadChatUseCase,
-            createChatSessionUseCase: container.createChatSessionUseCase,
-            saveChatSessionConfigurationUseCase: container.saveChatSessionConfigurationUseCase,
-            sendChatMessageUseCase: container.sendChatMessageUseCase,
-            listChatSessionsUseCase: container.listChatSessionsUseCase,
-            switchChatSessionUseCase: container.switchChatSessionUseCase,
-            renameChatSessionUseCase: container.renameChatSessionUseCase,
-            generateChatSessionTitleUseCase: container.generateChatSessionTitleUseCase,
-            deleteChatSessionUseCase: container.deleteChatSessionUseCase,
-            loadModelProfilesUseCase: container.loadModelProfilesUseCase,
-            listSkillsUseCase: container.listSkillsUseCase,
-            exportLibraryUseCase: container.exportLibraryUseCase,
-            loadChatPreferencesUseCase: container.loadChatPreferencesUseCase,
-            saveChatPreferencesUseCase: container.saveChatPreferencesUseCase,
-            loadAgentToolsStatusUseCase: container.loadAgentToolsStatusUseCase
-        ))
+        _resumeFileID = AppStorage(wrappedValue: "", "PaperReader.project.lastFile.\(projectID)")
+        _viewModel = StateObject(wrappedValue: ProjectDetailViewModel(projectID: projectID, container: container))
         self.onBack = onBack
         self.onProjectDeleted = onProjectDeleted
         self.onOpenPaper = onOpenPaper
@@ -91,36 +63,114 @@ struct ProjectDetailView: View {
 
     var body: some View {
         let tokens = themeManager.tokens(for: colorScheme)
-
-        HStack(spacing: 0) {
-            VStack(alignment: .leading, spacing: PaperSpacing.lg) {
-                toolbar(tokens: tokens)
-                PaperDivider(tokens: tokens, strength: .standard)
-                if let notice = viewModel.actionNoticeMessage {
-                    Text(notice)
-                        .font(.caption.weight(.medium))
-                        .foregroundStyle(tokens.success)
+        workspaceWithLifecycle(tokens)
+            .confirmationDialog(
+                "打开第 \((pendingJumpPage ?? 0) + 1) 页",
+                isPresented: Binding(get: { pendingJumpPage != nil }, set: { if !$0 { pendingJumpPage = nil } }),
+                titleVisibility: .visible, presenting: pendingJumpPage
+            ) { page in
+                ForEach(viewModel.projectPapers) { paper in
+                    Button(paper.title) { openSource(paperID: paper.id, attachmentID: nil, page: page) }
                 }
-                PaperScrollView {
-                    VStack(alignment: .leading, spacing: PaperSpacing.lg) {
-                        paperList(tokens: tokens)
-                        noteEditor(tokens: tokens).disabled(!viewModel.hasLoadedNote)
+            }
+            .sheet(isPresented: $isShowingAddPaperSheet) {
+                addPaperSheet(tokens: tokens)
+            }
+            .sheet(isPresented: $isManagingPapers) {
+                managePapersSheet(tokens: tokens)
+            }
+            .sheet(isPresented: $viewModel.isEditingProject) {
+                editProjectSheet(tokens: tokens)
+            }
+            .destructiveConfirm(
+                "删除项目",
+                message: "只会删除项目、项目关系和项目 Markdown 笔记，不会删除论文库中的 PDF。",
+                isPresented: $isShowingDeleteConfirmation
+            ) {
+                Task {
+                    let deleted = await viewModel.deleteCurrentProject()
+                    if deleted {
+                        didDeleteProject = true
+                        resumeFileID = ""
+                        onProjectDeleted?(projectID)
                     }
-                    .padding(.bottom, 6)
                 }
             }
-            .padding(24)
-            .frame(maxWidth: .infinity, maxHeight: .infinity)
-            .background(tokens.backgroundPrimary)
+            .paperErrorAlert("操作失败", message: viewModel.errorMessage ?? "", isPresented: errorBinding)
+    }
 
-            if viewModel.isChatDrawerVisible {
-                chatDrawerResizeHandle(tokens: tokens)
-                projectChatDrawer(tokens: tokens)
-                    .frame(width: CGFloat(clampedChatDrawerWidth))
+    private func workspaceWithLifecycle(_ tokens: ThemeTokens) -> some View {
+        content(tokens)
+            .onReceive(NotificationCenter.default.publisher(for: .paperReaderModelProfilesDidChange)) { _ in
+                Task<Void, Never> { @MainActor in
+                    await viewModel.refreshAvailableChatModels()
+                }
             }
+            .onReceive(NotificationCenter.default.publisher(for: .paperReaderSkillsDidChange)) { _ in
+                Task<Void, Never> { @MainActor in
+                    await viewModel.refreshAvailableSkills(allowClearingSelection: true)
+                }
+            }
+            .onReceive(NotificationCenter.default.publisher(for: .paperReaderMCPServersDidChange)) { _ in
+                Task<Void, Never> { @MainActor in
+                    await viewModel.refreshAgentToolsStatus()
+                }
+            }
+            .onAppear {
+                if terminateFlushToken == nil {
+                    let controller = noteEditorController
+                    let vm = viewModel
+                    terminateFlushToken = container.registerBeforeTerminateFlush {
+                        let liveContent = await controller.getContentIfReady()
+                        await vm.flushNoteSave(liveContent: liveContent)
+                    }
+                }
+            }
+            .onDisappear {
+                if let token = terminateFlushToken {
+                    container.unregisterBeforeTerminateFlush(token)
+                    terminateFlushToken = nil
+                }
+                viewModel.stopProjectChat()
+                guard !didDeleteProject else { return }
+                let controller = noteEditorController
+                let vm = viewModel
+                Task { @MainActor in
+                    let liveContent = await controller.getContentIfReady()
+                    await vm.flushNoteSave(liveContent: liveContent)
+                }
+            }
+    }
+
+    private func content(_ tokens: ThemeTokens) -> some View {
+        VStack(spacing: 0) {
+            toolbar(tokens: tokens)
+            PaperDivider(tokens: tokens, strength: .standard)
+            workspace(tokens: tokens)
         }
+        .background(tokens.backgroundPrimary)
         .task {
             await viewModel.load()
+            guard !Task.isCancelled else { return }
+            syncFiles()
+        }
+        .onChange(of: viewModel.sourceIndexStatusesByPaperID) { _ in syncFiles() }
+        .onChange(of: viewModel.projectPaperRefs) { _ in syncFiles() }
+        .onReceive(NotificationCenter.default.publisher(for: .paperReaderAttachmentsDidChange)
+            .merge(with: NotificationCenter.default.publisher(for: .paperReaderPaperMetadataDidChange))) { notification in
+            if let id = notification.userInfo?["paperID"] as? String, viewModel.projectPapers.contains(where: { $0.id == id }) {
+                sourceRevision = UUID()
+            }
+        }
+        .task(id: sourceRevision) {
+            if sourceRevision != nil { await viewModel.refreshWorkspaceSources() }
+        }
+        .onChange(of: navigation.resumeKey) { key in
+            if !key.isEmpty, !didDeleteProject { resumeFileID = key }
+        }
+        .onChange(of: navigation.showingNotes) { visible in
+            if visible { hasOpenedNotes = true }
+            else { Task { await flushEditor() } }
         }
         .task {
             if commandRelay.consumeToggleChatPanel() {
@@ -131,212 +181,229 @@ struct ProjectDetailView: View {
             guard isPending, commandRelay.consumeToggleChatPanel() else { return }
             viewModel.toggleChatDrawer()
         }
+        .onChange(of: commandRelay.pendingFindInPDF) { isPending in
+            if isPending && navigation.focusedFile == nil {
+                commandRelay.consumeFindInPDF()
+            }
+        }
         .onChange(of: isShowingAddPaperSheet) { isShowing in
             if !isShowing {
                 viewModel.resetAddPaperPickerState()
             }
         }
-        .onReceive(NotificationCenter.default.publisher(for: .paperReaderModelProfilesDidChange)) { _ in
-            Task<Void, Never> { @MainActor in
-                await viewModel.refreshAvailableChatModels()
-            }
-        }
-        .onReceive(NotificationCenter.default.publisher(for: .paperReaderSkillsDidChange)) { _ in
-            Task<Void, Never> { @MainActor in
-                await viewModel.refreshAvailableSkills(allowClearingSelection: true)
-            }
-        }
-        .onReceive(NotificationCenter.default.publisher(for: .paperReaderMCPServersDidChange)) { _ in
-            Task<Void, Never> { @MainActor in
-                await viewModel.refreshAgentToolsStatus()
-            }
-        }
-        .onAppear {
-            if terminateFlushToken == nil {
-                let controller = noteEditorController
-                let vm = viewModel
-                terminateFlushToken = container.registerBeforeTerminateFlush {
-                    let liveContent = await controller.getContentIfReady()
-                    await vm.flushNoteSave(liveContent: liveContent)
-                }
-            }
-        }
-        .onDisappear {
-            if let token = terminateFlushToken {
-                container.unregisterBeforeTerminateFlush(token)
-                terminateFlushToken = nil
-            }
-            viewModel.stopProjectChat()
-            let controller = noteEditorController
-            let vm = viewModel
-            Task { @MainActor in
-                let liveContent = await controller.getContentIfReady()
-                await vm.flushNoteSave(liveContent: liveContent)
-            }
-        }
-        .confirmationDialog(
-            "打开第 \((pendingJumpPage ?? 0) + 1) 页",
-            isPresented: Binding(get: { pendingJumpPage != nil }, set: { if !$0 { pendingJumpPage = nil } }),
-            titleVisibility: .visible, presenting: pendingJumpPage
-        ) { page in
-            ForEach(viewModel.projectPapers) { paper in
-                Button(paper.title) { openSource(paperID: paper.id, attachmentID: nil, page: page) }
-            }
-        }
-        .sheet(isPresented: $isShowingAddPaperSheet) {
-            addPaperSheet(tokens: tokens)
-        }
-        .sheet(isPresented: $viewModel.isEditingProject) {
-            editProjectSheet(tokens: tokens)
-        }
-        .destructiveConfirm(
-            "删除项目",
-            message: "只会删除项目、项目关系和项目 Markdown 笔记，不会删除论文库中的 PDF。",
-            isPresented: $isShowingDeleteConfirmation
-        ) {
-            Task {
-                let deleted = await viewModel.deleteCurrentProject()
-                if deleted {
-                    onProjectDeleted?(projectID)
-                }
-            }
-        }
-        .paperErrorAlert("操作失败", message: viewModel.errorMessage ?? "", isPresented: errorBinding)
     }
 
-    private var clampedChatDrawerWidth: Double {
-        min(max(chatDrawerWidth, Self.minChatDrawerWidth), Self.maxChatDrawerWidth)
+    private func syncFiles() {
+        navigation.updateFiles(viewModel.workspaceFiles, resume: resumeFileID)
     }
 
-    private func chatDrawerResizeHandle(tokens: ThemeTokens) -> some View {
-        PaperHorizontalResizeHandle(
-            tokens: tokens,
-            layoutWidth: 1,
-            hitWidth: 10,
-            helpText: "拖动调整对话面板宽度",
-            accessibilityLabel: "调整对话面板宽度",
-            onDragBegan: {
-                chatDrawerDragStartWidth = clampedChatDrawerWidth
+    @discardableResult
+    private func flushEditor() async -> Bool {
+        let live = await noteEditorController.getContentIfReady()
+        return await viewModel.flushNoteSave(liveContent: live)
+    }
+
+    private func workspace(tokens: ThemeTokens) -> some View {
+        GeometryReader { proxy in
+            let layout = ProjectDeskLayout(
+                width: proxy.size.width, showsFiles: showsFiles && !navigation.isComparing,
+                showsChat: viewModel.isChatDrawerVisible, comparing: navigation.isComparing,
+                preferredChatWidth: chatDrawerWidth
+            )
+            HStack(spacing: 0) {
+                if layout.filesWidth > 0 {
+                    fileSidebar(tokens: tokens)
+                        .frame(width: layout.filesWidth)
+                    PaperDivider(tokens: tokens, strength: .standard, isVertical: true)
+                }
+                ZStack {
+                    ProjectReadingDesk(
+                        navigation: $navigation, container: container, viewModel: viewModel, tokens: tokens
+                    )
+                    .opacity(navigation.showingNotes ? 0 : 1)
+                    .allowsHitTesting(!navigation.showingNotes)
+                    .accessibilityHidden(navigation.showingNotes)
+
+                    if (hasOpenedNotes || navigation.showingNotes) && viewModel.hasLoadedNote {
+                        noteEditor(tokens: tokens)
+                            .padding(14)
+                            .disabled(!navigation.showingNotes)
+                            .opacity(navigation.showingNotes ? 1 : 0)
+                            .accessibilityHidden(!navigation.showingNotes)
+                            .allowsHitTesting(navigation.showingNotes)
+                    } else if navigation.showingNotes {
+                        if viewModel.isLoading || viewModel.isLoadingNote {
+                            ProgressView()
+                        } else {
+                            Button { Task { await viewModel.loadNoteIfNeeded() } } label: {
+                                Label("重新读取项目笔记", systemImage: "arrow.clockwise")
+                            }
+                            .buttonStyle(PaperGlassButtonStyle(.secondary))
+                            .disabled(viewModel.project == nil)
+                        }
+                    }
+                    if navigation.files.isEmpty && !navigation.showingNotes {
+                        if viewModel.isLoading {
+                            ProgressView()
+                        } else {
+                            Button { isShowingAddPaperSheet = true } label: {
+                                Label("添加论文", systemImage: "plus")
+                            }
+                            .buttonStyle(PaperGlassButtonStyle(.primary))
+                        }
+                    }
+                }
+                .frame(minWidth: 0, maxWidth: .infinity, maxHeight: .infinity)
+                .clipped()
+                if viewModel.isChatDrawerVisible {
+                    chatDrawerResizeHandle(tokens: tokens, layout: layout)
+                    ProjectChatPanel(
+                        viewModel: viewModel, navigation: $navigation, noteEditor: noteEditorController,
+                        onUnresolvedPage: jumpToProjectPage
+                    )
+                    .frame(width: layout.chatWidth)
+                }
+            }
+            .frame(width: proxy.size.width, height: proxy.size.height)
+        }
+    }
+
+    private func fileSidebar(tokens: ThemeTokens) -> some View {
+        ProjectFileSidebar(
+            files: navigation.files, focusedID: navigation.focusedID, otherID: navigation.comparison?.attachmentID,
+            showingNotes: navigation.showingNotes, tokens: tokens,
+            onOpen: { navigation.open($0.location()) },
+            onCompare: { navigation.open($0.location(), alongside: true) },
+            onToggleExcluded: { file in
+                guard let status = viewModel.sourceIndexStatusesByPaperID[file.paperID]?.first(where: { $0.attachmentID == file.id }) else { return }
+                Task { await viewModel.setSourceExcluded(status, isExcluded: !status.isExcluded) }
             },
+            onOpenStandalone: openStandalone, onAdd: { isShowingAddPaperSheet = true },
+            onManage: { isManagingPapers = true }, onNotes: { navigation.showNotes() }
+        )
+    }
+
+    private func chatDrawerResizeHandle(tokens: ThemeTokens, layout: ProjectDeskLayout) -> some View {
+        PaperHorizontalResizeHandle(
+            tokens: tokens, layoutWidth: 1, hitWidth: 10,
+            helpText: "拖动调整对话面板宽度", accessibilityLabel: "调整对话面板宽度",
+            onDragBegan: { chatDrawerDragStartWidth = layout.chatWidth },
             onDragChanged: { deltaX in
-                if chatDrawerDragStartWidth == nil {
-                    chatDrawerDragStartWidth = clampedChatDrawerWidth
-                }
-                let proposed = (chatDrawerDragStartWidth ?? clampedChatDrawerWidth) - Double(deltaX)
+                let proposed = (chatDrawerDragStartWidth ?? layout.chatWidth) - deltaX
                 var transaction = Transaction()
                 transaction.disablesAnimations = true
                 withTransaction(transaction) {
-                    chatDrawerWidth = min(max(proposed, Self.minChatDrawerWidth), Self.maxChatDrawerWidth)
+                    chatDrawerWidth = min(max(proposed, ProjectDeskLayout.minimumChatWidth), layout.maximumChatWidth)
                 }
             },
-            onDragEnded: {
-                chatDrawerDragStartWidth = nil
-            }
+            onDragEnded: { chatDrawerDragStartWidth = nil }
         )
     }
 
     private func toolbar(tokens: ThemeTokens) -> some View {
-        HStack(spacing: PaperSpacing.sm) {
-            Button {
-                Task {
-                    let liveContent = await noteEditorController.getContentIfReady()
-                    if await viewModel.flushNoteSave(liveContent: liveContent) { onBack() }
-                }
-            } label: {
-                Label("返回", systemImage: "chevron.left")
+        HStack(spacing: 5) {
+            PaperIconButton(tokens: tokens, systemImage: "chevron.left", label: "返回项目列表") {
+                Task { if await flushEditor() { onBack() } }
             }
-            .buttonStyle(PaperGlassButtonStyle(.secondary, compact: true))
-
-            VStack(alignment: .leading, spacing: PaperSpacing.xs) {
-                Text(viewModel.project?.name ?? "项目")
-                    .font(.title2.weight(.semibold))
-                    .foregroundStyle(tokens.textPrimary)
-                    .lineLimit(1)
-                if let description = viewModel.project?.description, !description.isEmpty {
-                    Text(description)
-                        .font(.callout)
-                        .foregroundStyle(tokens.textSecondary)
-                        .lineLimit(1)
-                        .help(description)
-                }
+            PaperIconButton(
+                tokens: tokens, systemImage: "sidebar.left", label: showsFiles && !navigation.isComparing ? "收起项目文件" : "展开项目文件"
+            ) {
+                if navigation.isComparing { navigation.toggleComparison(); showsFiles = true }
+                else { showsFiles.toggle() }
             }
-
-            Spacer()
-
-            Button {
-                viewModel.warmIndexesInBackground(retryFailed: true)
-            } label: {
-                if viewModel.isWarmingIndexes {
-                    HStack(spacing: 5) {
-                        ProgressView().controlSize(.small)
-                        Text("预热索引中")
-                    }
-                } else {
-                    Label("预热索引", systemImage: "bolt")
+            PaperDivider(tokens: tokens, strength: .standard, isVertical: true).frame(height: 17).padding(.horizontal, 4)
+            PaperIconButton(tokens: tokens, systemImage: "arrow.left", label: "返回上一处", isEnabled: navigation.canGoBack) {
+                navigation.navigateBack()
+            }
+            .keyboardShortcut("[", modifiers: .command)
+            PaperIconButton(tokens: tokens, systemImage: "arrow.right", label: "前往下一处", isEnabled: navigation.canGoForward) {
+                navigation.navigateForward()
+            }
+            .keyboardShortcut("]", modifiers: .command)
+            Button { viewModel.beginEditingProject() } label: {
+                HStack(spacing: 7) {
+                    Text(viewModel.project?.name ?? "项目")
+                        .font(.system(size: 14, weight: .semibold)).lineLimit(1).truncationMode(.tail)
+                    Image(systemName: "pencil").font(.system(size: 11)).foregroundStyle(tokens.textSecondary)
                 }
             }
-            .disabled(viewModel.isWarmingIndexes || viewModel.projectPapers.isEmpty)
-            .help("为项目内文献构建或重试全文与向量索引")
-            .buttonStyle(PaperGlassButtonStyle(.secondary, compact: true))
+            .buttonStyle(.plain)
+            .disabled(!viewModel.canEditProject)
+            .help(viewModel.project?.description ?? "编辑项目与研究目标")
+            .padding(.leading, 5)
 
-            Button {
+            Spacer(minLength: 8)
+            if let notice = viewModel.actionNoticeMessage {
+                Text(notice).font(.caption).foregroundStyle(tokens.success).lineLimit(1)
+            } else if viewModel.isWarmingIndexes {
+                ProgressView().controlSize(.small).help("预热索引中")
+            }
+            Button { navigation.toggleComparison() } label: {
+                Label(navigation.isComparing ? "单页" : "对照", systemImage: "rectangle.split.2x1")
+            }
+            .fixedSize()
+            .disabled(!navigation.canCompare)
+            .buttonStyle(PaperGlassButtonStyle(navigation.isComparing ? .secondary : .ghost, compact: true))
+            .help(navigation.isComparing ? "结束对照" : "与上次阅读的文件对照")
+            PaperIconButton(
+                tokens: tokens, systemImage: "square.and.pencil", label: "项目笔记",
+                prominence: navigation.showingNotes ? .secondary : .ghost
+            ) {
+                if navigation.showingNotes && navigation.canGoBack { navigation.navigateBack() }
+                else { navigation.showNotes() }
+            }
+            PaperIconButton(tokens: tokens, systemImage: "sidebar.right", label: viewModel.isChatDrawerVisible ? "收起项目对话" : "展开项目对话",
+                            prominence: viewModel.isChatDrawerVisible ? .secondary : .ghost) {
                 viewModel.toggleChatDrawer()
-            } label: {
-                Label("项目对话", systemImage: "bubble.left.and.bubble.right")
             }
-            .disabled(viewModel.project == nil)
-            .help("展开或收起项目对话")
-            .buttonStyle(PaperGlassButtonStyle(viewModel.isChatDrawerVisible ? .primary : .secondary, compact: true))
-
-            Button {
-                isShowingAddPaperSheet = true
-            } label: {
-                Label("添加论文", systemImage: "plus")
-            }
-            .disabled(viewModel.project == nil)
-            .help("从现有论文库加入项目")
-            .buttonStyle(PaperGlassButtonStyle(.primary, compact: true))
-
             Menu {
-                if viewModel.canEditProject {
-                    Button {
-                        viewModel.beginEditingProject()
-                    } label: {
-                        Label("编辑项目", systemImage: "pencil")
-                    }
-                }
-                Button {
-                    chooseExportDirectory()
-                } label: {
-                    Label("导出项目", systemImage: "square.and.arrow.up")
-                }
-                .disabled(viewModel.project == nil || !viewModel.hasLoadedNote)
+                Button { isShowingAddPaperSheet = true } label: { Label("添加论文", systemImage: "plus") }
+                Button { isManagingPapers = true } label: { Label("管理文献", systemImage: "slider.horizontal.3") }
+                Button { viewModel.beginEditingProject() } label: { Label("编辑项目与研究目标", systemImage: "pencil") }
+                Button { viewModel.warmIndexesInBackground() } label: { Label("预热索引", systemImage: "bolt") }
+                    .disabled(viewModel.isWarmingIndexes || viewModel.projectPapers.isEmpty)
+                Button { chooseExportDirectory() } label: { Label("导出项目", systemImage: "square.and.arrow.up") }
+                    .disabled(!viewModel.hasLoadedNote)
                 if viewModel.canDeleteProject {
                     Divider()
-                    Button(role: .destructive) {
-                        isShowingDeleteConfirmation = true
-                    } label: {
+                    Button(role: .destructive) { isShowingDeleteConfirmation = true } label: {
                         Label("删除项目", systemImage: "trash")
                     }
-                    .disabled(viewModel.isDeletingProject)
                 }
             } label: {
-                Image(systemName: "ellipsis")
-                    .font(.system(size: 13, weight: .semibold))
-                    .foregroundStyle(tokens.textSecondary)
-                    .frame(width: 28, height: 28)
-                    .background(tokens.backgroundElevated.opacity(0.6), in: RoundedRectangle(cornerRadius: PaperRadius.sm, style: .continuous))
-                    .overlay {
-                        RoundedRectangle(cornerRadius: PaperRadius.sm, style: .continuous)
-                            .strokeBorder(tokens.border(.standard), lineWidth: 1)
-                    }
+                Image(systemName: "ellipsis").font(.system(size: 14, weight: .semibold)).frame(width: 26, height: 26)
             }
             .menuStyle(.borderlessButton)
             .menuIndicator(.hidden)
             .fixedSize()
-            .help("更多项目操作")
             .accessibilityLabel("更多项目操作")
+            .disabled(viewModel.project == nil)
         }
+        .foregroundStyle(tokens.textPrimary)
+        .padding(.horizontal, 13)
+        .frame(height: 48)
+    }
+
+    private func managePapersSheet(tokens: ThemeTokens) -> some View {
+        VStack(spacing: 12) {
+            HStack {
+                Text("管理文献").font(.title3.weight(.semibold))
+                Spacer()
+                Button { viewModel.warmIndexesInBackground() } label: {
+                    Label(viewModel.isWarmingIndexes ? "预热中" : "预热索引", systemImage: "bolt")
+                }
+                .disabled(viewModel.isWarmingIndexes)
+                .buttonStyle(PaperGlassButtonStyle(.secondary, compact: true))
+                Button("完成") { isManagingPapers = false }
+                    .keyboardShortcut(.defaultAction)
+                    .buttonStyle(PaperGlassButtonStyle(.primary, compact: true))
+            }
+            PaperScrollView { paperList(tokens: tokens).padding(.bottom, 8) }
+        }
+        .padding(20)
+        .frame(minWidth: 760, minHeight: 500)
+        .frame(idealWidth: 870, idealHeight: 590)
+        .background(tokens.backgroundPrimary)
     }
 
     private func chooseExportDirectory() {
@@ -386,7 +453,7 @@ struct ProjectDetailView: View {
                     }
 
                     VStack(alignment: .leading, spacing: 6) {
-                        Text("描述")
+                        Text("研究目标")
                             .font(.caption.weight(.medium))
                             .foregroundStyle(tokens.textSecondary)
                         TextEditor(text: $viewModel.editingProjectDescription)
@@ -456,6 +523,7 @@ struct ProjectDetailView: View {
                             canMoveDown: viewModel.canMovePaperDown(row.paper.id),
                             tokens: tokens,
                             onOpen: {
+                                isManagingPapers = false
                                 openSource(paperID: row.paper.id, attachmentID: nil, page: nil)
                             },
                             onRebuildIndex: {
@@ -494,13 +562,18 @@ struct ProjectDetailView: View {
     }
 
     private func openSource(paperID: String, attachmentID: String?, page: Int?) {
+        let location = ProjectReadingLocation(paperID: paperID, attachmentID: attachmentID, pageIndex: page)
+        if !navigation.open(location) { viewModel.errorMessage = "找不到项目中的这份文件。" }
+    }
+
+    private func openStandalone(_ file: ProjectWorkspaceFile) {
         Task {
-            let content = await noteEditorController.getContentIfReady()
-            guard await viewModel.flushNoteSave(liveContent: content) else { return }
+            guard await flushEditor() else { return }
             if let onOpenCitationPaper {
-                onOpenCitationPaper(paperID, attachmentID, page)
+                let page = navigation.tabs.first { $0.id == file.id }?.position.pageIndex
+                onOpenCitationPaper(file.paperID, file.id, page)
             } else {
-                onOpenPaper(paperID, projectID)
+                onOpenPaper(file.paperID, projectID)
             }
         }
     }
@@ -513,60 +586,6 @@ struct ProjectDetailView: View {
         } else {
             pendingJumpPage = page
         }
-    }
-
-    private func projectChatDrawer(tokens: ThemeTokens) -> some View {
-        ChatPanelView(
-            messages: viewModel.chatMessages,
-            pendingContextRefs: [],
-            modelProfiles: viewModel.availableChatModelProfiles,
-            selectedModelProfileID: viewModel.selectedModelProfileID,
-            thinkingEffort: viewModel.thinkingEffort,
-            chatSessions: viewModel.chatSessions,
-            currentSessionID: viewModel.chatSession?.id,
-            isShowingSessionList: viewModel.isShowingSessionList,
-            inputText: $viewModel.chatInput,
-            isSending: viewModel.isSending,
-            generationProgressText: viewModel.generationProgressText,
-            isChangingChat: viewModel.isChangingChat,
-            isStopping: viewModel.isStopping,
-            onSelectModelProfile: { viewModel.selectChatModelProfile($0) },
-            onSelectThinkingEffort: { viewModel.setChatThinkingEffort($0) },
-            onClearPendingReference: {},
-            onNewChat: { Task { await viewModel.startNewProjectChat() } },
-            onSend: { viewModel.sendProjectChatMessage() },
-            onStop: { viewModel.stopProjectChat() },
-            onOpenCitation: { entry in
-                if let paperID = entry.paperID {
-                    openSource(paperID: paperID, attachmentID: entry.attachmentID, page: entry.pageStart)
-                } else if let page = entry.pageStart {
-                    jumpToProjectPage(page)
-                }
-            },
-            onToggleSessionList: { Task { await viewModel.toggleProjectChatHistoryList() } },
-            onSelectSession: { sid in Task { await viewModel.switchProjectChatSession(sid) } },
-            availableSkills: viewModel.availableSkills,
-            selectedSkillID: viewModel.selectedSkillID,
-            onSelectSkill: { viewModel.selectChatSkill($0) },
-            onRenameSession: { sid, title in Task { await viewModel.renameProjectChatSession(sid, title: title) } },
-            onDeleteSession: { sid in Task { await viewModel.deleteProjectChatSession(sid) } },
-            onRegenerateMessage: { mid in Task { await viewModel.regenerateProjectAssistantMessage(mid) } },
-            onEditUserMessage: { mid, content in Task { await viewModel.editAndResendProjectUserMessage(mid, newContent: content) } },
-            onSaveMessageToNote: { content in
-                let liveContent = await noteEditorController.getContentIfReady()
-                return await viewModel.saveProjectChatMessageToNote(content, liveNoteContent: liveContent)
-            },
-            onJumpToPage: jumpToProjectPage,
-            isShortcutActive: viewModel.isChatDrawerVisible,
-            hasExcludedProjectSources: viewModel.hasExcludedSources,
-            activeToolSteps: viewModel.activeToolSteps,
-            agentToolsSummary: viewModel.agentToolsSummary,
-            allowToolCalls: viewModel.allowToolCalls,
-            onToggleAllowToolCalls: { enabled in
-                viewModel.allowToolCalls = enabled
-            },
-            onRefreshTools: { await viewModel.refreshAgentToolsStatus() }
-        )
     }
 
     private func paperMetadataText(_ paper: Paper) -> String? {
@@ -635,6 +654,9 @@ struct ProjectDetailView: View {
 
                 BlockEditorView(
                     controller: noteEditorController,
+                    scope: .project(projectID),
+                    title: viewModel.project?.name ?? "项目笔记",
+                    isActive: navigation.showingNotes,
                     initialMarkdown: viewModel.noteContent,
                     onContentChange: { md in
                         viewModel.noteContent = md
@@ -643,7 +665,8 @@ struct ProjectDetailView: View {
                     onRequestImage: {
                         openImagePickerForProjectNote()
                     },
-                    onJumpToPage: jumpToProjectPage
+                    onJumpToPage: jumpToProjectPage,
+                    onJumpToSource: { openSource(paperID: $0.paperID, attachmentID: $0.attachmentID, page: $0.pageIndex) }
                 )
                 .onChange(of: viewModel.noteLoadRequest) { request in
                     if let request {

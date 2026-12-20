@@ -1,7 +1,7 @@
 <!DOCTYPE html>
 <!--
-  作用：PaperReader 富文本/Markdown 块级笔记编辑器与只读预览界面（支持表格、任务列表、行内/块级公式与页码跳转）。
-  运行：由 BlockNoteWebEditorView 通过 WKWebView 加载，并与 Swift 侧双向同步 Markdown 与主题样式。
+  作用：单篇与项目共用的大纲、思维导图、Markdown 编辑器。
+  运行：由 BlockEditorRepresentable 通过 WKWebView 加载，并与 Swift 侧双向同步 Markdown 与主题样式。
   输入：Swift 调用注入的 Markdown 文本、配色主题参数及用户编辑操作。
   输出：编辑后的 Markdown 内容、公式渲染预览以及 `paperreader-page://` 页码跳转事件。
   注意事项：预览模式下仅放行安全链接协议（http/https/mailto/#/paperreader-page），禁用不安全 URL 协议。
@@ -258,8 +258,50 @@
   }
   .preview-wrap img { max-width: 100%; border-radius: 6px; margin: 8px 0; }
 </style>
+<link rel="stylesheet" href="notes.css">
+<link rel="stylesheet" href="mind-map.css">
 </head>
-<body>
+<body data-mode="markdown">
+<nav id="noteBar" aria-label="笔记视图">
+  <div class="modes" role="group" aria-label="切换视图">
+    <button data-mode="outline" title="大纲笔记"><span data-icon="outline"></span>大纲</button>
+    <button data-mode="map" title="思维导图  ⌘⌥⇧M"><span data-icon="map"></span>思维导图</button>
+    <button data-mode="markdown" title="Markdown 编辑器">Markdown</button>
+  </div>
+  <div class="outline-actions">
+    <button data-cmd="foldAll" title="全部折叠或展开  ⌘⌥⇧." aria-label="全部折叠或展开"><span data-icon="collapse"></span></button>
+    <button data-cmd="more" title="更多操作" aria-label="更多操作" aria-haspopup="menu"><span data-icon="more"></span></button>
+  </div>
+</nav>
+<nav id="breadcrumbs" aria-label="聚焦路径" hidden></nav>
+<main id="outlineView" aria-label="大纲笔记" tabindex="-1" hidden>
+  <div id="outlinePage"></div>
+</main>
+<main id="mapView" aria-label="思维导图" tabindex="0" hidden>
+  <div id="mapWorld"></div>
+  <div class="map-tools" role="toolbar" aria-label="导图视图">
+    <button id="mapScale" data-panel="zoom" title="缩放" aria-label="缩放" aria-expanded="false">100%</button>
+    <button id="mapLayout" data-panel="layout" title="结构" aria-label="结构" aria-expanded="false"></button>
+    <button id="mapPalette" data-panel="palette" title="配色" aria-label="配色" aria-expanded="false"><span data-icon="palette"></span></button>
+    <div class="map-divider"></div>
+    <button data-cmd="fit" title="适合窗口  ⌘0" aria-label="适合窗口"><span data-icon="fit"></span></button>
+    <button data-cmd="centerMap" title="定位根主题" aria-label="定位根主题"><span data-icon="focus"></span></button>
+  </div>
+  <div id="mapOptions" class="map-options" hidden>
+    <div data-options="zoom" hidden>
+      <button data-cmd="zoomOut" title="缩小" aria-label="缩小"><span data-icon="minus"></span></button>
+      <input type="range" id="mapZoom" aria-label="缩放比例" min="5" max="250" value="100">
+      <button data-cmd="zoomIn" title="放大" aria-label="放大"><span data-icon="plus"></span></button>
+      <button data-cmd="actualSize" title="实际大小">100%</button>
+    </div>
+    <div data-options="layout" role="group" aria-label="结构" hidden></div>
+    <div data-options="palette" role="group" aria-label="配色" hidden></div>
+  </div>
+</main>
+<div id="popup" class="floating" role="menu" hidden></div>
+<div id="formatBar" class="floating" role="toolbar" aria-label="文本格式" hidden></div>
+<dialog id="shortcutList" aria-label="快捷键"></dialog>
+<div id="noteError" role="alert" hidden></div>
 
 <div class="toolbar" id="toolbar">
   <button data-action="heading1" title="标题 1">H1</button>
@@ -295,6 +337,16 @@
 </div>
 
 <script src="tiptap-bundle.min.js"></script>
+<script src="rich-markdown.js"></script>
+<script src="outline-tree.js"></script>
+<script src="outline-markdown.js"></script>
+<script src="topic-fields.js"></script>
+<script src="map-layout.js"></script>
+<script src="map-controls.js"></script>
+<script src="mind-map.js"></script>
+<script src="topic-drag.js"></script>
+<script src="topic-actions.js"></script>
+<script src="note-workspace.js"></script>
 <script>
 const { Editor, StarterKit, Image, Markdown } = window.TiptapEditor
 
@@ -302,8 +354,10 @@ let isSettingContent = false
 // 未编辑时保留原文的空行、列表和公式格式，避免只打开再关闭就重写笔记。
 let uneditedMarkdown = null
 let isPreviewMode = false
+let workspace
 
 // 注册自定义 Link Mark，使 [第 N 页](paperreader-page://N) 与外部安全链接在默认编辑模式下即可点击且保存不丢失
+const isProjectSource = href => /^paperreader-source:\/\/open\/[a-zA-Z0-9_-]+\/[a-zA-Z0-9_-]+\/\d+$/.test(href)
 const LinkMark = (() => {
   try {
     const starterExts = StarterKit.config?.addExtensions?.call({ options: {} }) || []
@@ -325,13 +379,15 @@ const LinkMark = (() => {
       renderHTML({ HTMLAttributes }) {
         const rawHref = String(HTMLAttributes.href || '').trim()
         const isPageLink = rawHref.startsWith('paperreader-page://')
-        const isSafeHref = isPageLink || /^(https?:\/\/|mailto:|#)/i.test(rawHref)
+        const isSafeHref = isPageLink || isProjectSource(rawHref) || /^(https?:\/\/|mailto:|#)/i.test(rawHref)
         if (!isSafeHref) {
           return ['span', {}, 0]
         }
         const attrs = { href: rawHref }
         if (HTMLAttributes.title) attrs.title = HTMLAttributes.title
-        if (isPageLink) {
+        if (isProjectSource(rawHref)) {
+          attrs.class = 'page-link'
+        } else if (isPageLink) {
           const page = parseInt(rawHref.replace('paperreader-page://', ''), 10)
           attrs.class = 'page-link'
           if (!Number.isNaN(page) && page > 0) {
@@ -348,21 +404,6 @@ const LinkMark = (() => {
   }
 })()
 
-// 还原 tiptap-markdown 对纯文本待办事项与 Markdown 表格分隔符的转义，保证预览与导出一致
-function cleanSerializedMarkdown(md) {
-  if (!md) return ''
-  return String(md)
-    .split('\n')
-    .map(line => {
-      let next = line.replace(/^(\s*)\\-\s+\\\[([ xX])\\\]/, '$1- [$2]')
-      if (/^\s*\\\|/.test(next) && next.includes('\\|')) {
-        next = next.replace(/\\\|/g, '|')
-      }
-      return next
-    })
-    .join('\n')
-}
-
 const editorExtensions = [
   StarterKit.configure({
     heading: { levels: [1, 2, 3] },
@@ -370,12 +411,13 @@ const editorExtensions = [
   Image.configure({ inline: false, allowBase64: true }),
   Markdown.configure({
     html: true,
+    breaks: true,
     transformPastedText: true,
     transformCopiedText: true,
   }),
 ]
 if (LinkMark) {
-  editorExtensions.splice(1, 0, LinkMark)
+  editorExtensions.splice(1, 0, LinkMark, ...paperMarkdownMarks(LinkMark.constructor))
 }
 
 const editor = new Editor({
@@ -389,16 +431,16 @@ const editor = new Editor({
   },
   onUpdate: ({ editor }) => {
     updateLiveMathPreview()
-    if (isSettingContent) return
+    if (isSettingContent || workspace?.mode !== 'markdown') return
     uneditedMarkdown = null
-    const md = cleanSerializedMarkdown(editor.storage.markdown.getMarkdown())
-    window.webkit.messageHandlers.contentChange.postMessage({ markdown: md })
+    workspace.markdownChanged()
   },
   onSelectionUpdate: () => {
     updateToolbarState()
     updateLiveMathPreview()
   },
 })
+configurePaperMarkdown(editor.storage.markdown.parser.md)
 
 function escapeHtml(str) {
   return String(str)
@@ -548,7 +590,7 @@ function renderLatexToMathML(tex, displayMode) {
 function updateLiveMathPreview() {
   const bar = document.getElementById('mathLivePreview')
   const content = document.getElementById('mathLiveContent')
-  if (isPreviewMode) {
+  if (isPreviewMode || workspace?.mode !== 'markdown') {
     bar.classList.remove('visible')
     return
   }
@@ -584,6 +626,15 @@ function formatInlineMarkdownHtml(raw) {
     }
   }
   while (idx < raw.length) {
+    if (raw[idx] === '!' && raw[idx + 1] === '[') {
+      const img = /^!\[([^\]]*)\]\((data:image\/(?:png|jpeg|gif|webp);base64,[a-z0-9+/=]+|https?:\/\/[^)]+)\)/i.exec(raw.slice(idx))
+      if (img) {
+        flushPlain()
+        out += '<img src="' + escapeHtml(img[2]) + '" alt="' + escapeHtml(img[1]) + '">'
+        idx += img[0].length
+        continue
+      }
+    }
     if (raw[idx] === '$' && raw[idx + 1] !== '$') {
       const end = raw.indexOf('$', idx + 1)
       if (end > idx + 1 && !raw.slice(idx + 1, end).includes('\n')) {
@@ -608,6 +659,11 @@ function formatInlineMarkdownHtml(raw) {
         flushPlain()
         const label = formatInlineTextOnly(linkMatch[1])
         const href = linkMatch[2].trim()
+        if (isProjectSource(href)) {
+          out += '<a class="page-link" href="' + escapeHtml(href) + '">' + label + '</a>'
+          idx += linkMatch[0].length
+          continue
+        }
         if (href.startsWith('paperreader-page://')) {
           const page = parseInt(href.replace('paperreader-page://', ''), 10)
           if (!Number.isNaN(page) && page > 0) {
@@ -646,6 +702,7 @@ function formatInlineTextOnly(text) {
   s = s.replace(/\*\*(.+?)\*\*/g, '<strong>$1</strong>')
   s = s.replace(/\*(.+?)\*/g, '<em>$1</em>')
   s = s.replace(/~~(.+?)~~/g, '<del>$1</del>')
+  s = s.replace(/&lt;u&gt;(.+?)&lt;\/u&gt;/g, '<u>$1</u>')
   return s
 }
 
@@ -768,7 +825,7 @@ function togglePreviewMode() {
   const preview = document.getElementById('markdownPreview')
   const btn = document.getElementById('previewToggleBtn')
   if (isPreviewMode) {
-    preview.innerHTML = renderMarkdownPreview(cleanSerializedMarkdown(editor.storage.markdown.getMarkdown()))
+    preview.innerHTML = renderMarkdownPreview(window.getMarkdown())
     editorWrap.style.display = 'none'
     preview.style.display = 'block'
     btn.classList.add('active')
@@ -781,6 +838,13 @@ function togglePreviewMode() {
 }
 
 document.addEventListener('click', (e) => {
+  const source = e.target.closest('a[href^="paperreader-source://"]')
+  if (source) {
+    e.preventDefault()
+    const href = source.getAttribute('href')
+    if (isProjectSource(href)) window.webkit.messageHandlers.jumpToSource.postMessage(href)
+    return
+  }
   const link = e.target.closest('a[data-jump-page], a[href^="paperreader-page://"]')
   if (!link) return
   e.preventDefault()
@@ -866,38 +930,42 @@ window.applyTheme = function(vars) {
   })
 }
 
-// Swift → JS: 加载 Markdown 内容
-window.loadMarkdown = function(md) {
+function loadRichEditor(md) {
   isSettingContent = true
   try {
-    editor.commands.setContent(md)
+    if (isPreviewMode) togglePreviewMode()
+    editor.commands.setContent(md, false)
+    // 换文档或从大纲写回后清空旧文档的 ProseMirror 历史。
+    const { doc, plugins, schema } = editor.state
+    editor.view.updateState(editor.state.constructor.create({ doc, plugins, schema }))
     uneditedMarkdown = md
   } finally {
     isSettingContent = false
   }
-  if (isPreviewMode) {
-    document.getElementById('markdownPreview').innerHTML = renderMarkdownPreview(cleanSerializedMarkdown(editor.storage.markdown.getMarkdown()))
-  }
   updateLiveMathPreview()
 }
 
-// Swift → JS: 获取当前 Markdown 内容
-window.getMarkdown = function() {
-  return uneditedMarkdown ?? cleanSerializedMarkdown(editor.storage.markdown.getMarkdown())
-}
-
-// Swift → JS: 插入图片
-window.insertImage = function(url) {
-  editor.chain().focus().setImage({ src: url }).run()
-}
-
-// Swift → JS: 聚焦编辑器
-window.focusEditor = function() {
-  editor.commands.focus()
-}
-
-// 通知 Swift 编辑器已就绪
-window.webkit.messageHandlers.editorReady.postMessage({})
+// 所有视图使用同一个 Swift 桥。切换视图不发正文更新。
+workspace = new PaperOutline.NoteWorkspace({
+  read: () => uneditedMarkdown ?? cleanSerializedMarkdown(editor.storage.markdown.getMarkdown()),
+  load: loadRichEditor,
+  focus: () => editor.commands.focus(),
+  image: url => editor.chain().focus().setImage({ src: url }).run(),
+  heading: level => {
+    if (level === 4) editor.chain().focus().setParagraph().run()
+    else editor.chain().focus().toggleHeading({ level }).run()
+    updateToolbarState()
+  }
+})
+window.loadMarkdown = (md, options) => workspace.load(md, options)
+window.getMarkdown = () => workspace.markdown()
+window.insertImage = url => workspace.insertImage(url)
+window.focusEditor = () => workspace.focusEditor()
+window.applyHeading = level => workspace.heading(level)
+window.noteShortcut = command => workspace.command(command)
+window.pasteNoteText = (text, session) => session === workspace.session && workspace.actions.pasteText(text)
+window.setNoteTitle = title => workspace.setTitle(title)
+window.webkit?.messageHandlers?.editorReady?.postMessage({})
 </script>
 </body>
 </html>

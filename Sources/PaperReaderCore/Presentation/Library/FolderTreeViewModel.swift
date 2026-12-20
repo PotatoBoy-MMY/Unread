@@ -33,7 +33,6 @@ public final class FolderTreeViewModel: ObservableObject {
     private let renameFolderUseCase: RenameFolderUseCase
     private let deleteFolderUseCase: DeleteFolderUseCase
     private let movePaperToFolderUseCase: MovePaperToFolderUseCase
-    private let removePaperFromFolderUseCase: RemovePaperFromFolderUseCase
 
     public init(
         listFoldersUseCase: ListFoldersUseCase,
@@ -41,14 +40,13 @@ public final class FolderTreeViewModel: ObservableObject {
         renameFolderUseCase: RenameFolderUseCase,
         deleteFolderUseCase: DeleteFolderUseCase,
         movePaperToFolderUseCase: MovePaperToFolderUseCase,
-        removePaperFromFolderUseCase: RemovePaperFromFolderUseCase
+        removePaperFromFolderUseCase _: RemovePaperFromFolderUseCase
     ) {
         self.listFoldersUseCase = listFoldersUseCase
         self.createFolderUseCase = createFolderUseCase
         self.renameFolderUseCase = renameFolderUseCase
         self.deleteFolderUseCase = deleteFolderUseCase
         self.movePaperToFolderUseCase = movePaperToFolderUseCase
-        self.removePaperFromFolderUseCase = removePaperFromFolderUseCase
     }
 
     // MARK: - 树结构计算
@@ -136,29 +134,15 @@ public final class FolderTreeViewModel: ObservableObject {
     }
 
     public func movePaper(paperID: String, toFolderID: String, keepInSource: Bool = false) async {
+        await movePaper(paperID: paperID, fromFolderID: keepInSource ? nil : selectedFolderID, toFolderID: toFolderID)
+    }
+
+    func movePaper(paperID: String, fromFolderID: String?, toFolderID: String) async {
         do {
-            try await movePaperToFolderUseCase.execute(paperID: paperID, folderID: toFolderID)
-            if !keepInSource, let sourceFolderID = selectedFolderID, sourceFolderID != toFolderID {
-                let sourceSubtree = FolderHierarchy.subtreeIDs(rootID: sourceFolderID, in: folders)
-                if sourceSubtree.contains(toFolderID) {
-                    // 从父级分支拖入子孙文件夹：清理原分支上除目标目录外（含源父目录与中间层）的关联。
-                    for folderID in sourceSubtree where folderID != toFolderID {
-                        try await removePaperFromFolderUseCase.execute(
-                            paperID: paperID,
-                            folderID: folderID,
-                            includeSubfolders: false
-                        )
-                    }
-                } else {
-                    // 跨分支或上移：从原目录及其所有子孙目录彻底清理该论文关联。
-                    try await removePaperFromFolderUseCase.execute(
-                        paperID: paperID,
-                        folderID: sourceFolderID,
-                        includeSubfolders: true
-                    )
-                }
-            }
+            try await movePaperToFolderUseCase.execute(paperID: paperID, folderID: toFolderID, from: fromFolderID)
             onPaperMoved?()
+        } catch is CancellationError {
+            return
         } catch {
             errorMessage = error.localizedDescription
         }
@@ -167,16 +151,7 @@ public final class FolderTreeViewModel: ObservableObject {
     // MARK: - 私有辅助
 
     private func removeSubtree(_ rootID: String) {
-        var idsToRemove = Set<String>([rootID])
-        var queue = [rootID]
-        while !queue.isEmpty {
-            let current = queue.removeFirst()
-            let children = folders.filter { $0.parentFolderID == current }
-            for child in children {
-                idsToRemove.insert(child.id)
-                queue.append(child.id)
-            }
-        }
+        let idsToRemove = Set(FolderHierarchy.subtreeIDs(rootID: rootID, in: folders))
         folders.removeAll { idsToRemove.contains($0.id) }
         expandedFolderIDs.subtract(idsToRemove)
     }

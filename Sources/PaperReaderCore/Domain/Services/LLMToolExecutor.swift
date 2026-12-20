@@ -18,6 +18,11 @@ public struct LLMToolExecutionContext: Sendable {
     public let projectID: String?
     public let contextRefs: [ContextReference]
     public let userAttachments: [ChatMessageAttachment]
+    public let projectFocus: ProjectReadingLocation?
+
+    public var currentPaperID: String {
+        session.sessionScope == .project ? projectFocus?.paperID ?? "" : session.paperID
+    }
 
     public init(
         session: ChatSession,
@@ -25,11 +30,13 @@ public struct LLMToolExecutionContext: Sendable {
         currentAttachmentID: String? = nil,
         projectID: String?,
         contextRefs: [ContextReference],
-        userAttachments: [ChatMessageAttachment] = []
+        userAttachments: [ChatMessageAttachment] = [],
+        projectFocus: ProjectReadingLocation? = nil
     ) {
         self.session = session
-        self.currentPage = currentPage
-        self.currentAttachmentID = currentAttachmentID
+        self.projectFocus = session.sessionScope == .project ? projectFocus : nil
+        self.currentPage = self.projectFocus?.pageIndex ?? currentPage
+        self.currentAttachmentID = self.projectFocus?.attachmentID ?? currentAttachmentID
         self.projectID = projectID
         self.contextRefs = contextRefs
         self.userAttachments = userAttachments

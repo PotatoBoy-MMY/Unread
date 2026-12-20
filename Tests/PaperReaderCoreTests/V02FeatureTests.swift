@@ -21,7 +21,8 @@ final class V02FeatureTests: XCTestCase {
         let databaseURL = baseURL.appendingPathComponent("paperreader.sqlite")
         let database = try SQLiteDatabase(url: databaseURL)
 
-        XCTAssertEqual(try migrationVersions(in: database), Array(1...24))
+        XCTAssertEqual(try migrationVersions(in: database), Array(1...26))
+        XCTAssertTrue(try columnNames(table: "papers", in: database).contains("reading_seconds"))
         XCTAssertFalse(try database.query("SELECT name FROM sqlite_master WHERE type = 'table' AND name = 'projects';").isEmpty)
         XCTAssertFalse(try database.query("SELECT name FROM sqlite_master WHERE type = 'table' AND name = 'model_profiles';").isEmpty)
         XCTAssertFalse(try database.query("SELECT name FROM sqlite_master WHERE type = 'table' AND name = 'project_notes';").isEmpty)
@@ -69,7 +70,7 @@ final class V02FeatureTests: XCTestCase {
         }
 
         let reopened = try SQLiteDatabase(url: databaseURL)
-        XCTAssertEqual(try migrationVersions(in: reopened), Array(1...24))
+        XCTAssertEqual(try migrationVersions(in: reopened), Array(1...26))
     }
 
     func testStartupRecreatesMissingPaperTextFTSObjects() throws {

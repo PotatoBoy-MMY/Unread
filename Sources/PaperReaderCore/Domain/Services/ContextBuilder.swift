@@ -39,11 +39,11 @@ public struct ContextBuildRequest: Sendable {
         self.userMessage = userMessage
         self.recentMessages = recentMessages
         self.contextRefs = contextRefs
-        self.currentPage = currentPage
-        self.currentAttachmentID = currentAttachmentID
+        self.currentPage = userMessage.projectTurn?.current?.pageIndex ?? currentPage
+        self.currentAttachmentID = userMessage.projectTurn?.current?.attachmentID ?? currentAttachmentID
         self.projectID = projectID
         self.modelProfile = modelProfile
-        self.automaticContextEnabled = automaticContextEnabled
+        self.automaticContextEnabled = automaticContextEnabled && userMessage.projectTurn?.scope != .selectionsOnly
         self.includeStoredSummaries = includeStoredSummaries
     }
 }
@@ -223,6 +223,17 @@ public struct ContextBudget: Equatable, Sendable {
         allocations[sourceType] ?? inputTokenBudget
     }
 
+    func forProjectTurn(_ turn: ProjectTurnContext?, policy: ContextRetrievalPolicy) -> ContextBudget {
+        guard let turn else { return self }
+        var limits = allocations
+        limits[.currentSelection] = max(256, inputTokenBudget * (turn.scope == .selectionsOnly ? 85 : 32) / 100)
+        limits[.retrievedPaperChunk] = min(policy.maxPrefetchedTokens, max(256, inputTokenBudget / 4))
+        return ContextBudget(
+            contextWindowTokens: contextWindowTokens, reservedResponseTokens: reservedResponseTokens,
+            inputTokenBudget: inputTokenBudget, allocations: limits
+        )
+    }
+
     private static func clampedContextWindowTokens(_ tokens: Int) -> Int {
         min(ModelProfile.maximumContextWindowTokens, max(512, tokens))
     }
@@ -230,6 +241,10 @@ public struct ContextBudget: Equatable, Sendable {
 
 public struct ContextRetrievalPolicy: Equatable, Sendable {
     public static let balanced = ContextRetrievalPolicy()
+    /// 项目先按问题检索全部文件，预算只限制实际送入模型的片段。
+    public static let project = ContextRetrievalPolicy(
+        maxPrefetchedChunks: 8, relativeScoreFloor: 0.35, maxPrefetchedTokens: 3_600
+    )
     public static let defaultMinimumPrefetchScore = 0.011
 
     public let maxPrefetchedChunks: Int
@@ -256,7 +271,7 @@ public struct ContextRetrievalPolicy: Equatable, Sendable {
         guard maxPrefetchedChunks > 0, maxPrefetchedTokens(for: budget) > 0 else {
             return 0
         }
-        return min(12, max(maxPrefetchedChunks * 4, maxPrefetchedChunks))
+        return min(40, maxPrefetchedChunks * 4)
     }
 
     public func maxPrefetchedTokens(for budget: ContextBudget) -> Int {
@@ -265,7 +280,8 @@ public struct ContextRetrievalPolicy: Equatable, Sendable {
 
     public func prefetchedResults(
         from results: [RetrievedPaperTextChunk],
-        budget: ContextBudget
+        budget: ContextBudget,
+        diversify: Bool = false
     ) -> [RetrievedPaperTextChunk] {
         let tokenLimit = maxPrefetchedTokens(for: budget)
         guard maxPrefetchedChunks > 0, tokenLimit > 0 else {
@@ -280,9 +296,26 @@ public struct ContextRetrievalPolicy: Equatable, Sendable {
         var usedTokens = 0
         var selected: [RetrievedPaperTextChunk] = []
 
-        for result in eligibleResults where result.score >= scoreFloor {
+        var candidates = eligibleResults.filter { $0.score >= scoreFloor }
+        if diversify {
+            var documents = Set<String>()
+            var repeats = [RetrievedPaperTextChunk]()
+            let first = candidates.filter { result in
+                if documents.insert(result.chunk.attachmentID).inserted { return true }
+                repeats.append(result)
+                return false
+            }
+            candidates = first + repeats
+        }
+        for result in candidates {
             let key = PrefetchedResultKey(result: result)
             guard seen.insert(key).inserted else {
+                continue
+            }
+            if diversify {
+                // 每份材料先保留一个代表片段，随后由 ContextComposer 统一分配并记录裁剪。
+                selected.append(result)
+                if selected.count == maxPrefetchedChunks { break }
                 continue
             }
             let tokens = ContextBudget.estimatedTokens(for: result.chunk.text)
@@ -381,6 +414,7 @@ public struct ContextCompositionEntry: Equatable, Sendable {
     public let reason: String
     public let originalTokens: Int
     public let usedTokens: Int
+    public var evidence: ChatEvidence?
 
     public init(
         sourceID: String,
@@ -395,7 +429,8 @@ public struct ContextCompositionEntry: Equatable, Sendable {
         decision: ContextSourceDecision,
         reason: String,
         originalTokens: Int,
-        usedTokens: Int
+        usedTokens: Int,
+        evidence: ChatEvidence? = nil
     ) {
         self.sourceID = sourceID
         self.sourceType = sourceType
@@ -410,6 +445,7 @@ public struct ContextCompositionEntry: Equatable, Sendable {
         self.reason = reason
         self.originalTokens = originalTokens
         self.usedTokens = usedTokens
+        self.evidence = evidence
     }
 }
 
@@ -436,15 +472,19 @@ public struct LLMContext: Equatable, Sendable {
     public let messages: [LLMMessage]
     public let contextRefs: [ContextReference]
     public let composition: ComposedContext?
+    /// 历史中含失效来源或本轮禁用历史时，后台摘要也必须遵守同一限制。
+    public let allowsMemoryUpdate: Bool
 
     public init(
         messages: [LLMMessage],
         contextRefs: [ContextReference],
-        composition: ComposedContext? = nil
+        composition: ComposedContext? = nil,
+        allowsMemoryUpdate: Bool = true
     ) {
         self.messages = messages
         self.contextRefs = contextRefs
         self.composition = composition
+        self.allowsMemoryUpdate = allowsMemoryUpdate
     }
 }
 

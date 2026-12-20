@@ -527,6 +527,11 @@ public struct BuildProjectContextUseCase: Sendable {
         )
     }
 
+    /// 用于检索和验证引用。元数据卡片数量与正文检索范围相互独立。
+    func memberPaperIDs(projectID: String) async throws -> [String] {
+        try await projectRepository.paperRefs(projectID: projectID).map(\.paperID)
+    }
+
     private func snippet(for paper: Paper, currentPaperID: String?, maxCharacters: Int) async throws -> String? {
         if let abstract = paper.abstract?.trimmingCharacters(in: .whitespacesAndNewlines), !abstract.isEmpty {
             return String(abstract.prefix(maxCharacters))
@@ -566,8 +571,8 @@ public struct ResolveReaderProjectContextUseCase: Sendable {
             }
         }
         if let requestedProjectID {
-            guard let project = try await projectRepository.find(id: requestedProjectID) else {
-                throw AppError.notFound("未找到指定项目。")
+            guard let project = sortedContaining.first(where: { $0.id == requestedProjectID }) else {
+                throw AppError.notFound("未找到包含该论文的指定项目。")
             }
             return [project] + sortedContaining.filter { $0.id != project.id }
         }

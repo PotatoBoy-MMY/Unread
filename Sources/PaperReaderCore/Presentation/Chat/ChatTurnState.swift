@@ -31,7 +31,8 @@ struct ChatTurn: Sendable {
         guard !content.isEmpty || !original.attachments.isEmpty else { return nil }
         user = ChatMessage(
             id: UUID().uuidString, sessionID: original.sessionID, role: .user, content: content,
-            contextRefs: original.contextRefs, attachments: original.attachments, createdAt: Date()
+            contextRefs: original.contextRefs, attachments: original.attachments,
+            projectTurn: original.projectTurn, createdAt: Date()
         )
         prior = Array(messages[..<index])
         replaced = Array(messages[index...])
@@ -45,11 +46,14 @@ struct ChatTurn: Sendable {
         attachmentID: String?,
         allowToolCalls: Bool,
         previouslyOfferedTools: Set<String>,
+        prepare: (@MainActor () async throws -> Void)? = nil,
         receive: @escaping @MainActor @Sendable (SendChatMessageStreamEvent) -> Void,
         finish: @escaping @MainActor @Sendable (String?) -> Void
     ) -> Task<Void, Never> {
         Task {
             do {
+                try Task.checkCancellation()
+                try await prepare?()
                 try await useCase.executeStreaming(
                     session: session, currentMessages: prior, userMessage: user,
                     currentPage: currentPage, currentAttachmentID: attachmentID, projectID: session.projectID,
@@ -75,6 +79,7 @@ struct ChatDraft {
     var text: String
     var references: [ContextReference] = []
     var images: [ChatMessageAttachment] = []
+    var scope: ProjectQuestionScope = .project
 
     var isEmpty: Bool { text.isEmpty && references.isEmpty && images.isEmpty }
 
@@ -82,6 +87,9 @@ struct ChatDraft {
         text = text.isEmpty ? user.content : user.content + "\n" + text
         references = user.contextRefs + references.filter { !user.contextRefs.contains($0) }
         images = user.attachments + images.filter { !user.attachments.contains($0) }
+        if user.projectTurn?.scope == .selectionsOnly {
+            scope = .selectionsOnly
+        }
     }
 }
 

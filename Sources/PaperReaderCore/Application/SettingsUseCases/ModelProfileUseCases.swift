@@ -28,6 +28,20 @@ public struct LoadModelProfilesUseCase: Sendable {
         try await repository.chatEnabledProfiles()
     }
 
+    /// 专用翻译模型留空时，遵循阅读器的选择顺序。读取失败的偏好不应阻止使用默认档案。
+    func translationFallback(preferences: LoadChatPreferencesUseCase?) async throws -> ModelProfile? {
+        if let id = try? await preferences?.execute().lastModelProfileID,
+           let recent = try await repository.find(id: id),
+           !recent.modelName.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+            return recent
+        }
+        if let profile = try await repository.defaultProfile(),
+           !profile.modelName.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+            return profile
+        }
+        return try await repository.list().first { !$0.modelName.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty }
+    }
+
     public func apiKeyExists(for profile: ModelProfile) -> Bool {
         guard let apiKeyRef = profile.apiKeyRef else {
             return false
@@ -76,7 +90,10 @@ public struct SaveModelProfileUseCase: Sendable {
         let id = existingID ?? UUID().uuidString
         let existing: ModelProfile?
         if let existingID {
-            existing = try await repository.find(id: existingID)
+            guard let stored = try await repository.find(id: existingID) else {
+                throw AppError.notFound("该模型档案已删除，请重新选择。")
+            }
+            existing = stored
         } else {
             existing = nil
         }
@@ -103,30 +120,23 @@ public struct SaveModelProfileUseCase: Sendable {
         let requiresAPIKey = (providerKind != .localOpenAI) && !LLMProviderKind.isLocalHostURL(effectiveBaseURL)
 
         let apiKeyRef: String?
+        let reuse = existing?.matchesEndpoint(provider: providerKind, address: normalizedBaseURL) == true
         if let apiKey = apiKey?.trimmingCharacters(in: .whitespacesAndNewlines), !apiKey.isEmpty {
-            let account = "model-profile-\(id)"
+            // 保存档案成功前，正在使用的档案仍然只能读到原凭据。
+            let account = "model-profile-\(existing?.apiKeyRef == nil ? id : UUID().uuidString)"
             try keychainService.saveSecret(apiKey, service: KeychainConstants.service, account: account)
             apiKeyRef = account
-        } else if let existing {
-            apiKeyRef = existing.apiKeyRef
-            if requiresAPIKey && apiKeyRef == nil {
-                throw AppError.validation("API key 不能为空。")
-            }
+        } else if reuse, let stored = existing?.apiKeyRef,
+                  try keychainService.secretExists(service: KeychainConstants.service, account: stored) {
+            apiKeyRef = stored
         } else if !requiresAPIKey {
             apiKeyRef = nil
         } else {
-            throw AppError.validation("API key 不能为空。")
+            throw AppError.validation(existing != nil && !reuse ? "服务商或接口地址已变更，请填写对应的 API 密钥。" : "API key 不能为空。")
         }
 
         let now = Date()
         let resolvedIsDefault = isDefault ?? existing?.isDefault ?? !profiles.contains(where: \.isDefault)
-        if resolvedIsDefault {
-            for var other in profiles where other.id != id && other.isDefault {
-                other.isDefault = false
-                other.updatedAt = now
-                try await repository.upsert(other)
-            }
-        }
 
         let resolvedTemperature: Double? = ModelProfile.defaultTemperature
         let resolvedMaxTokens: Int? = nil
@@ -153,7 +163,18 @@ public struct SaveModelProfileUseCase: Sendable {
             createdAt: existing?.createdAt ?? now,
             updatedAt: now
         )
-        try await repository.upsert(profile)
+        do {
+            try await repository.upsert(profile)
+        } catch {
+            if let apiKeyRef, apiKeyRef != existing?.apiKeyRef {
+                try? keychainService.deleteSecret(service: KeychainConstants.service, account: apiKeyRef)
+            }
+            throw error
+        }
+        if let previous = existing?.apiKeyRef, previous != apiKeyRef, previous.hasPrefix("model-profile-"),
+           !profiles.contains(where: { $0.id != id && $0.apiKeyRef == previous }) {
+            try? keychainService.deleteSecret(service: KeychainConstants.service, account: previous)
+        }
         return profile
     }
 }
@@ -166,19 +187,13 @@ public struct SetDefaultModelProfileUseCase: Sendable {
     }
 
     public func execute(id: String) async throws {
-        let profiles = try await repository.list()
-        guard profiles.contains(where: { $0.id == id }) else {
+        guard var profile = try await repository.find(id: id) else {
             throw AppError.notFound("未找到要设为默认的模型档案。")
         }
-        let now = Date()
-        for var profile in profiles {
-            let shouldBeDefault = (profile.id == id)
-            if profile.isDefault != shouldBeDefault {
-                profile.isDefault = shouldBeDefault
-                profile.updatedAt = now
-                try await repository.upsert(profile)
-            }
-        }
+        guard !profile.isDefault else { return }
+        profile.isDefault = true
+        profile.updatedAt = Date()
+        try await repository.upsert(profile)
     }
 }
 
@@ -193,13 +208,12 @@ public struct DeleteModelProfileUseCase: Sendable {
 
     public func execute(id: String) async throws {
         let deletedProfile = try await repository.find(id: id)
-        if let apiKeyRef = deletedProfile?.apiKeyRef {
+        try await repository.delete(id: id)
+        let remaining = try await repository.list()
+        if let apiKeyRef = deletedProfile?.apiKeyRef, !remaining.contains(where: { $0.apiKeyRef == apiKeyRef }) {
             try? keychainService.deleteSecret(service: KeychainConstants.service, account: apiKeyRef)
         }
-        try await repository.delete(id: id)
-
         if deletedProfile?.isDefault == true {
-            let remaining = try await repository.list()
             if !remaining.contains(where: \.isDefault),
                var replacement = remaining.first(where: \.isEnabledInChat) ?? remaining.first {
                 replacement.isDefault = true

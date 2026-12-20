@@ -2,7 +2,7 @@
 //  ChatPanelView.swift
 //  PaperReaderCore
 //
-//  作用：对话助手面板视图，包含对话历史列表、待发送引用卡片、Codex 风格模型与推理强度选择器、智能技能（Skill）选择以及流式输入条。
+//  作用：单篇与项目共用的对话面板，包含历史搜索、引用与图片、模型与推理强度、技能和流式输入。
 //  运行：嵌入在 ReaderView 与 ProjectDetailView 的右侧抽屉面板中，作为用户与 LLM/Agent 交互的主要入口。
 //  输入：方法参数接收历史消息、挂起上下文引用、模型配置列表、当前推理强度、可用技能列表以及各按钮交互回调。
 //  输出：展示渲染后的对话 UI，并将发送、新建会话、模型/推理强度切换、停止生成等指令回传给 ViewModel 处理。
@@ -174,6 +174,7 @@ package struct ChatPanelView: View {
     var onEditUserMessage: ((String, String) -> Void)? = nil
     var onSaveMessageToNote: ((String) async -> Bool)? = nil
     var onJumpToPage: ((Int) -> Void)? = nil
+    var onJumpToSource: ((ProjectReadingLocation) -> Void)? = nil
     var pendingImageAttachments: [ChatMessageAttachment] = []
     var onRemovePendingImage: ((String) -> Void)? = nil
     var resolveImageURL: ((String) -> URL?)? = nil
@@ -184,8 +185,12 @@ package struct ChatPanelView: View {
     var allowToolCalls: Bool = true
     var onToggleAllowToolCalls: ((Bool) -> Void)? = nil
     var onRefreshTools: (() async -> Void)? = nil
-    @State private var editingSessionID: String?
-    @State private var editingSessionTitle: String = ""
+    var projectControls: ProjectChatControls? = nil
+    var onAddImage: (() -> Void)? = nil
+    var onPasteImage: ((Data) -> Void)? = nil
+    @State private var inputFocusRequest = 0
+    @State private var focusAfterSwitch = false
+    @State private var editingQuestionID: String?
     @State private var pendingDeleteSession: ChatSession?
     @State private var pendingSessionChange: SessionChange?
     @State private var pendingResend: Resend?
@@ -218,7 +223,6 @@ package struct ChatPanelView: View {
 
     private let fallbackSessionListDropdownTopOffset: CGFloat = 53
     private let fallbackFooterSectionHeight: CGFloat = 128
-    private let sessionListDropdownMaxHeight: CGFloat = 260
     private let messageListNearBottomThreshold: CGFloat = 56
 
     private var selectedSkillName: String? {
@@ -236,14 +240,32 @@ package struct ChatPanelView: View {
         if let selectedSkillName {
             return "向 \(selectedSkillName) 提问"
         }
-        return "向模型提问"
+        return "有问题，尽管问"
+    }
+
+    private var selectionOnly: Bool { projectControls?.scope == .selectionsOnly }
+
+    private var hasDisabledToolMention: Bool {
+        guard selectionOnly, inputText.contains("@") else { return false }
+        return !ChatMention.matches(in: inputText, tokens: ChatMentionOption.tools(agentToolsSummary).map(\.id)).isEmpty
+    }
+
+    private var canSubmit: Bool {
+        guard isShortcutActive, !isChangingChat, !isShowingSessionList, !isSending, !isStopping,
+              currentSessionID != nil, !inputHasMarkedText, !hasDisabledToolMention else { return false }
+        if selectionOnly, pendingContextRefs.isEmpty, pendingImageAttachments.isEmpty || !selectedModelSupportsVision {
+            return false
+        }
+        return !inputText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+            || !pendingImageAttachments.isEmpty || (projectControls != nil && !pendingContextRefs.isEmpty)
     }
 
     private var mentionQuery: ChatMentionQuery? {
         guard isShortcutActive, !isChangingChat, !isShowingSessionList, !isModelEffortPopoverPresented,
               !inputHasMarkedText,
               let query = ChatMentionQuery(text: inputText, selection: inputSelectionRange),
-              query != dismissedMention else { return nil }
+              query != dismissedMention,
+              query.trigger != "@" || !selectionOnly else { return nil }
         return query
     }
 
@@ -278,7 +300,7 @@ package struct ChatPanelView: View {
                     .frame(maxWidth: .infinity, maxHeight: .infinity)
                     .clipped()
 
-                footerSection(tokens: tokens)
+                footerSection(tokens: tokens, panelHeight: geometry.size.height)
                     .disabled(isChangingChat)
                     .chatPanelSectionHeight(.footer)
                     .frame(width: geometry.size.width, alignment: .bottom)
@@ -289,7 +311,7 @@ package struct ChatPanelView: View {
                 if let query = mentionQuery {
                     ChatMentionMenu(
                         tokens: tokens, query: query, options: mentionOptions,
-                        maximumHeight: min(252, max(42, geometry.size.height - inputHeight - 118)),
+                        maximumHeight: min(252, max(42, geometry.size.height - effectiveFooterSectionHeight - 58)),
                         highlightedID: $highlightedMentionID,
                         allowToolCalls: Binding(
                             get: { allowToolCalls },
@@ -307,7 +329,7 @@ package struct ChatPanelView: View {
                     )
                     .frame(maxWidth: 360)
                     .padding(.horizontal, PaperSpacing.md)
-                    .padding(.bottom, inputHeight + PaperSpacing.md + 24)
+                    .padding(.bottom, effectiveFooterSectionHeight + 2)
                     .task(id: query.trigger) {
                         if query.trigger == "@" { await onRefreshTools?() }
                     }
@@ -332,7 +354,11 @@ package struct ChatPanelView: View {
             dismissModelEffortPopover()
             pendingResend = nil
             pendingSessionChange = nil
-            editingSessionID = nil
+            editingQuestionID = nil
+            if focusAfterSwitch && isShortcutActive {
+                inputFocusRequest &+= 1
+            }
+            focusAfterSwitch = false
             inputHasMarkedText = false
             highlightedMentionID = nil
             dismissedMention = nil
@@ -340,6 +366,7 @@ package struct ChatPanelView: View {
         }
         .onChange(of: isSending) { sending in
             if sending {
+                editingQuestionID = nil
                 dismissModelEffortPopover()
             }
         }
@@ -350,21 +377,26 @@ package struct ChatPanelView: View {
         }
         .overlay(alignment: .top) {
             if isShowingSessionList {
-                ZStack(alignment: .top) {
-                    Color.clear
-                        .contentShape(Rectangle())
-                        .onTapGesture {
-                            onToggleSessionList()
-                        }
-                    sessionListOverlay(tokens: tokens)
+                GeometryReader { geometry in
+                    ZStack(alignment: .top) {
+                        Color.clear
+                            .contentShape(Rectangle())
+                            .onTapGesture { onToggleSessionList() }
+                        ChatHistoryMenu(
+                            tokens: tokens, sessions: chatSessions, currentID: currentSessionID,
+                            isBusy: isChangingChat, canDelete: !isSending && !isChangingChat,
+                            maxHeight: min(430, geometry.size.height - effectiveHeaderSectionHeight - 12),
+                            onSelect: { requestSessionChange(.select($0)) },
+                            onRename: onRenameSession,
+                            onDelete: onDeleteSession.map { _ in { session in pendingDeleteSession = session } },
+                            onDismiss: onToggleSessionList
+                        )
                         .padding(.horizontal, PaperSpacing.sm)
-                        .padding(.top, sessionListDropdownTopOffset)
+                        .padding(.top, effectiveHeaderSectionHeight)
                         .transition(.opacity.combined(with: .move(edge: .top)))
-                        .onExitCommand {
-                            onToggleSessionList()
-                        }
+                    }
+                    .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .top)
                 }
-                .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .top)
                 .zIndex(3)
             }
         }
@@ -419,6 +451,7 @@ package struct ChatPanelView: View {
     }
 
     private func performSessionChange(_ change: SessionChange) {
+        focusAfterSwitch = true
         switch change {
         case .create: onNewChat()
         case .select(let id): onSelectSession(id)
@@ -444,10 +477,6 @@ package struct ChatPanelView: View {
         }
     }
 
-    private var sessionListDropdownTopOffset: CGFloat {
-        effectiveHeaderSectionHeight
-    }
-
     private var effectiveHeaderSectionHeight: CGFloat {
         headerSectionHeight > 0 ? headerSectionHeight : fallbackSessionListDropdownTopOffset
     }
@@ -468,200 +497,44 @@ package struct ChatPanelView: View {
     }
 
     private func headerSection(tokens: ThemeTokens) -> some View {
-        VStack(spacing: 0) {
-            header(tokens: tokens)
-            PaperDivider(tokens: tokens, strength: .standard)
-        }
-        .fixedSize(horizontal: false, vertical: true)
-    }
+        HStack(spacing: 4) {
+            Text(currentSessionTitle)
+                .font(.system(size: 14, weight: .semibold))
+                .foregroundStyle(tokens.textPrimary)
+                .lineLimit(1)
+                .truncationMode(.tail)
+                .help(currentSessionTitle)
+                .frame(maxWidth: .infinity, alignment: .leading)
 
-    private func footerSection(tokens: ThemeTokens) -> some View {
-        VStack(spacing: 0) {
-            if !pendingContextRefs.isEmpty {
-                selectionCard(tokens: tokens)
-                    .fixedSize(horizontal: false, vertical: true)
-            }
-            inputBar(tokens: tokens)
-                .fixedSize(horizontal: false, vertical: true)
-        }
-        .fixedSize(horizontal: false, vertical: true)
-    }
-
-    private func header(tokens: ThemeTokens) -> some View {
-        HStack(spacing: PaperSpacing.sm) {
-            HStack(spacing: 6) {
-                Image(systemName: "message")
-                    .font(.system(size: 12, weight: .semibold))
-                    .foregroundStyle(tokens.textSecondary)
-                Text(currentSessionTitle)
-                    .font(.headline)
-                    .foregroundStyle(tokens.textPrimary)
-                    .lineLimit(1)
-                    .help(currentSessionTitle)
-            }
-
-            Spacer()
-
-            Button {
-                onToggleSessionList()
-            } label: {
-                Label("历史", systemImage: "clock.arrow.circlepath")
-                    .labelStyle(.titleAndIcon)
-                    .font(.caption.weight(.semibold))
-            }
+            ChatIconButton(
+                tokens: tokens, symbol: "clock.arrow.circlepath",
+                label: isShowingSessionList ? "关闭历史对话" : "历史对话",
+                size: 30, emphasized: isShowingSessionList, action: onToggleSessionList
+            )
             .disabled(isChangingChat)
-            .help(isShowingSessionList ? "关闭历史对话" : "历史对话")
-            .accessibilityLabel(isShowingSessionList ? "关闭历史对话" : "历史对话")
-            .buttonStyle(PaperGlassButtonStyle(isShowingSessionList ? .primary : .ghost, compact: true))
 
-            Button {
+            ChatIconButton(tokens: tokens, symbol: "square.and.pencil", label: "新建对话", size: 30) {
                 requestSessionChange(.create)
-            } label: {
-                Image(systemName: "square.and.pencil")
             }
             .disabled(isChangingChat)
-            .help("新建对话")
-            .accessibilityLabel("新建对话")
-            .buttonStyle(PaperGlassButtonStyle(.ghost, compact: true))
         }
-        .padding(.horizontal, PaperSpacing.md)
-        .padding(.vertical, PaperSpacing.md)
+        .padding(.leading, 16)
+        .padding(.trailing, 10)
+        .frame(height: 48)
         .background(tokens.backgroundPrimary)
+        .overlay(alignment: .bottom) { PaperDivider(tokens: tokens) }
     }
 
     private var currentSessionTitle: String {
-        guard let currentSessionID,
-              let session = chatSessions.first(where: { $0.id == currentSessionID }) else {
-            return "对话"
+        let title = chatSessions.first(where: { $0.id == currentSessionID })?.title
+        if projectControls != nil && (title == nil || title == ChatSessionTitlePolicy.defaultTitle) {
+            return "项目对话"
         }
-        return session.title
-    }
-
-    private func sessionListOverlay(tokens: ThemeTokens) -> some View {
-        VStack(spacing: 0) {
-            HStack {
-                Text("历史对话")
-                    .font(.caption.weight(.semibold))
-                    .foregroundStyle(tokens.textSecondary)
-                Spacer()
-                Text("\(chatSessions.count)")
-                    .font(.caption2.monospacedDigit())
-                    .foregroundStyle(tokens.textSecondary)
-            }
-            .padding(.horizontal, PaperSpacing.md)
-            .padding(.vertical, PaperSpacing.sm)
-
-            Divider()
-
-            if chatSessions.isEmpty {
-                Text("暂无历史对话")
-                    .font(.caption)
-                    .foregroundStyle(tokens.textSecondary)
-                    .frame(maxWidth: .infinity, alignment: .leading)
-                    .padding(PaperSpacing.md)
-            } else {
-                PaperScrollView {
-                    LazyVStack(spacing: 0) {
-                        ForEach(chatSessions) { session in
-                            HStack(spacing: PaperSpacing.xs) {
-                                if editingSessionID == session.id {
-                                    TextField("会话标题", text: $editingSessionTitle)
-                                        .textFieldStyle(.roundedBorder)
-                                        .font(.subheadline)
-                                        .onSubmit {
-                                            commitRename(sessionID: session.id)
-                                        }
-                                    Button("确定") {
-                                        commitRename(sessionID: session.id)
-                                    }
-                                    .buttonStyle(.borderless)
-                                    .font(.caption.weight(.medium))
-                                    Button("取消") {
-                                        editingSessionID = nil
-                                    }
-                                    .buttonStyle(.borderless)
-                                    .font(.caption)
-                                    .foregroundStyle(tokens.textSecondary)
-                                } else {
-                                    Button {
-                                        requestSessionChange(.select(session.id))
-                                    } label: {
-                                        HStack(spacing: PaperSpacing.sm) {
-                                            VStack(alignment: .leading, spacing: 3) {
-                                                Text(session.title)
-                                                    .font(.subheadline.weight(session.id == currentSessionID ? .semibold : .regular))
-                                                    .foregroundStyle(tokens.textPrimary)
-                                                    .lineLimit(1)
-                                                Text(session.updatedAt.formatted(date: .abbreviated, time: .shortened))
-                                                    .font(.caption2)
-                                                    .foregroundStyle(tokens.textSecondary)
-                                            }
-                                            Spacer()
-                                            if session.id == currentSessionID {
-                                                Image(systemName: "checkmark")
-                                                    .font(.caption.weight(.semibold))
-                                                    .foregroundStyle(tokens.accent)
-                                            }
-                                        }
-                                        .contentShape(Rectangle())
-                                    }
-                                    .buttonStyle(.plain)
-                                    .disabled(isChangingChat)
-                                    .help(isSending && session.id != currentSessionID ? "停止生成并切换对话" : "打开对话")
-                                    .accessibilityLabel(session.title)
-                                    .accessibilityValue(session.id == currentSessionID ? "当前对话" : "")
-
-                                    if onRenameSession != nil {
-                                        Button {
-                                            editingSessionID = session.id
-                                            editingSessionTitle = session.title
-                                        } label: {
-                                            Image(systemName: "pencil")
-                                                .font(.caption)
-                                                .foregroundStyle(tokens.textSecondary)
-                                        }
-                                        .buttonStyle(.plain)
-                                        .help("重命名会话")
-                                    }
-
-                                    if onDeleteSession != nil {
-                                        Button {
-                                            pendingDeleteSession = session
-                                        } label: {
-                                            Image(systemName: "trash")
-                                                .font(.caption)
-                                                .foregroundStyle(tokens.danger.opacity(0.85))
-                                        }
-                                        .buttonStyle(.plain)
-                                        .disabled(isSending || isChangingChat)
-                                        .opacity((isSending || isChangingChat) ? 0.45 : 1)
-                                        .help(isSending ? "生成中暂不可删除会话" : "删除会话")
-                                    }
-                                }
-                            }
-                            .padding(.horizontal, PaperSpacing.md)
-                            .padding(.vertical, PaperSpacing.sm)
-                            if session.id != chatSessions.last?.id {
-                                Divider()
-                            }
-                        }
-                    }
-                }
-                .frame(maxHeight: sessionListDropdownMaxHeight)
-            }
-        }
-        .frame(maxWidth: .infinity, alignment: .top)
-        .background(tokens.backgroundElevated)
-        .clipShape(RoundedRectangle(cornerRadius: PaperRadius.md, style: .continuous))
-        .overlay {
-            RoundedRectangle(cornerRadius: PaperRadius.md, style: .continuous)
-                .strokeBorder(tokens.borderDefault, lineWidth: 1)
-        }
-        .shadow(color: .black.opacity(colorScheme == .dark ? 0.38 : 0.14), radius: 16, x: 0, y: 8)
+        return title ?? ChatSessionTitlePolicy.defaultTitle
     }
 
     private func messageList(tokens: ThemeTokens) -> some View {
-        ZStack(alignment: .bottomTrailing) {
+        ZStack(alignment: .bottom) {
             MessageListAppKitScrollView(
                 threshold: messageListNearBottomThreshold,
                 scrollRequest: messageListScrollRequest,
@@ -671,10 +544,11 @@ package struct ChatPanelView: View {
             } onUserScrolledAwayFromBottom: {
                 setMessageListNearBottom(false)
             } content: {
-                VStack(alignment: .leading, spacing: PaperSpacing.sm) {
+                VStack(alignment: .leading, spacing: 14) {
                     messageListContent(tokens: tokens)
                 }
-                .padding(PaperSpacing.md)
+                .padding(.horizontal, 16)
+                .padding(.vertical, 14)
                 .frame(maxWidth: .infinity, alignment: .topLeading)
             }
             .frame(maxWidth: .infinity, maxHeight: .infinity)
@@ -709,18 +583,30 @@ package struct ChatPanelView: View {
                 scrollToMessageListBottom(animated: false, force: false)
             }
 
-            if !isMessageListNearBottom {
-                Button {
+            if messages.isEmpty && !isSending {
+                Group {
+                    if isChangingChat {
+                        ProgressView().controlSize(.small)
+                    } else {
+                        Text(projectControls == nil ? "想了解这篇论文的哪一部分？" : "想从哪里开始调研？")
+                            .font(.system(size: 17, weight: .medium))
+                            .foregroundStyle(tokens.textPrimary)
+                            .multilineTextAlignment(.center)
+                            .padding(.horizontal, 18)
+                    }
+                }
+                .frame(maxWidth: .infinity, maxHeight: .infinity)
+                .allowsHitTesting(false)
+            } else if !isMessageListNearBottom {
+                ChatIconButton(tokens: tokens, symbol: "arrow.down", label: "滚动到底部", size: 30) {
                     shouldPinMessageListToBottom = true
                     setMessageListNearBottom(true)
                     scrollToMessageListBottom(animated: true, force: true)
-                } label: {
-                    Image(systemName: "arrow.down")
                 }
-                .help("滚动到底部")
-                .accessibilityLabel("滚动到底部")
-                .buttonStyle(PaperGlassButtonStyle(.primary, compact: true))
-                .padding(PaperSpacing.lg)
+                .background(tokens.backgroundPrimary, in: Circle())
+                .overlay { Circle().strokeBorder(tokens.borderDefault, lineWidth: 1) }
+                .shadow(color: tokens.shadow.opacity(0.12), radius: 5, y: 2)
+                .padding(.bottom, 7)
             }
         }
         .frame(maxWidth: .infinity, maxHeight: .infinity)
@@ -728,25 +614,7 @@ package struct ChatPanelView: View {
 
     @ViewBuilder
     private func messageListContent(tokens: ThemeTokens) -> some View {
-        if messages.isEmpty && !isSending {
-            VStack(alignment: .leading, spacing: PaperSpacing.sm) {
-                Text("还没有对话")
-                    .font(.headline)
-                    .foregroundStyle(tokens.textPrimary)
-            }
-            .padding(PaperSpacing.lg)
-            .frame(maxWidth: .infinity, alignment: .leading)
-            .background {
-                RoundedRectangle(cornerRadius: PaperRadius.md, style: .continuous)
-                    .fill(.ultraThinMaterial)
-                RoundedRectangle(cornerRadius: PaperRadius.md, style: .continuous)
-                    .fill(tokens.backgroundElevated.opacity(colorScheme == .dark ? 0.28 : 0.62))
-            }
-            .overlay {
-                RoundedRectangle(cornerRadius: PaperRadius.md, style: .continuous)
-                    .strokeBorder(tokens.borderDefault, lineWidth: 1)
-            }
-        } else {
+        if !messages.isEmpty || isSending {
             ForEach(messages) { message in
                 let isLastAssistantStreaming = isSending && message.role == .assistant && message.id == messages.last?.id
                 MessageBubble(
@@ -764,7 +632,9 @@ package struct ChatPanelView: View {
                     },
                     onSaveToNote: onSaveMessageToNote,
                     onJumpToPage: onJumpToPage,
-                    resolveImageURL: resolveImageURL
+                    resolveImageURL: resolveImageURL,
+                    project: projectControls,
+                    editingQuestionID: $editingQuestionID
                 )
             }
             if !isSending, !isChangingChat, let last = messages.last, last.role == .user, onRegenerateMessage != nil {
@@ -785,19 +655,11 @@ package struct ChatPanelView: View {
             }
             if isSending,
                let generationProgressText,
+               !activeToolSteps.contains(where: { $0.status == .running }),
                !(isStreamingAssistantReasoningOnly && generationProgressText == SendChatMessageProgress.thinking.readerProgressText) {
                 AssistantProgressRow(text: generationProgressText, tokens: tokens)
             }
         }
-    }
-
-    private func commitRename(sessionID: String) {
-        let trimmed = editingSessionTitle.trimmingCharacters(in: .whitespacesAndNewlines)
-        editingSessionID = nil
-        guard !trimmed.isEmpty else {
-            return
-        }
-        onRenameSession?(sessionID, trimmed)
     }
 
     private struct StreamingProgress: Equatable {
@@ -896,114 +758,43 @@ package struct ChatPanelView: View {
         return hasReasoning && last.content.isEmpty
     }
 
-    private func selectionCard(tokens: ThemeTokens) -> some View {
-        VStack(alignment: .leading, spacing: 6) {
-            HStack {
-                Text("将作为下一轮上下文")
-                    .font(.caption.weight(.semibold))
-                    .foregroundStyle(tokens.textSecondary)
-                Spacer()
-                Button {
-                    onClearPendingReference()
-                } label: {
-                    Image(systemName: "xmark")
+    private func footerSection(tokens: ThemeTokens, panelHeight: CGFloat) -> some View {
+        let shape = RoundedRectangle(cornerRadius: 22, style: .continuous)
+        let materialCount = pendingContextRefs.count + pendingImageAttachments.count
+        return VStack(alignment: .leading, spacing: 7) {
+            composerNotices(tokens: tokens)
+            VStack(alignment: .leading, spacing: 8) {
+                if let project = projectControls {
+                    ChatScopeRow(project: project, tokens: tokens, selectionCount: materialCount)
+                        .padding(.horizontal, 2)
                 }
-                .help("清除引用")
-                .accessibilityLabel("清除引用")
-                .buttonStyle(PaperGlassButtonStyle(.ghost, compact: true))
-            }
-            ForEach(pendingContextRefs) { ref in
-                VStack(alignment: .leading, spacing: PaperSpacing.xs) {
-                    if let start = ref.pageStart, let end = ref.pageEnd {
-                        Text(start == end ? "PDF 选区，第 \(start + 1) 页" : "PDF 选区，第 \(start + 1)-\(end + 1) 页")
-                            .font(.caption2.weight(.medium))
-                            .foregroundStyle(tokens.textSecondary)
-                    }
-                    Text(ref.quote)
-                        .font(.caption)
-                        .foregroundStyle(tokens.textPrimary)
-                        .lineLimit(4)
+                if materialCount > 0 {
+                    ChatPendingMaterials(
+                        tokens: tokens, references: pendingContextRefs, images: pendingImageAttachments,
+                        project: projectControls, onClear: onClearPendingReference, onJumpToPage: onJumpToPage,
+                        onJumpToSource: onJumpToSource,
+                        resolveImageURL: resolveImageURL, onRemoveImage: onRemovePendingImage
+                    )
+                }
+                promptInput(tokens: tokens, maxHeight: min(140, max(56, panelHeight * 0.23)))
+                HStack(spacing: 4) {
+                    attachmentMenu(tokens: tokens)
+                    modelEffortTriggerButton(tokens: tokens)
+                    Spacer(minLength: 0)
+                    submitButton(tokens: tokens)
                 }
             }
+            .padding(.horizontal, 9)
+            .padding(.top, projectControls != nil || materialCount > 0 ? 10 : 14)
+            .padding(.bottom, 8)
+            .background(colorScheme == .dark ? tokens.backgroundElevated : tokens.backgroundPrimary, in: shape)
+            .overlay { shape.strokeBorder(tokens.borderStrong, lineWidth: 1) }
+            .shadow(color: tokens.shadow.opacity(colorScheme == .dark ? 0.16 : 0.065), radius: 7, y: 2)
         }
-        .padding(PaperSpacing.md)
-        .frame(maxWidth: .infinity, alignment: .leading)
-        .background {
-            RoundedRectangle(cornerRadius: PaperRadius.md, style: .continuous)
-                .fill(.ultraThinMaterial)
-            RoundedRectangle(cornerRadius: PaperRadius.md, style: .continuous)
-                .fill(tokens.accentSoft.opacity(colorScheme == .dark ? 0.22 : 0.38))
-        }
-        .overlay {
-            RoundedRectangle(cornerRadius: PaperRadius.md, style: .continuous)
-                .strokeBorder(tokens.borderDefault, lineWidth: 1)
-        }
-        .padding(.horizontal, PaperSpacing.md)
-        .padding(.bottom, PaperSpacing.sm)
-    }
-
-    private func inputBar(tokens: ThemeTokens) -> some View {
-        VStack(spacing: PaperSpacing.sm) {
-            PaperDivider(tokens: tokens, strength: .standard)
-            if hasExcludedProjectSources {
-                HStack(spacing: 6) {
-                    Image(systemName: "info.circle")
-                        .font(.caption2)
-                        .foregroundStyle(tokens.textSecondary)
-                    Text("已排除部分项目来源，为避免上下文泄漏，本轮不会携带多轮历史对话")
-                        .font(.caption2)
-                        .foregroundStyle(tokens.textSecondary)
-                        .frame(maxWidth: .infinity, alignment: .leading)
-                }
-                .padding(.horizontal, PaperSpacing.md)
-            }
-            modelControlRow(tokens: tokens)
-            if !pendingImageAttachments.isEmpty {
-                if !selectedModelSupportsVision {
-                    HStack(spacing: 6) {
-                        Image(systemName: allowToolCalls && agentToolsSummary.hasActiveVisionMCP ? "eye" : "exclamationmark.triangle")
-                            .font(.caption2)
-                            .foregroundStyle(allowToolCalls && agentToolsSummary.hasActiveVisionMCP ? tokens.accent : Color.orange)
-                        Text(
-                            allowToolCalls && agentToolsSummary.hasActiveVisionMCP
-                                ? "将通过视觉 MCP 分析附带图片"
-                                : "当前模型未开启“视觉看图”，图片不会直接发送给模型，请在模型设置中开启。"
-                        )
-                        .font(.caption2)
-                        .foregroundStyle(tokens.textSecondary)
-                        .frame(maxWidth: .infinity, alignment: .leading)
-                    }
-                    .padding(.horizontal, PaperSpacing.md)
-                }
-                pendingImageStrip(tokens: tokens)
-            }
-            HStack(alignment: .bottom, spacing: PaperSpacing.sm) {
-                promptInput(tokens: tokens)
-
-                Button {
-                    if isSending {
-                        onStop()
-                    } else {
-                        submitPrompt()
-                    }
-                } label: {
-                    if isSending {
-                        Image(systemName: "stop.fill")
-                    } else {
-                        Image(systemName: "paperplane.fill")
-                    }
-                }
-                .modifier(ConditionalCommandReturnShortcut(
-                    isActive: isShortcutActive && !isSending && !inputHasMarkedText && !isShowingSessionList
-                ))
-                .disabled(isStopping || isChangingChat || (!isSending && (inputHasMarkedText || currentSessionID == nil ||
-                    (inputText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty && pendingImageAttachments.isEmpty))))
-                .help(isSending ? "停止生成" : "发送")
-                .accessibilityLabel(isSending ? "停止生成" : "发送")
-                .buttonStyle(PaperGlassButtonStyle(.primary, compact: true))
-            }
-            .padding(PaperSpacing.md)
-        }
+        .padding(.top, 7)
+        .padding(.bottom, 12)
+        .padding(.horizontal, 11)
+        .fixedSize(horizontal: false, vertical: true)
         .background(tokens.backgroundPrimary)
         .onChange(of: inputText) { _ in
             dismissedMention = nil
@@ -1013,52 +804,116 @@ package struct ChatPanelView: View {
             dismissedMention = nil
             highlightedMentionID = nil
         }
+        .onChange(of: materialCount) { count in
+            if count > 0 && isShortcutActive { inputFocusRequest &+= 1 }
+        }
     }
 
-    private func pendingImageStrip(tokens: ThemeTokens) -> some View {
-        ScrollView(.horizontal, showsIndicators: false) {
-            HStack(spacing: 8) {
-                ForEach(pendingImageAttachments) { att in
-                    ZStack(alignment: .topTrailing) {
-                        ChatImageThumbnail(relativePath: att.relativePath, resolveURL: resolveImageURL, mode: .fill)
-                            .foregroundStyle(tokens.textSecondary)
-                            .frame(width: 56, height: 56)
-                            .background(tokens.backgroundSecondary)
-                            .clipShape(RoundedRectangle(cornerRadius: PaperRadius.sm, style: .continuous))
-                            .overlay {
-                                RoundedRectangle(cornerRadius: PaperRadius.sm, style: .continuous)
-                                    .strokeBorder(tokens.borderDefault, lineWidth: 1)
-                            }
+    @ViewBuilder
+    private func composerNotices(tokens: ThemeTokens) -> some View {
+        if hasDisabledToolMention {
+            Label("仅选段不调用工具，请移除 @ 引用或切换到全项目。", systemImage: "exclamationmark.circle")
+                .font(.caption)
+                .foregroundStyle(tokens.warning)
+        }
+        if !pendingImageAttachments.isEmpty && !selectedModelSupportsVision {
+            let visionTool = !selectionOnly && allowToolCalls && agentToolsSummary.hasActiveVisionMCP
+            Label(visionTool ? "图片由视觉 MCP 分析" : "当前模型不支持图片", systemImage: visionTool ? "eye" : "exclamationmark.triangle")
+                .font(.caption)
+                .foregroundStyle(visionTool ? tokens.textSecondary : tokens.warning)
+        }
+        if hasExcludedProjectSources && !selectionOnly {
+            Label("已排除部分来源，本轮不含对话历史", systemImage: "eye.slash")
+                .font(.caption)
+                .foregroundStyle(tokens.textSecondary)
+        }
+    }
 
-                        Button {
-                            onRemovePendingImage?(att.id)
-                        } label: {
-                            Image(systemName: "xmark.circle.fill")
-                                .font(.system(size: 14))
-                                .foregroundStyle(tokens.textPrimary)
-                                .background(Circle().fill(tokens.backgroundElevated))
-                        }
-                        .buttonStyle(.plain)
-                        .offset(x: 4, y: -4)
-                    }
+    private func attachmentMenu(tokens: ThemeTokens) -> some View {
+        Menu {
+            if let onAddImage {
+                Button(action: onAddImage) { Label("添加图片…", systemImage: "photo") }
+            }
+            if let onCapture = projectControls?.onCapture {
+                Button(action: onCapture) { Label("框选截图", systemImage: "crop") }
+            }
+            if onAddImage != nil || projectControls?.onCapture != nil { Divider() }
+            Button { insertMentionTrigger("$") } label: {
+                Label("选择技能", systemImage: "wand.and.stars")
+            }
+            if selectedSkillName != nil {
+                Button { onSelectSkill(nil) } label: {
+                    Label("清除默认技能", systemImage: "xmark")
                 }
             }
-            .padding(.horizontal, PaperSpacing.md)
-            .padding(.top, 4)
+            Button { insertMentionTrigger("@") } label: {
+                Label("选择工具", systemImage: "wrench.and.screwdriver")
+            }
+            .disabled(selectionOnly)
+            if let onToggleAllowToolCalls {
+                Divider()
+                Toggle("允许调用工具", isOn: Binding(
+                    get: { !selectionOnly && allowToolCalls },
+                    set: { if !selectionOnly { onToggleAllowToolCalls($0) } }
+                ))
+                .disabled(selectionOnly)
+            }
+        } label: {
+            Image(systemName: "plus")
+                .font(.system(size: 16, weight: .medium))
+                .foregroundStyle(tokens.textPrimary)
+                .frame(width: 30, height: 30)
+                .background(tokens.accentSoft.opacity(0.32), in: Circle())
+                .contentShape(Circle())
         }
+        .menuStyle(.button)
+        .buttonStyle(.plain)
+        .menuIndicator(.hidden)
+        .fixedSize()
+        .disabled(inputHasMarkedText)
+        .accessibilityLabel("添加图片、技能或工具")
+        .help(selectionOnly ? "添加图片或技能，当前范围不调用工具" : "添加图片、技能或工具")
     }
 
-    private func modelControlRow(tokens: ThemeTokens) -> some View {
-        HStack(spacing: PaperSpacing.xs) {
-            modelEffortTriggerButton(tokens: tokens)
-            Spacer(minLength: 0)
+    private func insertMentionTrigger(_ trigger: String) {
+        guard !inputHasMarkedText, !isChangingChat, isShortcutActive else { return }
+        let insertion = Range(inputSelectionRange, in: inputText)?.lowerBound ?? inputText.endIndex
+        let preceding = inputText[..<insertion].last
+        let prefix = preceding == nil || preceding?.isWhitespace == true ? "" : " "
+        let suffix = insertion == inputText.endIndex || inputText[insertion].isWhitespace ? "" : " "
+        let caret = inputText[..<insertion].utf16.count + prefix.utf16.count + trigger.utf16.count
+        inputText.insert(contentsOf: prefix + trigger + suffix, at: insertion)
+        inputSelectionRange = NSRange(location: caret, length: 0)
+        dismissedMention = nil
+        highlightedMentionID = nil
+        inputFocusRequest &+= 1
+    }
+
+    private func submitButton(tokens: ThemeTokens) -> some View {
+        let enabled = isSending ? !isStopping && !isChangingChat : canSubmit
+        let label = isStopping ? "正在停止" : isSending ? "停止生成" : "发送"
+        return Button {
+            if isSending { onStop() } else { submitPrompt() }
+        } label: {
+            Image(systemName: isSending ? "stop.fill" : "arrow.up")
+                .font(.system(size: isSending ? 13 : 17, weight: .semibold))
+                .foregroundStyle(enabled ? tokens.accentForeground : tokens.textSecondary)
+                .frame(width: 30, height: 30)
+                .background(enabled ? tokens.accent : tokens.accentSoft.opacity(0.68), in: Circle())
+                .contentShape(Circle())
         }
-        .padding(.horizontal, PaperSpacing.md)
-        .padding(.top, 10)
+        .modifier(ConditionalCommandReturnShortcut(
+            isActive: canSubmit && !isModelEffortPopoverPresented && editingQuestionID == nil
+        ))
+        .buttonStyle(.plain)
+        .disabled(!enabled)
+        .help(label)
+        .accessibilityLabel(label)
+        .paperAnimation(PaperMotion.quick, value: enabled)
     }
 
     private func submitPrompt() {
-        guard !inputText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty || !pendingImageAttachments.isEmpty else { return }
+        guard canSubmit else { return }
         if modelProfiles.isEmpty {
             NotificationCenter.default.post(name: .paperReaderConfigureModel, object: nil)
         } else {
@@ -1079,44 +934,26 @@ package struct ChatPanelView: View {
                 }
             }
         } label: {
-            HStack(spacing: 6) {
+            HStack(spacing: 5) {
                 Text(selectedModelShortName)
-                    .font(.caption.weight(.medium))
-                    .foregroundStyle(modelProfiles.isEmpty ? tokens.textSecondary : tokens.textPrimary)
+                    .font(.system(size: 12, weight: .medium))
+                    .foregroundStyle(tokens.textPrimary)
                     .lineLimit(1)
-                    .truncationMode(.tail)
-
+                    .truncationMode(.middle)
                 if !modelProfiles.isEmpty {
                     Text(thinkingEffort.displayName)
                         .font(.caption.weight(.medium))
                         .foregroundStyle(tokens.textSecondary)
-                        .lineLimit(1)
+                        .fixedSize()
                 }
-
-                Image(systemName: "chevron.up.chevron.down")
+                Image(systemName: "chevron.down")
                     .font(.system(size: 9, weight: .semibold))
-                    .foregroundStyle(tokens.textTertiary)
+                    .foregroundStyle(tokens.textSecondary)
             }
-            .padding(.horizontal, PaperSpacing.md)
+            .padding(.horizontal, 7)
             .frame(height: 30)
-            .background {
-                Capsule(style: .continuous)
-                    .fill(.ultraThinMaterial)
-                Capsule(style: .continuous)
-                    .fill(
-                        isModelEffortPopoverPresented
-                            ? tokens.accentSoft.opacity(colorScheme == .dark ? 0.36 : 0.62)
-                            : tokens.backgroundElevated.opacity(colorScheme == .dark ? 0.34 : 0.78)
-                    )
-            }
-            .overlay {
-                Capsule(style: .continuous)
-                    .strokeBorder(
-                        isModelEffortPopoverPresented ? tokens.borderStrong : tokens.borderDefault,
-                        lineWidth: 1
-                    )
-            }
-            .contentShape(Capsule(style: .continuous))
+            .background(tokens.accentSoft.opacity(isModelEffortPopoverPresented ? 0.42 : 0), in: Capsule())
+            .contentShape(Capsule())
         }
         .buttonStyle(.plain)
         .background {
@@ -1127,7 +964,7 @@ package struct ChatPanelView: View {
                 )
             }
         }
-        .help(modelProfiles.isEmpty ? "配置本地 API 与模型" : "选择模型或调整推理强度")
+        .help(modelProfiles.isEmpty ? "配置本地 API 与模型" : "\(selectedModelShortName) · 推理强度\(thinkingEffort.displayName)")
         .accessibilityLabel("模型与推理强度")
         .accessibilityValue(modelProfiles.isEmpty ? "未配置模型" : "\(selectedModelShortName) \(thinkingEffort.displayName)")
     }
@@ -1301,7 +1138,7 @@ package struct ChatPanelView: View {
         return true
     }
 
-    private func promptInput(tokens: ThemeTokens) -> some View {
+    private func promptInput(tokens: ThemeTokens, maxHeight: CGFloat) -> some View {
         ZStack(alignment: .topLeading) {
             ChatPromptTextView(
                 text: $inputText,
@@ -1309,6 +1146,10 @@ package struct ChatPanelView: View {
                 hasMarkedText: $inputHasMarkedText,
                 selectionRange: $inputSelectionRange,
                 mentionRanges: mentionRanges,
+                maximumHeight: maxHeight,
+                focusRequest: inputFocusRequest,
+                isActive: isShortcutActive && !isChangingChat && !isShowingSessionList,
+                onPasteImage: isShortcutActive && !isChangingChat ? onPasteImage : nil,
                 onSubmit: {
                     if isShortcutActive && !isSending && !isChangingChat && !isShowingSessionList && currentSessionID != nil {
                         submitPrompt()
@@ -1317,27 +1158,21 @@ package struct ChatPanelView: View {
                 onKeyDown: handlePromptKeyDown
             )
             .id(currentSessionID)
-            .frame(height: inputHeight)
+            .frame(height: min(max(inputHeight, 24), maxHeight))
 
             if inputText.isEmpty && !inputHasMarkedText {
                 Text(inputPlaceholder)
-                    .font(.body)
-                    .foregroundStyle(tokens.textSecondary.opacity(0.72))
+                    .font(.system(size: 14))
+                    .foregroundStyle(tokens.textSecondary.opacity(0.84))
                     .allowsHitTesting(false)
             }
         }
-        .padding(.horizontal, PaperSpacing.md)
-        .padding(.vertical, 9)
-        .background(.ultraThinMaterial, in: RoundedRectangle(cornerRadius: PaperRadius.lg, style: .continuous))
-        .overlay {
-            RoundedRectangle(cornerRadius: PaperRadius.lg, style: .continuous)
-                .strokeBorder(tokens.borderDefault, lineWidth: 1)
-        }
+        .padding(.horizontal, 6)
         .frame(maxWidth: .infinity)
     }
 
     private func chooseMention(_ option: ChatMentionOption) {
-        guard let query = mentionQuery, query.trigger != "@" || allowToolCalls else { return }
+        guard let query = mentionQuery, query.trigger != "@" || (!selectionOnly && allowToolCalls) else { return }
         replaceMention(with: option.id)
     }
 
@@ -1349,6 +1184,10 @@ package struct ChatPanelView: View {
     }
 
     private func handlePromptKeyDown(_ event: NSEvent) -> Bool {
+        if isModelEffortPopoverPresented {
+            if event.keyCode == 53 { dismissModelEffortPopover() }
+            return [53, 36, 76].contains(event.keyCode)
+        }
         guard let query = mentionQuery else { return false }
         let flags = event.modifierFlags.intersection(.deviceIndependentFlagsMask)
         guard flags.isDisjoint(with: [.shift, .control, .option, .command]) else { return false }
@@ -1384,6 +1223,10 @@ private struct ChatPromptTextView: NSViewRepresentable {
     @Binding var hasMarkedText: Bool
     @Binding var selectionRange: NSRange
     let mentionRanges: [NSRange]
+    let maximumHeight: CGFloat
+    let focusRequest: Int
+    let isActive: Bool
+    let onPasteImage: ((Data) -> Void)?
     let onSubmit: () -> Void
     let onKeyDown: (NSEvent) -> Bool
 
@@ -1392,7 +1235,7 @@ private struct ChatPromptTextView: NSViewRepresentable {
     }
 
     func makeNSView(context: Context) -> NSScrollView {
-        let scrollView = NSScrollView()
+        let scrollView = PromptScrollView()
         scrollView.borderType = .noBorder
         scrollView.drawsBackground = false
         scrollView.hasVerticalScroller = false
@@ -1400,7 +1243,10 @@ private struct ChatPromptTextView: NSViewRepresentable {
         scrollView.scrollerStyle = .overlay
 
         let textView = PromptNSTextView()
+        textView.setInputActive(isActive)
         textView.delegate = context.coordinator
+        textView.onPasteImage = onPasteImage
+        textView.setAccessibilityLabel("对话输入框")
         textView.onSubmit = onSubmit
         textView.onKeyDown = onKeyDown
         textView.onMarkedTextChanged = markedTextChangeHandler(
@@ -1408,7 +1254,7 @@ private struct ChatPromptTextView: NSViewRepresentable {
             textView: textView
         )
         textView.string = text
-        textView.font = .systemFont(ofSize: NSFont.systemFontSize)
+        textView.font = .systemFont(ofSize: 14)
         textView.textColor = .labelColor
         textView.drawsBackground = false
         textView.isRichText = false
@@ -1427,6 +1273,10 @@ private struct ChatPromptTextView: NSViewRepresentable {
         textView.maxSize = NSSize(width: CGFloat.greatestFiniteMagnitude, height: CGFloat.greatestFiniteMagnitude)
 
         scrollView.documentView = textView
+        scrollView.widthChanged = { [weak coordinator = context.coordinator, weak textView] in
+            guard let textView else { return }
+            coordinator?.updateHeight(for: textView)
+        }
         highlightMentions(in: textView)
         textView.setSelectedRange(clampedSelectionRange(selectionRange, in: textView.string))
         context.coordinator.updateHeight(for: textView)
@@ -1439,17 +1289,26 @@ private struct ChatPromptTextView: NSViewRepresentable {
             return
         }
 
+        textView.setInputActive(isActive)
         context.coordinator.isUpdatingFromSwiftUI = true
         defer { context.coordinator.isUpdatingFromSwiftUI = false }
 
         textView.onSubmit = onSubmit
         textView.onKeyDown = onKeyDown
+        textView.onPasteImage = onPasteImage
         textView.onMarkedTextChanged = markedTextChangeHandler(
             coordinator: context.coordinator,
             textView: textView
         )
+        if context.coordinator.lastFocusRequest != focusRequest {
+            context.coordinator.lastFocusRequest = focusRequest
+            DispatchQueue.main.async { [weak textView] in
+                guard let textView, textView.isEditable, !textView.isHiddenOrHasHiddenAncestor,
+                      let window = textView.window, window.isKeyWindow, window.attachedSheet == nil else { return }
+                window.makeFirstResponder(textView)
+            }
+        }
         if textView.hasMarkedText() {
-            textView.font = .systemFont(ofSize: NSFont.systemFontSize)
             context.coordinator.updateHeight(for: textView)
             return
         }
@@ -1473,12 +1332,12 @@ private struct ChatPromptTextView: NSViewRepresentable {
         if textView.selectedRange() != nextSelectionRange {
             textView.setSelectedRange(nextSelectionRange)
         }
-        textView.font = .systemFont(ofSize: NSFont.systemFontSize)
         highlightMentions(in: textView)
         context.coordinator.updateHeight(for: textView)
     }
 
     private func highlightMentions(in textView: PromptNSTextView) {
+        guard textView.mentionText != textView.string || textView.mentionRanges != mentionRanges else { return }
         textView.mentionText = textView.string
         textView.mentionRanges = mentionRanges
         guard let layout = textView.layoutManager else { return }
@@ -1513,9 +1372,12 @@ private struct ChatPromptTextView: NSViewRepresentable {
     final class Coordinator: NSObject, NSTextViewDelegate {
         var parent: ChatPromptTextView
         var isUpdatingFromSwiftUI = false
+        var lastFocusRequest: Int
+        private var heightRequest: Task<Void, Never>?
 
         init(parent: ChatPromptTextView) {
             self.parent = parent
+            lastFocusRequest = parent.focusRequest
         }
 
         func textDidChange(_ notification: Notification) {
@@ -1579,13 +1441,14 @@ private struct ChatPromptTextView: NSViewRepresentable {
             let font = textView.font ?? NSFont.systemFont(ofSize: NSFont.systemFontSize)
             let lineHeight = ceil(font.ascender - font.descender + font.leading)
             let minimumHeight = max(20, lineHeight)
-            let maximumHeight = minimumHeight * 4.4
+            let maximumHeight = max(minimumHeight, floor(parent.maximumHeight / lineHeight) * lineHeight)
             let width = max(textView.enclosingScrollView?.contentView.bounds.width ?? textView.bounds.width, 1)
 
             textContainer.containerSize = NSSize(width: width, height: CGFloat.greatestFiniteMagnitude)
             layoutManager.ensureLayout(for: textContainer)
 
-            let usedHeight = layoutManager.usedRect(for: textContainer).height
+            let usedHeight = max(layoutManager.usedRect(for: textContainer).maxY,
+                                 layoutManager.extraLineFragmentRect.maxY)
             let contentHeight = ceil(max(usedHeight, minimumHeight))
             let nextHeight = min(max(contentHeight, minimumHeight), maximumHeight)
 
@@ -1595,12 +1458,26 @@ private struct ChatPromptTextView: NSViewRepresentable {
                 scrollView.hasVerticalScroller = contentHeight > maximumHeight
             }
 
-            guard abs(parent.height - nextHeight) > 0.5 else {
-                return
+            heightRequest?.cancel()
+            guard abs(parent.height - nextHeight) > 0.5 else { return }
+            heightRequest = Task { @MainActor [weak self] in
+                guard !Task.isCancelled else { return }
+                self?.parent.height = nextHeight
             }
-            Task { @MainActor in
-                self.parent.height = nextHeight
-            }
+        }
+    }
+
+    /// 输入框首次出现或调整分栏时，按实际宽度重新折行测高。
+    final class PromptScrollView: NSScrollView {
+        var widthChanged: (() -> Void)?
+        private var measuredWidth: CGFloat = 0
+
+        override func layout() {
+            super.layout()
+            let width = contentView.bounds.width
+            guard width > 1, abs(width - measuredWidth) > 0.5 else { return }
+            measuredWidth = width
+            widthChanged?()
         }
     }
 
@@ -1610,6 +1487,45 @@ private struct ChatPromptTextView: NSViewRepresentable {
         var onSubmit: (() -> Void)?
         var onKeyDown: ((NSEvent) -> Bool)?
         var onMarkedTextChanged: ((Bool) -> Void)?
+        var onPasteImage: ((Data) -> Void)?
+
+        // 侧栏用 opacity 保活，切到笔记或其他标签后不再接收快捷键或延迟聚焦。
+        func setInputActive(_ active: Bool) {
+            if !active, let window, window.firstResponder === self { window.makeFirstResponder(nil) }
+            if isEditable != active { isEditable = active }
+            if isSelectable != active { isSelectable = active }
+        }
+
+        override func validateMenuItem(_ menuItem: NSMenuItem) -> Bool {
+            if menuItem.action == #selector(NSText.paste(_:)) {
+                guard isEditable else { return false }
+                let types: [NSPasteboard.PasteboardType] = onPasteImage == nil ? [.rtf] : [.rtf, .png, .tiff]
+                if !hasMarkedText(), NSPasteboard.general.availableType(from: types) != nil { return true }
+            }
+            return super.validateMenuItem(menuItem)
+        }
+
+        override func paste(_ sender: Any?) {
+            guard isEditable else { return }
+            let board = NSPasteboard.general
+            if !hasMarkedText(), board.availableType(from: [.string]) == nil {
+                if let text = PaperPasteboardText.read(from: board) {
+                    insertText(text, replacementRange: selectedRange())
+                    return
+                }
+                guard let onPasteImage else { super.paste(sender); return }
+                if let png = board.data(forType: .png) {
+                    onPasteImage(png)
+                    return
+                }
+                if let tiff = board.data(forType: .tiff),
+                   let png = NSBitmapImageRep(data: tiff)?.representation(using: .png, properties: [:]) {
+                    onPasteImage(png)
+                    return
+                }
+            }
+            super.paste(sender)
+        }
 
         override func keyDown(with event: NSEvent) {
             if hasMarkedText() {
@@ -1635,7 +1551,7 @@ private struct ChatPromptTextView: NSViewRepresentable {
             }
 
             let flags = event.modifierFlags.intersection(.deviceIndependentFlagsMask)
-            if flags.contains(.shift) {
+            if flags.contains(.shift) || flags.contains(.option) {
                 insertNewline(nil)
             } else {
                 onSubmit?()
@@ -1654,32 +1570,27 @@ private struct ChatPromptTextView: NSViewRepresentable {
     }
 }
 
-private struct AgentToolActivityCard: View {
+struct AgentToolActivityCard: View {
     let steps: [AgentToolStep]
     let isLive: Bool
     let tokens: ThemeTokens
-    @Environment(\.colorScheme) private var colorScheme
-    @State private var userExpanded: Bool?
-
-    private var isExpanded: Bool {
-        userExpanded ?? isLive
-    }
+    @State private var isExpanded = false
 
     private var failedCount: Int {
         steps.filter { $0.status == .failed }.count
     }
 
-    private var hasRunningStep: Bool {
-        steps.contains { $0.status == .running }
+    private var runningStep: AgentToolStep? {
+        isLive ? steps.last(where: { $0.status == .running }) : nil
     }
 
     var body: some View {
         VStack(alignment: .leading, spacing: 6) {
             Button {
-                userExpanded = !isExpanded
+                isExpanded.toggle()
             } label: {
                 HStack(spacing: 6) {
-                    if isLive && hasRunningStep {
+                    if runningStep != nil {
                         ProgressView()
                             .controlSize(.mini)
                     } else {
@@ -1687,9 +1598,10 @@ private struct AgentToolActivityCard: View {
                             .font(.system(size: 11, weight: .semibold))
                             .foregroundStyle(failedCount > 0 ? Color.orange : tokens.accent)
                     }
-                    Text(isLive && hasRunningStep ? "正在调用工具" : "工具调用")
-                        .font(.caption.weight(.semibold))
+                    Text(runningStep.map { "正在\($0.displayTitle)" } ?? "工具调用")
+                        .font(.system(size: 12.5, weight: .medium))
                         .foregroundStyle(tokens.textSecondary)
+                        .lineLimit(1)
                     Text("· \(steps.count) 步")
                         .font(.caption2.monospacedDigit())
                         .foregroundStyle(tokens.textTertiary)
@@ -1770,16 +1682,7 @@ private struct AgentToolActivityCard: View {
                 }
             }
         }
-        .padding(.horizontal, 10)
-        .padding(.vertical, 8)
-        .background(
-            tokens.backgroundSecondary.opacity(colorScheme == .dark ? 0.36 : 0.58),
-            in: RoundedRectangle(cornerRadius: PaperRadius.sm, style: .continuous)
-        )
-        .overlay {
-            RoundedRectangle(cornerRadius: PaperRadius.sm, style: .continuous)
-                .strokeBorder(tokens.borderSubtle, lineWidth: 1)
-        }
+        .padding(.vertical, 2)
     }
 
     @ViewBuilder
@@ -1830,485 +1733,7 @@ private struct AssistantProgressRow: View {
     }
 }
 
-private struct MessageBubble: View {
-    let message: ChatMessage
-    let tokens: ThemeTokens
-    let rendersMarkdown: Bool
-    let isStreaming: Bool
-    let isSending: Bool
-    let onOpenCitation: (ChatContextTraceEntry) -> Void
-    let onRegenerate: (() -> Void)?
-    let onEditUserMessage: ((String) -> Void)?
-    let onSaveToNote: ((String) async -> Bool)?
-    let onJumpToPage: ((Int) -> Void)?
-    var resolveImageURL: ((String) -> URL?)? = nil
-    @Environment(\.colorScheme) private var colorScheme
-    @State private var isHovering = false
-    @State private var didCopyRecently = false
-    @State private var didSaveToNoteRecently = false
-    @State private var isSavingToNote = false
-    @State private var saveToNoteFeedbackToken = 0
-    @State private var copyFeedbackToken = 0
-    @State private var userExpandedThinking: Bool?
-    @State private var isEditingUserDraft = false
-    @State private var editedUserContent = ""
-
-    private var shouldShowThinkingContent: Bool {
-        if let userExpandedThinking {
-            return userExpandedThinking
-        }
-        return isStreaming
-    }
-
-    var body: some View {
-        if message.role == .user {
-            HStack {
-                Spacer(minLength: 24)
-
-                VStack(alignment: .trailing, spacing: PaperSpacing.xs) {
-                    if isEditingUserDraft {
-                        VStack(alignment: .trailing, spacing: 6) {
-                            TextEditor(text: $editedUserContent)
-                                .font(.body)
-                                .frame(minHeight: 54, maxHeight: 140)
-                                .scrollContentBackground(.hidden)
-                                .padding(6)
-                                .background(tokens.backgroundPrimary.opacity(0.65), in: RoundedRectangle(cornerRadius: PaperRadius.sm, style: .continuous))
-
-                            HStack(spacing: 6) {
-                                Button("取消") {
-                                    isEditingUserDraft = false
-                                }
-                                .buttonStyle(PaperGlassButtonStyle(.secondary, compact: true))
-
-                                Button("保存并重发") {
-                                    let trimmed = editedUserContent.trimmingCharacters(in: .whitespacesAndNewlines)
-                                    isEditingUserDraft = false
-                                    guard !trimmed.isEmpty else { return }
-                                    onEditUserMessage?(trimmed)
-                                }
-                                .buttonStyle(PaperGlassButtonStyle(.primary, compact: true))
-                                .disabled(isSending || editedUserContent.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
-                            }
-                        }
-                        .frame(minWidth: 220)
-                    } else {
-                        messageContent
-                    }
-                }
-                .padding(PaperSpacing.md)
-                .background(
-                    tokens.accentSoft.opacity(colorScheme == .dark ? 0.50 : 0.54),
-                    in: RoundedRectangle(cornerRadius: PaperRadius.lg, style: .continuous)
-                )
-            }
-            .overlay(alignment: .topLeading) {
-                if isHovering && !isEditingUserDraft {
-                    userActionBar
-                        .offset(y: -12)
-                        .transition(.opacity)
-                }
-            }
-            .zIndex(isHovering ? 2 : 0)
-            .onHover { hovering in
-                isHovering = hovering
-            }
-            .paperAnimation(PaperMotion.quick, value: isHovering)
-        } else {
-            HStack {
-                messageContent
-                    .padding(.vertical, 6)
-                    .frame(maxWidth: .infinity, alignment: .leading)
-
-                Spacer(minLength: 24)
-            }
-            .overlay(alignment: .topTrailing) {
-                if isHovering {
-                    assistantActionBar
-                        .offset(y: -12)
-                        .transition(.opacity)
-                }
-            }
-            .zIndex(isHovering ? 2 : 0)
-            .onHover { hovering in
-                isHovering = hovering
-            }
-            .paperAnimation(PaperMotion.quick, value: isHovering)
-        }
-    }
-
-    private var messageContent: some View {
-        VStack(alignment: .leading, spacing: PaperSpacing.xs) {
-            if message.role == .assistant,
-               let reasoning = message.reasoningContent?.trimmingCharacters(in: .whitespacesAndNewlines),
-               !reasoning.isEmpty {
-                thinkingDisclosureCard(reasoning: reasoning)
-            }
-
-            if message.role == .assistant,
-               let steps = message.contextTrace?.toolSteps,
-               !steps.isEmpty {
-                AgentToolActivityCard(steps: steps, isLive: false, tokens: tokens)
-            }
-
-            if !message.attachments.isEmpty {
-                HStack(spacing: 8) {
-                    ForEach(message.attachments.filter { $0.kind == .image }) { att in
-                        if let resolveImageURL {
-                            ChatImageThumbnail(relativePath: att.relativePath, resolveURL: resolveImageURL, mode: .fit)
-                                .frame(maxWidth: 220)
-                                .frame(height: 160)
-                                .clipShape(RoundedRectangle(cornerRadius: PaperRadius.sm, style: .continuous))
-                                .overlay {
-                                    RoundedRectangle(cornerRadius: PaperRadius.sm, style: .continuous)
-                                        .strokeBorder(tokens.borderDefault, lineWidth: 1)
-                                }
-                        }
-                    }
-                }
-            }
-
-            if !message.content.isEmpty || message.role == .user || !isStreaming {
-                MarkdownMessageText(
-                    messageID: message.id,
-                    content: message.content,
-                    rendersMarkdown: rendersMarkdown,
-                    isStreaming: isStreaming,
-                    tokens: tokens
-                )
-                    .font(.body)
-                    .foregroundStyle(tokens.textPrimary)
-                    .textSelection(.enabled)
-                    .environment(\.openURL, OpenURLAction { url in
-                        if url.scheme?.lowercased() == "paperreader-page" {
-                            let hostPage = url.host.flatMap(Int.init)
-                            let pathPage = Int(url.path.trimmingCharacters(in: CharacterSet(charactersIn: "/")))
-                            if let page = hostPage ?? pathPage, page > 0 {
-                                onJumpToPage?(page - 1)
-                                return .handled
-                            }
-                        }
-                        return .systemAction
-                    })
-            }
-
-            if message.role == .assistant, let trace = message.contextTrace {
-                citationChips(trace: trace)
-            }
-        }
-    }
-
-    private func thinkingDisclosureCard(reasoning: String) -> some View {
-        VStack(alignment: .leading, spacing: 6) {
-            Button {
-                userExpandedThinking = !shouldShowThinkingContent
-            } label: {
-                HStack(spacing: 6) {
-                    Image(systemName: "brain")
-                        .font(.system(size: 11, weight: .semibold))
-                        .foregroundStyle(tokens.accent)
-                    Text(isStreaming && message.content.isEmpty ? "正在深度思考…" : "思考过程")
-                        .font(.caption.weight(.semibold))
-                        .foregroundStyle(tokens.textSecondary)
-                    Text("· \(reasoning.count) 字")
-                        .font(.caption2.monospacedDigit())
-                        .foregroundStyle(tokens.textTertiary)
-                    Spacer()
-                    Image(systemName: shouldShowThinkingContent ? "chevron.up" : "chevron.down")
-                        .font(.system(size: 10, weight: .semibold))
-                        .foregroundStyle(tokens.textTertiary)
-                }
-                .contentShape(Rectangle())
-            }
-            .buttonStyle(.plain)
-
-            if shouldShowThinkingContent {
-                Text(reasoning)
-                    .font(.caption)
-                    .foregroundStyle(tokens.textSecondary)
-                    .textSelection(.enabled)
-                    .fixedSize(horizontal: false, vertical: true)
-                    .padding(.leading, 8)
-                    .overlay(alignment: .leading) {
-                        Rectangle()
-                            .fill(tokens.accent.opacity(0.45))
-                            .frame(width: 2)
-                    }
-            }
-        }
-        .padding(.horizontal, 10)
-        .padding(.vertical, 8)
-        .background(tokens.backgroundSecondary.opacity(colorScheme == .dark ? 0.36 : 0.58), in: RoundedRectangle(cornerRadius: PaperRadius.sm, style: .continuous))
-        .overlay {
-            RoundedRectangle(cornerRadius: PaperRadius.sm, style: .continuous)
-                .strokeBorder(tokens.borderSubtle, lineWidth: 1)
-        }
-    }
-
-    // MARK: - 悬停操作条
-
-    private var userActionBar: some View {
-        HStack(spacing: PaperSpacing.xs) {
-            Button {
-                copyMessageContent()
-            } label: {
-                Image(systemName: didCopyRecently ? "checkmark" : "doc.on.doc")
-                    .font(.system(size: 11, weight: .semibold))
-                    .foregroundStyle(didCopyRecently ? tokens.success : tokens.textSecondary)
-                    .padding(.horizontal, 7)
-                    .padding(.vertical, 5)
-            }
-            .buttonStyle(.plain)
-            .help("复制问题")
-
-            if !isSending, onEditUserMessage != nil {
-                Button {
-                    editedUserContent = message.content
-                    isEditingUserDraft = true
-                } label: {
-                    HStack(spacing: 4) {
-                        Image(systemName: "pencil")
-                            .font(.system(size: 11, weight: .semibold))
-                        Text("编辑重发")
-                            .font(.caption2.weight(.medium))
-                    }
-                    .foregroundStyle(tokens.textSecondary)
-                    .padding(.horizontal, 7)
-                    .padding(.vertical, 5)
-                }
-                .buttonStyle(.plain)
-                .help("编辑问题并重新发送")
-            }
-        }
-        .background {
-            Capsule(style: .continuous)
-                .fill(.ultraThinMaterial)
-            Capsule(style: .continuous)
-                .fill(tokens.backgroundElevated.opacity(colorScheme == .dark ? 0.65 : 0.92))
-        }
-        .overlay {
-            Capsule(style: .continuous)
-                .strokeBorder(tokens.borderDefault, lineWidth: 1)
-        }
-        .padding(.top, 2)
-        .padding(.leading, 2)
-    }
-
-    private var assistantActionBar: some View {
-        HStack(spacing: PaperSpacing.xs) {
-            Button {
-                copyMessageContent()
-            } label: {
-                HStack(spacing: PaperSpacing.xs) {
-                    Image(systemName: didCopyRecently ? "checkmark" : "doc.on.doc")
-                        .font(.system(size: 11, weight: .semibold))
-                    if didCopyRecently {
-                        Text("已复制")
-                            .font(.caption2.weight(.semibold))
-                    }
-                }
-                .foregroundStyle(didCopyRecently ? tokens.success : tokens.textSecondary)
-                .padding(.horizontal, PaperSpacing.sm)
-                .padding(.vertical, 5)
-            }
-            .buttonStyle(.plain)
-            .help(didCopyRecently ? "已复制到剪贴板" : "复制这条回答")
-            .accessibilityLabel(didCopyRecently ? "已复制" : "复制回答")
-
-            if !isSending, let onRegenerate {
-                Button {
-                    onRegenerate()
-                } label: {
-                    Image(systemName: "arrow.clockwise")
-                        .font(.system(size: 11, weight: .semibold))
-                        .foregroundStyle(tokens.textSecondary)
-                        .padding(.horizontal, 7)
-                        .padding(.vertical, 5)
-                }
-                .buttonStyle(.plain)
-                .help("重新生成回答")
-                .accessibilityLabel("重新生成")
-            }
-
-            if !isStreaming, let onSaveToNote {
-                Button {
-                    guard !isSavingToNote else { return }
-                    let contentSnapshot = message.content
-                    isSavingToNote = true
-                    let token = saveToNoteFeedbackToken + 1
-                    saveToNoteFeedbackToken = token
-                    Task { @MainActor in
-                        let didSave = await onSaveToNote(contentSnapshot)
-                        isSavingToNote = false
-                        guard didSave else { return }
-                        didSaveToNoteRecently = true
-                        try? await Task.sleep(nanoseconds: 1_500_000_000)
-                        if saveToNoteFeedbackToken == token {
-                            didSaveToNoteRecently = false
-                        }
-                    }
-                } label: {
-                    Image(systemName: didSaveToNoteRecently ? "checkmark.circle.fill" : "note.text.badge.plus")
-                        .font(.system(size: 11, weight: .semibold))
-                        .foregroundStyle(didSaveToNoteRecently ? tokens.success : tokens.textSecondary)
-                        .padding(.horizontal, 7)
-                        .padding(.vertical, 5)
-                }
-                .buttonStyle(.plain)
-                .disabled(isSavingToNote)
-                .help("写入当前笔记")
-                .accessibilityLabel("存入笔记")
-            }
-        }
-        .background {
-            Capsule(style: .continuous)
-                .fill(.ultraThinMaterial)
-            Capsule(style: .continuous)
-                .fill(tokens.backgroundElevated.opacity(colorScheme == .dark ? 0.58 : 0.88))
-        }
-        .overlay {
-            Capsule(style: .continuous)
-                .strokeBorder(didCopyRecently ? tokens.success.opacity(0.72) : tokens.borderDefault, lineWidth: 1)
-        }
-        .padding(.top, 2)
-        .padding(.trailing, 2)
-    }
-
-    private func copyMessageContent() {
-        let pasteboard = NSPasteboard.general
-        pasteboard.clearContents()
-        pasteboard.setString(message.content, forType: .string)
-
-        didCopyRecently = true
-        copyFeedbackToken += 1
-        let token = copyFeedbackToken
-        DispatchQueue.main.asyncAfter(deadline: .now() + 1.5) {
-            guard copyFeedbackToken == token else {
-                return
-            }
-            didCopyRecently = false
-        }
-    }
-
-    @ViewBuilder
-    private func citationChips(trace: ChatContextTrace) -> some View {
-        let filteredEntries = trace.citationEntries.filter { entry in
-            if entry.sourceType == .toolResult {
-                return entry.pageStart != nil || entry.paperID != nil
-            }
-            return true
-        }
-        let citations = prioritizedCitations(from: filteredEntries, limit: 4)
-        if !citations.isEmpty {
-            VStack(alignment: .leading, spacing: 5) {
-                Text("根据来源")
-                    .font(.caption2.weight(.semibold))
-                    .foregroundStyle(tokens.textSecondary)
-                ScrollView(.horizontal, showsIndicators: false) {
-                    HStack(spacing: 6) {
-                        ForEach(citations) { entry in
-                            Button {
-                                onOpenCitation(entry)
-                            } label: {
-                                HStack(spacing: PaperSpacing.xs) {
-                                    Image(systemName: "quote.bubble")
-                                    Text(citationLabel(entry))
-                                        .lineLimit(1)
-                                }
-                                .font(.caption2.weight(.medium))
-                                .foregroundStyle(tokens.textPrimary)
-                                .padding(.horizontal, 7)
-                                .padding(.vertical, PaperSpacing.xs)
-                                .background(tokens.backgroundSecondary.opacity(colorScheme == .dark ? 0.36 : 0.68), in: Capsule(style: .continuous))
-                                .fixedSize()
-                            }
-                            .disabled(entry.pageStart == nil && entry.paperID == nil)
-                            .help(entry.title)
-                            .accessibilityLabel(citationLabel(entry))
-                            .accessibilityHint(entry.pageStart == nil ? "打开来源" : "跳转到引用页")
-                            .buttonStyle(.plain)
-                        }
-                    }
-                    .padding(.vertical, 1)
-                }
-            }
-            .padding(.top, PaperSpacing.xs)
-        }
-    }
-
-    private func prioritizedCitations(from entries: [ChatContextTraceEntry], limit: Int) -> [ChatContextTraceEntry] {
-        struct CitationKey: Hashable {
-            let paperID: String?
-            let attachmentID: String?
-            let pageStart: Int?
-            let pageEnd: Int?
-            let fallbackID: String?
-        }
-
-        let indexed = entries.enumerated().sorted { lhs, rhs in
-            let lHasPage = lhs.element.pageStart != nil
-            let rHasPage = rhs.element.pageStart != nil
-            if lHasPage != rHasPage {
-                return lHasPage
-            }
-            let lRank = citationSourceRank(lhs.element.sourceType)
-            let rRank = citationSourceRank(rhs.element.sourceType)
-            if lRank != rRank {
-                return lRank < rRank
-            }
-            let lScore = lhs.element.score ?? -Double.infinity
-            let rScore = rhs.element.score ?? -Double.infinity
-            if lScore != rScore {
-                return lScore > rScore
-            }
-            return lhs.offset < rhs.offset
-        }
-
-        var seen = Set<CitationKey>()
-        var result: [ChatContextTraceEntry] = []
-        result.reserveCapacity(limit)
-        for item in indexed {
-            let entry = item.element
-            let key = CitationKey(
-                paperID: entry.paperID,
-                attachmentID: entry.attachmentID,
-                pageStart: entry.pageStart,
-                pageEnd: entry.pageEnd,
-                fallbackID: (entry.pageStart == nil && entry.paperID == nil) ? entry.id : nil
-            )
-            if seen.insert(key).inserted {
-                result.append(entry)
-                if result.count == limit {
-                    break
-                }
-            }
-        }
-        return result
-    }
-
-    private func citationSourceRank(_ sourceType: ContextSourceType) -> Int {
-        switch sourceType {
-        case .toolResult: return 0
-        case .currentSelection: return 1
-        case .retrievedPaperChunk: return 2
-        case .currentPageNearbyText: return 3
-        case .paperAnnotations: return 4
-        default: return 5
-        }
-    }
-
-    private func citationLabel(_ entry: ChatContextTraceEntry) -> String {
-        if entry.pageStart == nil, entry.attachmentID != nil { return entry.title }
-        let title = entry.paperTitle ?? entry.title
-        if let start = entry.pageStart, let end = entry.pageEnd {
-            let pageText = start == end ? "p.\(start + 1)" : "p.\(start + 1)-\(end + 1)"
-            return "\(title) \(pageText)"
-        }
-        return title
-    }
-}
-
-private struct MarkdownMessageText: View {
+struct MarkdownMessageText: View {
     let input: ChatMarkdownCache.Input
     let tokens: ThemeTokens
     @StateObject private var cache: ChatMarkdownCache
@@ -2340,7 +1765,7 @@ private struct MarkdownMessageText: View {
     @ViewBuilder
     private var renderedContent: some View {
         if input.rendersMarkdown, cache.rendered.id == input.id, !cache.blocks.isEmpty {
-            VStack(alignment: .leading, spacing: 7) {
+            VStack(alignment: .leading, spacing: 9) {
                 ForEach(cache.blocks) { block in
                     markdownBlock(block)
                 }
@@ -2402,21 +1827,7 @@ private struct MarkdownMessageText: View {
                         .frame(width: 3)
                 }
         case let .codeBlock(language, code):
-            VStack(alignment: .leading, spacing: 5) {
-                if let language {
-                    Text(language)
-                        .font(.caption2.weight(.semibold))
-                        .foregroundStyle(tokens.textSecondary)
-                }
-                ScrollView(.horizontal, showsIndicators: false) {
-                    Text(code.isEmpty ? " " : code)
-                        .font(.system(.body, design: .monospaced))
-                        .foregroundStyle(tokens.textPrimary)
-                        .padding(PaperSpacing.sm)
-                        .frame(maxWidth: .infinity, alignment: .leading)
-                }
-            }
-            .background(tokens.backgroundSecondary.opacity(0.62), in: RoundedRectangle(cornerRadius: PaperRadius.sm, style: .continuous))
+            ChatCodeBlock(code: code, language: language, tokens: tokens)
         case let .mathBlock(latex):
             MarkdownMathBlockView(latex: latex, tokens: tokens)
         case let .table(headers, alignments, rows):
@@ -2431,7 +1842,7 @@ private struct MarkdownMessageText: View {
 
     private func inlineText(
         _ text: MarkdownInlineContent,
-        fontSize: CGFloat = 13,
+        fontSize: CGFloat = 14,
         weight: Font.Weight = .regular,
         textColor: Color? = nil
     ) -> Text {
@@ -2449,11 +1860,11 @@ private struct MarkdownMessageText: View {
     private func headingFontSize(for level: Int) -> CGFloat {
         switch level {
         case 1:
-            return 17
+            return 18
         case 2:
-            return 15
+            return 16
         default:
-            return 13.5
+            return 14.5
         }
     }
 }
@@ -4023,7 +3434,7 @@ private struct ConditionalCommandReturnShortcut: ViewModifier {
     }
 }
 
-private struct ChatImageThumbnail: View {
+struct ChatImageThumbnail: View {
     let relativePath: String
     let resolveURL: ((String) -> URL?)?
     let mode: ContentMode
@@ -4055,6 +3466,7 @@ extension ChatPanelView {
         messages: [ChatMessage],
         pendingContextRefs: [ContextReference] = [],
         sessionTitle: String = "测试对话",
+        isShortcutActive: Bool = true,
         inputText: Binding<String> = .constant("")
     ) -> some View {
         let now = Date()
@@ -4090,7 +3502,8 @@ extension ChatPanelView {
             onSelectSession: { _ in },
             availableSkills: [],
             selectedSkillID: nil,
-            onSelectSkill: { _ in }
+            onSelectSkill: { _ in },
+            isShortcutActive: isShortcutActive
         )
     }
 }

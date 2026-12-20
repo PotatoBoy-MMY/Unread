@@ -37,11 +37,13 @@ struct SettingsSubpageHeader<Trailing: View>: View {
                         Label("返回", systemImage: "chevron.left")
                     }
                     .buttonStyle(PaperGlassButtonStyle(.secondary, compact: true))
+                    .fixedSize()
                 }
 
                 Text(title)
                     .font(.title2.weight(.semibold))
                     .foregroundStyle(tokens.textPrimary)
+                    .fixedSize()
 
                 Spacer()
 
@@ -168,6 +170,9 @@ struct SettingsPillBadge: View {
         Text(text)
             .font(monospacedDigits ? .caption.monospacedDigit() : .caption.weight(.medium))
             .foregroundStyle(tint ?? tokens.textSecondary)
+            .lineLimit(1)
+            .truncationMode(.middle)
+            .help(text)
             .padding(.horizontal, 8)
             .padding(.vertical, 3)
             .background(

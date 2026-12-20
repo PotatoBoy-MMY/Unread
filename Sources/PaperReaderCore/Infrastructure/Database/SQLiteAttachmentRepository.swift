@@ -50,10 +50,18 @@ public final class SQLiteAttachmentRepository: AttachmentRepository, @unchecked 
     }
 
     public func delete(id: String, paperID: String) async throws {
-        try database.execute(
-            "DELETE FROM attachments WHERE id = ? AND paper_id = ?;",
-            bindings: [.text(id), .text(paperID)]
-        )
+        try database.executeTransaction { transaction in
+            let changes = try transaction.executeReturningChanges(
+                "DELETE FROM attachments WHERE id = ? AND paper_id = ?;",
+                bindings: [.text(id), .text(paperID)]
+            )
+            guard changes > 0 else { return }
+            for row in try transaction.query(
+                "SELECT project_id FROM project_papers WHERE paper_id = ?;", bindings: [.text(paperID)]
+            ) {
+                try transaction.invalidateProjectSummaries(row.requiredText("project_id"))
+            }
+        }
     }
 
     public func attachments(for paperID: String) async throws -> [Attachment] {

@@ -14,6 +14,12 @@ import PDFKit
 import SwiftUI
 import WebKit
 
+/// macOS 13 的 onChange 回调会捕获变更前的视图。令牌和目的页必须从同一次变更一起取得。
+private struct ReaderPageDestination: Equatable {
+    let token: UUID
+    let page: Int?
+}
+
 struct ReaderView: View {
     private static let defaultChatPanelWidth: CGFloat = 340
     private static let minimumChatPanelWidth: CGFloat = 280
@@ -38,6 +44,7 @@ struct ReaderView: View {
     let keepsRendererLoaded: Bool
     let navigationPage: Int?
     let navigationToken: UUID
+    let projectActions: ProjectReaderActions?
     let onBack: () -> Void
     var closeRequested = false
     var onCloseResult: ((Bool) -> Void)?
@@ -67,6 +74,8 @@ struct ReaderView: View {
     @State private var focusBandQuickToggle = ReaderFocusBandQuickToggleState()
     @State private var terminateFlushToken: UUID?
     @State private var textFindRequest = 0
+    @State private var projectMark: PaperAnnotation?
+    @State private var cropOrigin: ProjectReadingLocation?
     @EnvironmentObject private var themeManager: ThemeManager
     @Environment(\.colorScheme) private var colorScheme
 
@@ -95,7 +104,8 @@ struct ReaderView: View {
         onOpenAttachment: @escaping (String) -> Void = { _ in },
         onAttachmentChanged: ((Attachment) -> Void)? = nil,
         onOpenRelatedPaper: ((String, String?, Int?) -> Void)? = nil,
-        onPaperLoaded: ((Paper) -> Void)? = nil
+        onPaperLoaded: ((Paper) -> Void)? = nil,
+        projectActions: ProjectReaderActions? = nil
     ) {
         _viewModel = StateObject(wrappedValue: ReaderViewModel(
             paperID: paperID,
@@ -135,7 +145,6 @@ struct ReaderView: View {
             loadPaperSectionsUseCase: container.loadPaperSectionsUseCase,
             resolvePDFReferencePreviewUseCase: container.resolvePDFReferencePreviewUseCase,
             listPapersUseCase: container.listPapersUseCase,
-            resolveAttachmentFileUseCase: container.resolveAttachmentFileUseCase,
             visualContextProvider: container.visualContextProvider,
             chatImageAttachmentUseCase: container.chatImageAttachmentUseCase,
             loadChatPreferencesUseCase: container.loadChatPreferencesUseCase,
@@ -158,13 +167,26 @@ struct ReaderView: View {
         self.onAttachmentChanged = onAttachmentChanged
         self.onOpenRelatedPaper = onOpenRelatedPaper
         self.onPaperLoaded = onPaperLoaded
+        self.projectActions = projectActions
+    }
+
+    private var acceptsReaderCommands: Bool {
+        isActiveTab && (projectActions?.isFocused ?? true)
     }
 
     var body: some View {
         let tokens = themeManager.tokens(for: colorScheme)
 
         let baseView = VStack(spacing: 0) {
-            if !viewModel.isImmersiveMode {
+            if let projectActions {
+                ProjectReaderToolbar(
+                    model: viewModel, actions: projectActions, tokens: tokens,
+                    onFind: focusFindField,
+                    onTranslate: { isShowingFullTextTranslationConfirm = true }
+                ) {
+                    leftNavigationDrawer(tokens: tokens)
+                }
+            } else if !viewModel.isImmersiveMode {
                 toolbar(tokens: tokens)
             }
             readerContent(tokens: tokens)
@@ -172,7 +194,7 @@ struct ReaderView: View {
         .frame(minWidth: 0, maxWidth: .infinity, maxHeight: .infinity)
         .background(tokens.backgroundPrimary)
         .background {
-            if isActiveTab {
+            if isActiveTab, projectActions == nil {
                 ReaderImmersiveWindowBridge(isImmersiveMode: viewModel.isImmersiveMode) {
                     viewModel.exitImmersiveMode()
                 }
@@ -199,12 +221,14 @@ struct ReaderView: View {
                 }
             }
             .onChange(of: projectID) { newProjectID in
+                guard projectActions == nil else { return }
                 Task {
                     await viewModel.syncRequestedProjectContext(newProjectID)
                 }
             }
             .onChange(of: isActiveTab) { active in
                 if active {
+                    guard projectActions == nil else { return }
                     Task {
                         await viewModel.refreshAvailableChatModels()
                         await viewModel.reloadSkills()
@@ -212,6 +236,12 @@ struct ReaderView: View {
                         await viewModel.refreshAgentToolsStatus()
                     }
                 } else {
+                    if projectActions != nil {
+                        viewModel.isLeftDrawerVisible = false
+                        viewModel.cancelRegionCrop()
+                        projectMark = nil
+                        isFindFieldFocused = false
+                    }
                     if viewModel.isImmersiveMode {
                         viewModel.exitImmersiveMode()
                     }
@@ -221,15 +251,19 @@ struct ReaderView: View {
                 }
             }
             .onReceive(NotificationCenter.default.publisher(for: .paperReaderProjectsDidChange)) { _ in
+                guard projectActions == nil else { return }
                 Task { await viewModel.refreshProjectContexts() }
             }
             .onReceive(NotificationCenter.default.publisher(for: .paperReaderModelProfilesDidChange)) { _ in
+                guard projectActions == nil else { return }
                 Task { await viewModel.refreshAvailableChatModels() }
             }
             .onReceive(NotificationCenter.default.publisher(for: .paperReaderSkillsDidChange)) { _ in
+                guard projectActions == nil else { return }
                 Task { await viewModel.reloadSkills() }
             }
             .onReceive(NotificationCenter.default.publisher(for: .paperReaderMCPServersDidChange)) { _ in
+                guard projectActions == nil else { return }
                 Task { await viewModel.refreshAgentToolsStatus() }
             }
             .onReceive(NotificationCenter.default.publisher(for: .paperReaderPaperMetadataDidChange)) { notification in
@@ -262,10 +296,23 @@ struct ReaderView: View {
                 guard !Task.isCancelled else { return }
                 onCloseResult?(saved)
             }
-            .onChange(of: navigationToken) { _ in
-                if let targetPage = navigationPage {
-                    viewModel.navigateToPage(targetPage, recordHistory: true)
+            .onChange(of: ReaderPageDestination(token: navigationToken, page: navigationPage)) { destination in
+                if projectActions != nil {
+                    viewModel.cancelRegionCrop()
+                    viewModel.clearSelection()
+                    viewModel.dismissAnnotationPopover()
                 }
+                if let targetPage = destination.page {
+                    viewModel.navigateToPage(targetPage, recordHistory: projectActions == nil)
+                }
+            }
+            .onChange(of: viewModel.readingLocation) { location in
+                if let location { projectActions?.onPosition(location) }
+            }
+            .onChange(of: projectActions?.captureToken) { token in
+                guard token != nil, acceptsReaderCommands, viewModel.contentKind == .pdf else { return }
+                viewModel.clearSelection()
+                viewModel.isRegionCropMode = true
             }
             .onChange(of: viewModel.pageCount) { _ in
                 viewModel.applyPendingNavigationIfReady()
@@ -277,7 +324,8 @@ struct ReaderView: View {
             }
             .task {
                 viewModel.onOpenCitationPaper = onOpenRelatedPaper
-                await viewModel.load()
+                await viewModel.load(embeddedInProject: projectActions != nil)
+                guard !Task.isCancelled else { return }
                 if let loadedPaper = viewModel.paper {
                     onPaperLoaded?(loadedPaper)
                 }
@@ -286,8 +334,8 @@ struct ReaderView: View {
                 }
             }
             .task {
-                guard isActiveTab else { return }
-                if commandRelay.consumeToggleChatPanel(), !viewModel.isImmersiveMode {
+                guard acceptsReaderCommands else { return }
+                if projectActions == nil, commandRelay.consumeToggleChatPanel(), !viewModel.isImmersiveMode {
                     viewModel.isChatVisible.toggle()
                 }
                 if commandRelay.consumeFindInPDF(), !viewModel.isImmersiveMode {
@@ -308,13 +356,13 @@ struct ReaderView: View {
                 }
             }
             .onChange(of: commandRelay.pendingToggleChatPanel) { isPending in
-                guard isActiveTab, isPending, commandRelay.consumeToggleChatPanel(), !viewModel.isImmersiveMode else {
+                guard projectActions == nil, isActiveTab, isPending, commandRelay.consumeToggleChatPanel(), !viewModel.isImmersiveMode else {
                     return
                 }
                 viewModel.isChatVisible.toggle()
             }
             .onChange(of: commandRelay.pendingFindInPDF) { isPending in
-                guard isActiveTab, isPending, commandRelay.consumeFindInPDF(), !viewModel.isImmersiveMode else {
+                guard acceptsReaderCommands, isPending, commandRelay.consumeFindInPDF(), !viewModel.isImmersiveMode else {
                     return
                 }
                 focusFindField()
@@ -331,6 +379,7 @@ struct ReaderView: View {
             }
             .onChange(of: viewModel.attachment?.id) { _ in
                 focusBandQuickToggle.dismissQuickToggle()
+                if viewModel.isRegionCropMode { viewModel.cancelRegionCrop() }
                 isEditingPopoverAnnotationComment = false
                 popoverAnnotationCommentDraft = ""
                 viewModel.dismissAnnotationPopover()
@@ -352,8 +401,14 @@ struct ReaderView: View {
             .onChange(of: viewModel.documentURL) { _ in
                 focusBandQuickToggle.dismissQuickToggle()
             }
-            .onChange(of: viewModel.isRegionCropMode) { _ in
+            .onChange(of: viewModel.isRegionCropMode) { cropping in
                 focusBandQuickToggle.dismissQuickToggle()
+                if !cropping {
+                    cropOrigin = nil
+                    cropCaptureTrigger = nil
+                    cropStartPoint = nil
+                    cropCurrentPoint = nil
+                }
             }
             .onDisappear {
                 if let token = terminateFlushToken {
@@ -361,6 +416,7 @@ struct ReaderView: View {
                     terminateFlushToken = nil
                 }
                 viewModel.stopSending()
+                viewModel.cancelRegionCrop()
                 viewModel.exitImmersiveMode()
                 isImmersiveMode = false
                 Task {
@@ -678,10 +734,10 @@ struct ReaderView: View {
             case .pdf, .image, .text:
                 GeometryReader { geometry in
                     let isPDF = viewModel.contentKind == .pdf
-                    let showsLeftDrawer = isPDF && !viewModel.isImmersiveMode && viewModel.isLeftDrawerVisible
-                    let showsSplitScreen = isPDF && (isActiveTab || keepsRendererLoaded)
+                    let showsLeftDrawer = projectActions == nil && isPDF && !viewModel.isImmersiveMode && viewModel.isLeftDrawerVisible
+                    let showsSplitScreen = projectActions == nil && isPDF && (isActiveTab || keepsRendererLoaded)
                         && !viewModel.isImmersiveMode && viewModel.isSplitScreenVisible
-                    let showsRightPanel = !viewModel.isImmersiveMode && viewModel.isChatVisible
+                    let showsRightPanel = projectActions == nil && !viewModel.isImmersiveMode && viewModel.isChatVisible
                     let leftDrawerWidth: CGFloat = showsLeftDrawer ? 245 : 0
                     let chatAvailableWidth = max(0, geometry.size.width - leftDrawerWidth)
                     let effectiveChatPanelWidth = clampedChatPanelWidth(
@@ -709,7 +765,9 @@ struct ReaderView: View {
                                     TextAttachmentPreview(
                                         file: file, url: documentURL,
                                         loader: container.loadPaperForReadingUseCase,
-                                        findRequest: textFindRequest, tokens: tokens
+                                        findRequest: textFindRequest, tokens: tokens,
+                                        onQuote: projectActions?.onQuote,
+                                        highlightRequest: projectHighlightRequest
                                     )
                                     .id(file.id)
                                 } else {
@@ -734,6 +792,23 @@ struct ReaderView: View {
                         }
                     }
                     .frame(width: geometry.size.width, height: geometry.size.height)
+                    .background {
+                        if acceptsReaderCommands, let location = viewModel.readingLocation {
+                            ReaderActivityBridge(
+                                tracker: container.readingTimeTracker,
+                                primary: location,
+                                comparison: showsSplitScreen ? viewModel.splitScreenAttachment.map {
+                                    ProjectReadingLocation(paperID: $0.paperID, attachmentID: $0.id, pageIndex: viewModel.splitScreenPage)
+                                } : nil,
+                                comparisonFrame: CGRect(
+                                    x: geometry.size.width - reservedForChat - effectiveSplitWidth,
+                                    y: 0, width: effectiveSplitWidth, height: geometry.size.height
+                                )
+                            )
+                            .allowsHitTesting(false)
+                            .accessibilityHidden(true)
+                        }
+                    }
                     .onAppear {
                         chatPanelWidth = effectiveChatPanelWidth
                     }
@@ -780,7 +855,9 @@ struct ReaderView: View {
                         zoomScale: $viewModel.zoomScale,
                         selectedContext: $viewModel.selectedContext,
                         selectionAnchorRect: $viewModel.selectionAnchorRect,
-                        annotations: viewModel.annotations,
+                        isActiveTab: isActiveTab,
+                        annotations: displayAnnotations,
+                        citationHighlightID: projectMark?.id,
                         selectionClearToken: viewModel.selectionClearToken,
                         searchQuery: viewModel.searchState.query,
                         searchNavigationToken: viewModel.searchNavigationToken,
@@ -831,7 +908,9 @@ struct ReaderView: View {
                         zoomScale: $viewModel.zoomScale,
                         selectedContext: $viewModel.selectedContext,
                         selectionAnchorRect: $viewModel.selectionAnchorRect,
-                        annotations: viewModel.annotations,
+                        isActiveTab: isActiveTab,
+                        annotations: displayAnnotations,
+                        citationHighlightID: projectMark?.id,
                         selectionClearToken: viewModel.selectionClearToken,
                         searchQuery: viewModel.searchState.query,
                         searchNavigationToken: viewModel.searchNavigationToken,
@@ -883,6 +962,52 @@ struct ReaderView: View {
                 regionCropOverlay(tokens: tokens)
             }
         }
+        .task(id: projectHighlightRequest) {
+            projectMark = nil
+            guard let request = projectHighlightRequest,
+                  let page = request.highlight.pageIndex, page >= 0,
+                  let attachment = viewModel.attachment else { return }
+            do {
+                var rects = NormalizedPDFRect.sanitizedHighlightRects(request.highlight.rects)
+                if rects.isEmpty {
+                    rects = try await container.loadPaperForReadingUseCase.excerptRectangles(
+                        for: attachment, pageIndex: page, excerpt: request.highlight.excerpt
+                    )
+                }
+                try Task.checkCancellation()
+                guard !rects.isEmpty, viewModel.attachment?.id == request.attachmentID,
+                      viewModel.currentPage == page else { return }
+                let now = Date()
+                projectMark = PaperAnnotation(
+                    paperID: paperID, attachmentID: request.attachmentID,
+                    kind: .highlight, pageIndex: page, rects: rects, createdAt: now, updatedAt: now
+                )
+                try await Task.sleep(nanoseconds: 7_000_000_000)
+                try Task.checkCancellation()
+                projectMark = nil
+            } catch is CancellationError {
+                return
+            } catch {
+                viewModel.errorMessage = error.localizedDescription
+            }
+        }
+    }
+
+    private var projectHighlightRequest: ProjectHighlightRequest? {
+        guard isActiveTab, !viewModel.isLoading, let highlight = projectActions?.highlight,
+              let attachment = viewModel.attachment,
+              attachment.previewKind != .pdf || (viewModel.pageCount > 0 && viewModel.currentPage == highlight.pageIndex) else {
+            return nil
+        }
+        return ProjectHighlightRequest(
+            navigationToken: navigationToken, attachmentID: attachment.id, highlight: highlight
+        )
+    }
+
+    /// 引用提示不经批注仓库，也不进入持久批注、摘录或删除流程。
+    private var displayAnnotations: [PaperAnnotation] {
+        guard let projectMark, projectMark.attachmentID == viewModel.attachment?.id else { return viewModel.annotations }
+        return viewModel.annotations + [projectMark]
     }
 
     private func handlePDFBlankSpaceClick(at point: CGPoint) {
@@ -987,7 +1112,11 @@ struct ReaderView: View {
     private func translationCard(tokens: ThemeTokens, metrics: TranslationCardMetrics) -> some View {
         if viewModel.selectedContext != nil {
             VStack(alignment: .leading, spacing: PaperSpacing.sm) {
-                translationActionBar(tokens: tokens)
+                if let projectActions {
+                    projectSelectionActions(projectActions, tokens: tokens)
+                } else {
+                    translationActionBar(tokens: tokens)
+                }
 
                 if isShowingAnnotationCommentComposer {
                     HStack(spacing: 6) {
@@ -1026,6 +1155,53 @@ struct ReaderView: View {
                     .strokeBorder(tokens.borderStrong, lineWidth: 1)
             }
             .shadow(color: tokens.shadow, radius: 18, x: 0, y: 10)
+        }
+    }
+
+    private func projectSelectionActions(_ actions: ProjectReaderActions, tokens: ThemeTokens) -> some View {
+        HStack(spacing: 5) {
+            TranslationActionButton(tokens: tokens, label: "引用到项目对话") {
+                guard let selection = viewModel.selectedContext else { return }
+                actions.onQuote(selection)
+                viewModel.clearSelection()
+            } content: {
+                Label("引用这段", systemImage: "quote.opening").lineLimit(1)
+            }
+            TranslationActionButton(tokens: tokens, label: "复制选中文本", action: copySelectedTextToPasteboard) {
+                Image(systemName: "doc.on.doc")
+            }
+            Menu {
+                ForEach(TranslationServiceKind.allCases, id: \.self) { kind in
+                    Button("使用\(kind.displayName)翻译") { viewModel.translateSelection(using: kind) }
+                }
+                Divider()
+                if let preview = viewModel.detectedReferencePreview {
+                    Button("预览文内引用 \(preview.label)") { viewModel.openDetectedReferencePreview() }
+                }
+                Menu("高亮") {
+                    ForEach(PaperHighlightColor.allCases, id: \.self) { color in
+                        Button(color.displayName) {
+                            pendingHighlightColor = color
+                            Task { await viewModel.toggleOrApplyHighlightAnnotation(color: color) }
+                        }
+                    }
+                }
+                if !viewModel.overlappingHighlightsForSelection.isEmpty {
+                    Button("取消高亮") { Task { await viewModel.removeHighlightsForSelection() } }
+                }
+                Button("添加文字批注") { isShowingAnnotationCommentComposer.toggle() }
+            } label: {
+                Image(systemName: "ellipsis").frame(width: 24, height: 22)
+            }
+            .menuStyle(.borderlessButton)
+            .menuIndicator(.hidden)
+            .fixedSize()
+            .accessibilityLabel("更多选段操作")
+            .popover(isPresented: $viewModel.isShowingReferencePreview) { referencePreviewPopover(tokens: tokens) }
+            Spacer(minLength: 0)
+            TranslationActionButton(tokens: tokens, label: "清除选区", action: viewModel.clearSelection) {
+                Image(systemName: "xmark")
+            }
         }
     }
 
@@ -1220,12 +1396,7 @@ struct ReaderView: View {
     }
 
     private func copySelectedTextToPasteboard() {
-        guard let selectedText = viewModel.selectedContext?.selectedText,
-              !selectedText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else {
-            return
-        }
-        NSPasteboard.general.clearContents()
-        NSPasteboard.general.setString(selectedText, forType: .string)
+        PDFSelectionCopy.write(viewModel.selectedContext?.selectedText)
     }
 
     private var alternateTranslationButtonTitle: String {
@@ -1256,7 +1427,9 @@ struct ReaderView: View {
         }
 
         let baseActionBarWidth: CGFloat = viewModel.detectedReferencePreview == nil ? 388 : 448
-        let minActionBarWidth: CGFloat = baseActionBarWidth + (viewModel.overlappingHighlightsForSelection.isEmpty ? 0 : 86)
+        let minActionBarWidth: CGFloat = projectActions == nil
+            ? baseActionBarWidth + (viewModel.overlappingHighlightsForSelection.isEmpty ? 0 : 86)
+            : 242
         let width = min(maxAvailableWidth, max(desiredWidth, minActionBarWidth))
         let fontSize = Self.translatedTextFontSize
 
@@ -1574,6 +1747,9 @@ struct ReaderView: View {
                     onJumpToPage: { pageIndex in
                         viewModel.jumpToPage(pageIndex)
                     },
+                    onJumpToSource: { location in
+                        Task { await viewModel.openReadingLocation(location) }
+                    },
                     pendingImageAttachments: viewModel.pendingChatImages,
                     onRemovePendingImage: { imageID in
                         viewModel.removePendingChatImage(id: imageID)
@@ -1589,16 +1765,30 @@ struct ReaderView: View {
                     onToggleAllowToolCalls: { enabled in
                         viewModel.allowToolCalls = enabled
                     },
-                    onRefreshTools: { await viewModel.refreshAgentToolsStatus() }
+                    onRefreshTools: { await viewModel.refreshAgentToolsStatus() },
+                    onAddImage: {
+                        do {
+                            if let png = try ChatImagePicker.choosePNG() {
+                                viewModel.addChatImage(png)
+                            }
+                        } catch {
+                            viewModel.errorMessage = error.localizedDescription
+                        }
+                    },
+                    onPasteImage: { png in viewModel.addChatImage(png) }
                 )
                 .frame(maxWidth: .infinity, maxHeight: .infinity)
                 .opacity(viewModel.activeRightPanel == .chat ? 1 : 0)
                 .allowsHitTesting(viewModel.activeRightPanel == .chat)
+                .disabled(!isActiveTab || viewModel.activeRightPanel != .chat)
+                .accessibilityHidden(viewModel.activeRightPanel != .chat)
 
                 notesPanel(tokens: tokens)
                     .frame(maxWidth: .infinity, maxHeight: .infinity)
                     .opacity(viewModel.activeRightPanel == .notes ? 1 : 0)
                     .allowsHitTesting(viewModel.activeRightPanel == .notes)
+                    .disabled(!isActiveTab || viewModel.activeRightPanel != .notes)
+                    .accessibilityHidden(viewModel.activeRightPanel != .notes)
             }
             .frame(maxWidth: .infinity, maxHeight: .infinity)
         }
@@ -1660,6 +1850,7 @@ struct ReaderView: View {
 
     @ViewBuilder
     private func noteEditorPanel(tokens: ThemeTokens, selectedNoteID: String) -> some View {
+        let title = viewModel.paperNotes.first(where: { $0.id == selectedNoteID })?.title ?? "论文笔记"
         VStack(spacing: 0) {
             // 顶部返回栏
             HStack(spacing: 8) {
@@ -1682,15 +1873,18 @@ struct ReaderView: View {
 
                 Spacer()
 
-                if let note = viewModel.paperNotes.first(where: { $0.id == selectedNoteID }) {
-                    Text(note.title)
+                if noteEditorController.mode == .markdown {
+                    Text(title)
                         .font(.system(size: 12, weight: .medium))
                         .foregroundStyle(tokens.textSecondary)
                         .lineLimit(1)
                 }
 
+                if viewModel.hasUnsavedNoteChanges {
+                    Text("未保存").font(.caption).foregroundStyle(tokens.textSecondary)
+                }
+
                 Button {
-                    let title = viewModel.paperNotes.first(where: { $0.id == selectedNoteID })?.title ?? "论文笔记"
                     Task {
                         let content = await noteEditorController.getContentIfReady() ?? viewModel.noteContent
                         guard viewModel.selectedNoteID == selectedNoteID else { return }
@@ -1717,6 +1911,12 @@ struct ReaderView: View {
             // 全屏编辑器
             BlockEditorView(
                 controller: noteEditorController,
+                scope: .paperNote(selectedNoteID),
+                title: title,
+                isActive: isActiveTab && viewModel.activeRightPanel == .notes,
+                onRename: { title in
+                    Task { await viewModel.renameNote(selectedNoteID, title: title) }
+                },
                 initialMarkdown: viewModel.noteContent,
                 onContentChange: { md in
                     guard viewModel.selectedNoteID == selectedNoteID else { return }
@@ -1728,6 +1928,9 @@ struct ReaderView: View {
                 },
                 onJumpToPage: { pageIndex in
                     viewModel.jumpToPage(pageIndex)
+                },
+                onJumpToSource: { location in
+                    Task { await viewModel.openReadingLocation(location) }
                 }
             )
             .background(tokens.backgroundPrimary)
@@ -2211,7 +2414,8 @@ struct ReaderView: View {
                 } else {
                     ForEach(flatItems) { item in
                         Button {
-                            viewModel.navigateToPage(item.pageIndex, recordHistory: true)
+                            if projectActions != nil { viewModel.isLeftDrawerVisible = false }
+                            viewModel.navigateToPage(item.pageIndex, recordHistory: projectActions == nil)
                         } label: {
                             HStack(spacing: 6) {
                                 Text(item.title)
@@ -2350,7 +2554,8 @@ struct ReaderView: View {
                     .foregroundStyle(tokens.textSecondary)
                 Spacer()
                 Button {
-                    viewModel.navigateToPage(item.pageIndex, recordHistory: true)
+                    if projectActions != nil { viewModel.isLeftDrawerVisible = false }
+                    viewModel.navigateToPage(item.pageIndex, recordHistory: projectActions == nil)
                 } label: {
                     Image(systemName: "arrow.right.circle")
                         .font(.caption)
@@ -2432,13 +2637,10 @@ struct ReaderView: View {
                                 .foregroundStyle(tokens.textTertiary)
                         }
                         Spacer()
-                        if !isCurrent && item.previewKind == .pdf {
+                        if projectActions == nil && !isCurrent && item.previewKind == .pdf {
                             Button("对照") {
                                 viewModel.isSplitScreenVisible = true
-                                Task {
-                                    await viewModel.loadSplitScreenLibraryPapersIfNeeded()
-                                    await viewModel.loadSplitScreenAttachment(item)
-                                }
+                                Task { await viewModel.loadSplitScreenAttachment(item) }
                             }
                             .buttonStyle(PaperGlassButtonStyle(.secondary, compact: true))
                             .help("在分屏右侧对比打开此附件")
@@ -2451,7 +2653,12 @@ struct ReaderView: View {
                     )
                     .contentShape(Rectangle())
                     .onTapGesture {
-                        Task { await viewModel.switchAttachment(item.id) }
+                        if let projectActions {
+                            viewModel.isLeftDrawerVisible = false
+                            projectActions.onOpenAttachment(item.id)
+                        } else {
+                            Task { await viewModel.switchAttachment(item.id) }
+                        }
                     }
                 }
             }
@@ -2479,7 +2686,7 @@ struct ReaderView: View {
             TextField("在当前 PDF 中查找…", text: $viewModel.searchState.query)
                 .textFieldStyle(.plain)
                 .font(.caption)
-                .frame(width: 170)
+                .frame(minWidth: 40, idealWidth: 170, maxWidth: 170)
                 .focused($isFindFieldFocused)
                 .onSubmit {
                     viewModel.findNext()
@@ -2607,7 +2814,7 @@ struct ReaderView: View {
                     }
                     if !viewModel.splitScreenLibraryPapers.isEmpty {
                         Section("论文库对比") {
-                            ForEach(viewModel.splitScreenLibraryPapers.prefix(30)) { paper in
+                            ForEach(viewModel.splitScreenLibraryPapers) { paper in
                                 Button {
                                     Task { await viewModel.loadSplitScreenPaper(paper) }
                                 } label: {
@@ -2656,6 +2863,7 @@ struct ReaderView: View {
                         zoomScale: $viewModel.splitScreenZoomScale,
                         selectedContext: .constant(nil),
                         selectionAnchorRect: .constant(nil),
+                        isActiveTab: isActiveTab,
                         snapshotScopeID: viewModel.splitScreenSnapshotScopeID,
                         paperPalette: splitPalette
                     )
@@ -2671,6 +2879,7 @@ struct ReaderView: View {
                         zoomScale: $viewModel.splitScreenZoomScale,
                         selectedContext: .constant(nil),
                         selectionAnchorRect: .constant(nil),
+                        isActiveTab: isActiveTab,
                         snapshotScopeID: viewModel.splitScreenSnapshotScopeID
                     )
                     .frame(maxWidth: .infinity, maxHeight: .infinity)
@@ -2684,6 +2893,7 @@ struct ReaderView: View {
                     .frame(maxWidth: .infinity, maxHeight: .infinity)
             }
         }
+        .task { await viewModel.loadSplitScreenLibraryPapers() }
     }
 
     // MARK: - 区域框选截图覆盖层（Wave 5）
@@ -2699,7 +2909,8 @@ struct ReaderView: View {
                     trigger: cropCaptureTrigger,
                     prefersWebView: paperPalette.usesPDFJSThemedRenderer,
                     targetScopeID: viewModel.mainReaderSnapshotScopeID
-                ) { data, fallbackRect in
+                ) { [request = cropCaptureTrigger] data, fallbackRect in
+                    guard viewModel.isRegionCropMode, request?.id == cropCaptureTrigger?.id else { return }
                     viewModel.didCaptureRegionImage(data, fallbackNormalizedRect: fallbackRect)
                 }
                 .allowsHitTesting(false)
@@ -2709,11 +2920,13 @@ struct ReaderView: View {
                     .gesture(
                         DragGesture(minimumDistance: 4, coordinateSpace: .local)
                             .onChanged { value in
-                                if cropStartPoint == nil {
+                                if cropStartPoint != value.startLocation || cropCaptureTrigger != nil {
+                                    viewModel.resetRegionSelection()
                                     cropStartPoint = value.startLocation
+                                    cropCaptureTrigger = nil
+                                    cropOrigin = viewModel.readingLocation
                                 }
                                 cropCurrentPoint = value.location
-                                viewModel.capturedRegionPNGData = nil
                             }
                             .onEnded { value in
                                 let finalRect = normalizedDragRect(
@@ -2746,7 +2959,9 @@ struct ReaderView: View {
                 }
 
                 VStack {
-                    if let pngData = viewModel.capturedRegionPNGData,
+                    if let actions = projectActions, let png = viewModel.capturedRegionPNGData, let cropOrigin {
+                        projectCropActions(actions, png: png, origin: cropOrigin, tokens: tokens)
+                    } else if let pngData = viewModel.capturedRegionPNGData,
                        let previewImage = NSImage(data: pngData) {
                         HStack(spacing: 10) {
                             Image(nsImage: previewImage)
@@ -2788,7 +3003,8 @@ struct ReaderView: View {
                             .buttonStyle(PaperGlassButtonStyle(.secondary, compact: true))
 
                             Button("重选") {
-                                viewModel.capturedRegionPNGData = nil
+                                viewModel.resetRegionSelection()
+                                cropCaptureTrigger = nil
                                 cropStartPoint = nil
                                 cropCurrentPoint = nil
                             }
@@ -2834,6 +3050,50 @@ struct ReaderView: View {
                 }
             }
         }
+    }
+
+    private func projectCropActions(
+        _ actions: ProjectReaderActions, png: Data, origin: ProjectReadingLocation, tokens: ThemeTokens
+    ) -> some View {
+        HStack(spacing: 2) {
+            if let image = NSImage(data: png) {
+                Image(nsImage: image)
+                    .resizable()
+                    .aspectRatio(contentMode: .fit)
+                    .frame(width: 40, height: 32)
+                    .clipShape(RoundedRectangle(cornerRadius: 4))
+            }
+            Button("加入对话") {
+                actions.onImage(png, origin)
+                viewModel.cancelRegionCrop()
+            }
+            .buttonStyle(PaperGlassButtonStyle(.primary, compact: true))
+            Button {
+                copyPNGToPasteboard(png)
+                viewModel.cancelRegionCrop()
+            } label: { Image(systemName: "doc.on.doc") }
+                .buttonStyle(ReaderToolbarIconButtonStyle())
+                .accessibilityLabel("复制图片")
+                .help("复制图片")
+            Button {
+                viewModel.resetRegionSelection()
+                cropCaptureTrigger = nil
+                cropOrigin = nil
+                cropStartPoint = nil
+                cropCurrentPoint = nil
+            } label: { Image(systemName: "arrow.counterclockwise") }
+                .buttonStyle(ReaderToolbarIconButtonStyle())
+                .accessibilityLabel("重新框选")
+                .help("重新框选")
+            Button(action: viewModel.cancelRegionCrop) { Image(systemName: "xmark") }
+                .buttonStyle(ReaderToolbarIconButtonStyle())
+                .accessibilityLabel("取消框选")
+                .help("取消框选")
+        }
+        .padding(8)
+        .background(tokens.backgroundElevated, in: RoundedRectangle(cornerRadius: PaperRadius.md))
+        .shadow(color: tokens.shadow, radius: 10, x: 0, y: 6)
+        .padding(.top, 12)
     }
 
     private func normalizedDragRect(start: CGPoint?, end: CGPoint?, in size: CGSize) -> CGRect {
@@ -3331,7 +3591,7 @@ private struct ReaderNoteRow: View {
 }
 
 /// 阅读器顶栏专用的紧凑型 28×28 图标按钮样式，保留单色液态玻璃质感同时避免过宽导致窄屏/全屏溢出。
-private struct ReaderToolbarIconButtonStyle: ButtonStyle {
+struct ReaderToolbarIconButtonStyle: ButtonStyle {
     private let prominence: PaperButtonProminence
 
     init(_ prominence: PaperButtonProminence = .ghost) {

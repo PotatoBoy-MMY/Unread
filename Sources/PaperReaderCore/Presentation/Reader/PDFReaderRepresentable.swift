@@ -21,7 +21,9 @@ struct PDFReaderRepresentable: NSViewRepresentable {
     @Binding var zoomScale: Double
     @Binding var selectedContext: PDFSelectionContext?
     @Binding var selectionAnchorRect: CGRect?
+    var isActiveTab = true
     var annotations: [PaperAnnotation] = []
+    var citationHighlightID: String?
     var selectionClearToken: Int = 0
     var searchQuery: String = ""
     var searchNavigationToken: Int = 0
@@ -42,6 +44,7 @@ struct PDFReaderRepresentable: NSViewRepresentable {
 
     func makeNSView(context: Context) -> PDFView {
         let pdfView = KeyboardWheelPDFView()
+        pdfView.isActiveTab = isActiveTab
         pdfView.autoScales = false
         pdfView.displayMode = .singlePageContinuous
         pdfView.displayDirection = .vertical
@@ -106,6 +109,7 @@ struct PDFReaderRepresentable: NSViewRepresentable {
     }
 
     func updateNSView(_ pdfView: PDFView, context: Context) {
+        (pdfView as? KeyboardWheelPDFView)?.isActiveTab = isActiveTab
         context.coordinator.parent = self
         context.coordinator.pdfView = pdfView
         if let snapshotScopeID {
@@ -134,7 +138,7 @@ struct PDFReaderRepresentable: NSViewRepresentable {
                 coordinator.parent.onOutlineLoaded(outline)
             }
 
-            if let page = document?.page(at: currentPage) {
+            if currentPage >= 0, currentPage < nextPageCount, let page = document?.page(at: currentPage) {
                 pdfView.go(to: page)
             }
             context.coordinator.lastSyncedPage = currentPage
@@ -181,6 +185,21 @@ struct PDFReaderRepresentable: NSViewRepresentable {
         } else if zoomScale > 0, abs(pdfView.scaleFactor - zoomScale) > 0.01 {
             pdfView.autoScales = false
             pdfView.scaleFactor = zoomScale
+        }
+
+        // 同页多处引用也需要滚动；一个提示只定位一次，后续视图刷新不抢回滚动位置。
+        if context.coordinator.lastCitationID != citationHighlightID {
+            context.coordinator.lastCitationID = citationHighlightID
+            if let citationHighlightID,
+               let first = context.coordinator.highlights[currentPage].first(where: { $0.id == citationHighlightID })?.rects.first,
+               let page = pdfView.document?.page(at: currentPage) {
+                let box = page.bounds(for: .mediaBox)
+                let line = CGRect(
+                    x: box.minX + first.x * box.width, y: box.minY + first.y * box.height,
+                    width: first.width * box.width, height: first.height * box.height
+                )
+                pdfView.go(to: line.insetBy(dx: -8, dy: -42).intersection(box), on: page)
+            }
         }
     }
 
@@ -254,6 +273,7 @@ struct PDFReaderRepresentable: NSViewRepresentable {
         var lastSyncedPage: Int?
         var pendingReportedPage: Int?
         var highlights = PDFHighlightIndex()
+        var lastCitationID: String?
         var lastSelectionClearToken = 0
         var lastSearchQuery = ""
         var lastSearchNavigationToken = 0
@@ -541,7 +561,7 @@ struct PDFReaderRepresentable: NSViewRepresentable {
                 primaryPage = selection.pages.first
             }
 
-            let rects = normalizedSelectionRects(for: selection, primaryPage: primaryPage)
+            let rects = PDFKitHighlightGeometry.rectangles(for: selection, primaryPage: primaryPage)
             let context = PDFSelectionContext(
                 paperID: parent.paperID,
                 attachmentID: parent.attachmentID,
@@ -556,47 +576,6 @@ struct PDFReaderRepresentable: NSViewRepresentable {
 
         private static func isPrimaryMouseButtonDown() -> Bool {
             (NSEvent.pressedMouseButtons & 1) != 0
-        }
-
-        private func normalizedSelectionRects(
-            for selection: PDFSelection,
-            primaryPage: PDFPage?
-        ) -> [NormalizedPDFRect] {
-            guard let page = primaryPage ?? selection.pages.first else {
-                return []
-            }
-            let pageBounds = page.bounds(for: .mediaBox)
-            guard pageBounds.width > 0, pageBounds.height > 0 else {
-                return []
-            }
-
-            func makeNormalizedRect(from bounds: CGRect) -> NormalizedPDFRect? {
-                let minX = max(0, min(1, (bounds.minX - pageBounds.minX) / pageBounds.width))
-                let maxX = max(0, min(1, (bounds.maxX - pageBounds.minX) / pageBounds.width))
-                let minY = max(0, min(1, (bounds.minY - pageBounds.minY) / pageBounds.height))
-                let maxY = max(0, min(1, (bounds.maxY - pageBounds.minY) / pageBounds.height))
-                let rect = NormalizedPDFRect(
-                    x: minX,
-                    y: minY,
-                    width: maxX - minX,
-                    height: maxY - minY
-                )
-                return rect.isEmpty ? nil : rect
-            }
-
-            var normalized: [NormalizedPDFRect] = []
-            for lineSelection in selection.selectionsByLine() where lineSelection.pages.contains(page) {
-                if let rect = makeNormalizedRect(from: lineSelection.bounds(for: page)) {
-                    normalized.append(rect)
-                }
-            }
-
-            if normalized.isEmpty,
-               let fallback = makeNormalizedRect(from: selection.bounds(for: page)),
-               !fallback.isOversizedForTextHighlight {
-                normalized.append(fallback)
-            }
-            return NormalizedPDFRect.sanitizedHighlightRects(normalized)
         }
 
         @MainActor func zoomScaleChanged(_ zoomScale: Double) {
@@ -634,6 +613,7 @@ struct PDFReaderRepresentable: NSViewRepresentable {
 }
 
 private final class KeyboardWheelPDFView: PDFView, NSGestureRecognizerDelegate {
+    var isActiveTab = true
     static let minimumRelativeZoomScale: CGFloat = 0.4
     static let maximumRelativeZoomScale: CGFloat = 4.0
 
@@ -733,7 +713,7 @@ private final class KeyboardWheelPDFView: PDFView, NSGestureRecognizerDelegate {
         refreshMagnificationGestureRecognizers()
 
         gestureMonitor = NSEvent.addLocalMonitorForEvents(
-            matching: [.scrollWheel, .leftMouseDown, .leftMouseUp]
+            matching: [.scrollWheel, .leftMouseDown, .leftMouseUp, .keyDown]
         ) { [weak self] event in
             guard let self else {
                 return event
@@ -985,6 +965,8 @@ private final class KeyboardWheelPDFView: PDFView, NSGestureRecognizerDelegate {
 
     private func handleLocalEvent(_ event: NSEvent) -> NSEvent? {
         switch event.type {
+        case .keyDown:
+            return isActiveTab && PDFSelectionCopy.handle(event, in: self) ? nil : event
         case .scrollWheel:
             let modifiers = event.modifierFlags.intersection([.command, .shift])
             guard !modifiers.isEmpty || shouldNotifyViewportScroll || immersiveScrollbarController.isImmersiveMode,
@@ -1029,6 +1011,9 @@ private final class KeyboardWheelPDFView: PDFView, NSGestureRecognizerDelegate {
             return activePointerGestureToken
         }
         activePointerEventNumber = event.eventNumber
+        if window?.firstResponder !== self {
+            window?.makeFirstResponder(self)
+        }
         guard let token = onPointerSelectionBegan?() else {
             activePointerGestureToken = nil
             return nil

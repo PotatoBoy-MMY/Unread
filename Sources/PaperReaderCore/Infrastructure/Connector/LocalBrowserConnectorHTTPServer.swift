@@ -107,6 +107,34 @@ public final class LocalBrowserConnectorHTTPServer: @unchecked Sendable {
         URL(string: "http://127.0.0.1:\(port)")!
     }
 
+    static func validateHealthResponse(_ data: Data, expectedPort: UInt16) throws {
+        struct Health: Decodable {
+            let ok: Bool
+            let app: String
+            let port: UInt16
+        }
+        guard let health = try? JSONDecoder().decode(Health.self, from: data),
+              health.ok, health.app == AppBranding.displayName, health.port == expectedPort else {
+            throw AppError.validation("端口 \(expectedPort) 未返回有效的连接器状态。")
+        }
+    }
+
+    func checkHealth() async throws -> (port: UInt16, latencyMs: Int) {
+        let url = endpointURL.appendingPathComponent("health")
+        guard let rawPort = url.port, let expectedPort = UInt16(exactly: rawPort) else {
+            throw AppError.validation("连接器端口无效。")
+        }
+        let request = URLRequest(url: url, cachePolicy: .reloadIgnoringLocalCacheData, timeoutInterval: 3)
+        let start = Date()
+        let (data, response) = try await URLSession.shared.data(for: request)
+        try Task.checkCancellation()
+        guard let http = response as? HTTPURLResponse, http.url == url, http.statusCode == 200 else {
+            throw AppError.validation("连接器未正常响应。")
+        }
+        try Self.validateHealthResponse(data, expectedPort: expectedPort)
+        return (expectedPort, max(1, Int(Date().timeIntervalSince(start) * 1_000)))
+    }
+
     public var isRunning: Bool {
         queue.sync { listener != nil && lastStartError == nil }
     }

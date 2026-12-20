@@ -204,6 +204,7 @@ final class ProjectsViewModel: ObservableObject {
     func deleteProject(_ projectID: String) async -> Bool {
         do {
             try await deleteProjectUseCase.execute(projectID: projectID)
+            NoteEditorScope.project(projectID).forget()
             if editingProjectID == projectID {
                 cancelEditing()
             }

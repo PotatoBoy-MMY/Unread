@@ -24,12 +24,18 @@ public struct LoadEmbeddingSettingsUseCase: Sendable {
         "embedding-provider-\(providerKind.rawValue)"
     }
 
+    static func accountSlot(for provider: EmbeddingProviderKind, baseURL: String?) -> String? {
+        guard provider != .localHashing,
+              let identity = ServiceEndpoint.identifier(baseURL, fallback: provider.defaultBaseURL) else { return nil }
+        return "\(accountSlot(for: provider))-\(identity)"
+    }
+
     public func execute() async throws -> (settings: EmbeddingSettings, hasSavedAPIKey: Bool) {
         let settings = try await repository.load()
         let resolvedRef = resolvedAPIKeyRef(
             for: settings.providerKind,
             fallbackRef: settings.apiKeyRef,
-            storedProviderKind: settings.providerKind
+            storedProviderKind: settings.providerKind, baseURL: settings.baseURL, storedBaseURL: settings.baseURL
         )
         var effectiveSettings = settings
         effectiveSettings.apiKeyRef = resolvedRef
@@ -39,28 +45,30 @@ public struct LoadEmbeddingSettingsUseCase: Sendable {
     public func apiKeyExists(
         for providerKind: EmbeddingProviderKind,
         fallbackRef: String?,
-        storedProviderKind: EmbeddingProviderKind
+        storedProviderKind: EmbeddingProviderKind,
+        baseURL: String? = nil,
+        storedBaseURL: String? = nil
     ) -> Bool {
         resolvedAPIKeyRef(
             for: providerKind,
             fallbackRef: fallbackRef,
-            storedProviderKind: storedProviderKind
+            storedProviderKind: storedProviderKind, baseURL: baseURL, storedBaseURL: storedBaseURL
         ) != nil
     }
 
     public func resolvedAPIKeyRef(
         for providerKind: EmbeddingProviderKind,
         fallbackRef: String?,
-        storedProviderKind: EmbeddingProviderKind
+        storedProviderKind: EmbeddingProviderKind,
+        baseURL: String? = nil,
+        storedBaseURL: String? = nil
     ) -> String? {
-        guard providerKind != .localHashing else {
-            return nil
-        }
-        let slot = Self.accountSlot(for: providerKind)
+        guard let slot = Self.accountSlot(for: providerKind, baseURL: baseURL) else { return nil }
         if (try? keychainService.secretExists(service: KeychainConstants.embeddingService, account: slot)) == true {
             return slot
         }
         if providerKind == storedProviderKind,
+           ServiceEndpoint.matches(baseURL, storedBaseURL, fallback: providerKind.defaultBaseURL),
            let fallbackRef,
            (try? keychainService.secretExists(service: KeychainConstants.embeddingService, account: fallbackRef)) == true {
             return fallbackRef
@@ -87,33 +95,47 @@ public struct SaveEmbeddingSettingsUseCase: Sendable {
         var updated = settings
         updated.updatedAt = Date()
 
-        let slot = LoadEmbeddingSettingsUseCase.accountSlot(for: updated.providerKind)
+        let service = KeychainConstants.embeddingService
+        var changedKey: (account: String, previous: String?, staged: String?)?
         let trimmedKey = apiKey?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
         if updated.providerKind == .localHashing {
-            if clearAPIKey, let existingRef = existing.apiKeyRef {
-                try? keychainService.deleteSecret(service: KeychainConstants.embeddingService, account: existingRef)
-            }
             updated.apiKeyRef = nil
-        } else if clearAPIKey {
-            try? keychainService.deleteSecret(service: KeychainConstants.embeddingService, account: slot)
-            if updated.providerKind == existing.providerKind, let existingRef = existing.apiKeyRef {
-                try? keychainService.deleteSecret(service: KeychainConstants.embeddingService, account: existingRef)
+        } else if let slot = LoadEmbeddingSettingsUseCase.accountSlot(for: updated.providerKind, baseURL: updated.baseURL) {
+            let loader = LoadEmbeddingSettingsUseCase(repository: repository, keychainService: keychainService)
+            let saved = loader.resolvedAPIKeyRef(
+                for: updated.providerKind, fallbackRef: existing.apiKeyRef,
+                storedProviderKind: existing.providerKind, baseURL: updated.baseURL, storedBaseURL: existing.baseURL
+            )
+            if clearAPIKey {
+                if let saved {
+                    changedKey = (saved, try keychainService.readSecret(service: service, account: saved), nil)
+                    try keychainService.deleteSecret(service: service, account: saved)
+                }
+                updated.apiKeyRef = nil
+            } else if !trimmedKey.isEmpty {
+                changedKey = (slot, try keychainService.readSecret(service: service, account: slot), trimmedKey)
+                try keychainService.saveSecret(trimmedKey, service: service, account: slot)
+                updated.apiKeyRef = slot
+            } else {
+                updated.apiKeyRef = saved
             }
-            updated.apiKeyRef = nil
-        } else if !trimmedKey.isEmpty {
-            try keychainService.saveSecret(trimmedKey, service: KeychainConstants.embeddingService, account: slot)
-            updated.apiKeyRef = slot
-        } else if (try? keychainService.secretExists(service: KeychainConstants.embeddingService, account: slot)) == true {
-            updated.apiKeyRef = slot
-        } else if updated.providerKind == existing.providerKind,
-                  let existingRef = existing.apiKeyRef,
-                  (try? keychainService.secretExists(service: KeychainConstants.embeddingService, account: existingRef)) == true {
-            updated.apiKeyRef = existingRef
         } else {
-            updated.apiKeyRef = nil
+            throw AppError.validation("请输入有效的向量接口地址。")
         }
 
-        try await repository.save(updated)
+        do {
+            try await repository.save(updated)
+        } catch {
+            if let change = changedKey,
+               try keychainService.readSecret(service: service, account: change.account) == change.staged {
+                if let previous = change.previous {
+                    try keychainService.saveSecret(previous, service: service, account: change.account)
+                } else {
+                    try keychainService.deleteSecret(service: service, account: change.account)
+                }
+            }
+            throw error
+        }
         return updated
     }
 }

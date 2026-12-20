@@ -158,6 +158,7 @@ public enum NoteImageDataURIEncoder {
 ///
 /// BlockEditorView(
 ///     controller: controller,
+///     scope: .paperNote(note.id), title: note.title,
 ///     initialMarkdown: markdown,
 ///     onContentChange: { newMD in markdown = newMD },
 ///     onRequestImage: { /* 打开图片选择器 */ }
@@ -171,6 +172,10 @@ public enum NoteImageDataURIEncoder {
 struct BlockEditorView: View {
     /// 编辑器控制器，由上层持有并提供给视图
     @ObservedObject var controller: BlockEditorController
+    let scope: NoteEditorScope
+    let title: String
+    var isActive = true
+    var onRename: ((String) -> Void)?
 
     /// 初始 Markdown 内容（仅加载一次）
     let initialMarkdown: String
@@ -186,6 +191,7 @@ struct BlockEditorView: View {
 
     /// 点击页码引用链接跳转回调（接收 0-based pageIndex）
     var onJumpToPage: ((Int) -> Void)?
+    var onJumpToSource: ((ProjectReadingLocation) -> Void)?
 
     @Environment(\.colorScheme) private var colorScheme
 
@@ -194,12 +200,26 @@ struct BlockEditorView: View {
 
         BlockEditorRepresentable(
             controller: controller,
+            scope: scope, title: title, isActive: isActive, onRename: onRename,
             initialMarkdown: initialMarkdown,
             palette: BlockEditorPalette(tokens: tokens, colorScheme: colorScheme),
             onContentChange: onContentChange,
             onReady: onReady,
             onRequestImage: onRequestImage,
-            onJumpToPage: onJumpToPage
+            onJumpToPage: onJumpToPage,
+            onJumpToSource: onJumpToSource
         )
+        .id(scope.key)
+        .overlay {
+            if let error = controller.errorMessage {
+                VStack(spacing: 10) {
+                    Text(error).font(.callout).foregroundStyle(tokens.danger)
+                    Button("重新加载") { controller.retry(initialMarkdown) }
+                }
+                .padding()
+                .frame(maxWidth: .infinity, maxHeight: .infinity)
+                .background(tokens.backgroundPrimary)
+            }
+        }
     }
 }

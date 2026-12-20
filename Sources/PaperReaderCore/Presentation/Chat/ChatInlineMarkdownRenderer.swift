@@ -6,7 +6,7 @@
 //  运行：由 ChatPanelView 中的 MarkdownInlineContent 与 MarkdownMessageText 调用，在正文、标题、引用块、列表项与表格单元格中按实际字号与主题动态生成 AttributedString。
 //  输入：单块行内 Markdown 文本字符串、基础字号、字重及当前主题配色令牌。
 //  输出：结构化的 [InlineMarkdownNode] AST 与可直接交由 SwiftUI Text 渲染的 AttributedString。
-//  注意事项：严格区分普通编程标识符与数学表达式，保护货币金额（如 $100）不被误识别为公式，且仅放行安全链接协议（http/https/mailto/paperreader-page）。
+//  注意事项：严格区分普通编程标识符与数学表达式。页码及来源链接由消息视图校验并在应用内处理。
 //
 
 import Foundation
@@ -964,6 +964,17 @@ public enum ChatInlineMarkdownRenderer {
             case let .link(label, rawURL):
                 var next = context
                 next.activeLink = safeURL(from: rawURL)
+                if let url = next.activeLink, url.scheme == "paperreader-citation",
+                   let number = url.host.flatMap(Int.init), number > 0,
+                   plainText(from: label) == "【S\(number)】" {
+                    var citation = AttributedString("\u{202f}S\(number)\u{202f}")
+                    citation.font = .system(size: max(10, context.baseFontSize * 0.8), weight: .semibold, design: .rounded)
+                    citation.foregroundColor = context.textColor.opacity(0.78)
+                    citation.backgroundColor = context.codeBackgroundColor
+                    citation.link = url
+                    output += citation
+                    continue
+                }
                 append(label, context: next, to: &output)
             }
         }
@@ -973,7 +984,7 @@ public enum ChatInlineMarkdownRenderer {
         let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
         guard let url = URL(string: trimmed),
               let scheme = url.scheme?.lowercased(),
-              ["http", "https", "mailto", "paperreader-page"].contains(scheme) else {
+              ["http", "https", "mailto", "paperreader-page", "paperreader-citation"].contains(scheme) else {
             return nil
         }
         return url

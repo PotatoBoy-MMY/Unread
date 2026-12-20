@@ -18,6 +18,7 @@ public enum ContextReferenceType: String, Codable, Sendable {
 public enum PDFRendererKind: String, Codable, Sendable {
     case pdfKit
     case pdfJS
+    case text
 }
 
 public struct PDFSelectionContext: Identifiable, Equatable, Sendable {
@@ -59,6 +60,7 @@ public struct ContextReference: Identifiable, Codable, Equatable, Sendable {
     public let pageStart: Int?
     public let pageEnd: Int?
     public let quote: String
+    public let selectionRects: [NormalizedPDFRect]?
     public let createdAt: Date
 
     public init(
@@ -69,6 +71,7 @@ public struct ContextReference: Identifiable, Codable, Equatable, Sendable {
         pageStart: Int?,
         pageEnd: Int?,
         quote: String,
+        selectionRects: [NormalizedPDFRect]? = nil,
         createdAt: Date = Date()
     ) {
         self.id = id
@@ -78,6 +81,7 @@ public struct ContextReference: Identifiable, Codable, Equatable, Sendable {
         self.pageStart = pageStart
         self.pageEnd = pageEnd
         self.quote = quote
+        self.selectionRects = selectionRects
         self.createdAt = createdAt
     }
 
@@ -90,6 +94,7 @@ public struct ContextReference: Identifiable, Codable, Equatable, Sendable {
             pageStart: selection.pageRange?.lowerBound,
             pageEnd: selection.pageRange?.upperBound,
             quote: selection.selectedText,
+            selectionRects: selection.selectionRects.isEmpty ? nil : selection.selectionRects,
             createdAt: selection.createdAt
         )
     }

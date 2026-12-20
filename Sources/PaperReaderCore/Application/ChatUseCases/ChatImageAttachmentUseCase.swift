@@ -22,6 +22,7 @@ public struct ChatImageAttachmentUseCase: Sendable {
         data: Data,
         paperID: String?,
         caption: String? = nil,
+        sourceLocation: ProjectReadingLocation? = nil,
         fileExtension: String = "png"
     ) throws -> ChatMessageAttachment {
         let attachmentID = UUID().uuidString
@@ -38,7 +39,8 @@ public struct ChatImageAttachmentUseCase: Sendable {
             kind: .image,
             relativePath: relativePath,
             mimeType: mime,
-            sourceLabel: caption
+            sourceLabel: caption,
+            sourceLocation: sourceLocation
         )
     }
 

@@ -85,7 +85,7 @@ public struct RootView: View {
         let tokens = container.themeManager.tokens(for: colorScheme)
 
         HStack(spacing: 0) {
-            if !route.isReader {
+            if !route.isReader && !route.isProjectDetail {
                 sidebar(tokens: tokens)
                     .zIndex(1)
             }
@@ -105,6 +105,10 @@ public struct RootView: View {
                 .frame(width: 820, height: 560)
         }
         .environmentObject(container.themeManager)
+        .environmentObject(container.readingTimeTracker)
+        .onReceive(container.readingTimeTracker.saveErrors) { message in
+            libraryViewModel.errorMessage = message
+        }
         .task {
             folderTreeViewModel.onPaperMoved = { [weak libraryViewModel] in
                 Task {
@@ -128,10 +132,10 @@ public struct RootView: View {
             message: folderTreeViewModel.errorMessage ?? "",
             isPresented: folderTreeErrorBinding
         )
-        .onChange(of: folderTreeViewModel.selectedFolderID) { newID in
-            Task {
-                await libraryViewModel.selectFolder(newID)
-            }
+        .task(id: folderTreeViewModel.selectedFolderID) {
+            let newID = folderTreeViewModel.selectedFolderID
+            guard newID != libraryViewModel.selectedFolderID else { return }
+            await libraryViewModel.selectFolder(newID)
         }
         .onChange(of: route) { nextRoute in
             if !nextRoute.isReader && isImmersiveReadingMode {
@@ -294,7 +298,7 @@ public struct RootView: View {
                 NotificationCenter.default.post(name: .paperReaderFocusLibrarySearch, object: nil)
                 return
             }
-            guard route.isReader else {
+            guard route.isReader || route.isProjectDetail else {
                 return
             }
             AppCommandRelay.shared.request(.findInPDF)

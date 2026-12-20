@@ -120,13 +120,15 @@ public struct FormatAnnotationsAsMarkdownUseCase: Sendable {
         }
         var lines: [String] = ["## 《\(paperTitle)》阅读标注与书签汇总\n"]
         for item in sorted {
-            let pageNumber = item.pageIndex + 1
+            let page = ProjectSourceLink.pageMarkdown(
+                paperID: item.paperID, attachmentID: item.attachmentID, pageIndex: item.pageIndex
+            )
             switch item.kind {
             case .bookmark:
                 let label = item.comment.isEmpty ? (item.quote.isEmpty ? "阅读书签" : item.quote) : item.comment
-                lines.append("- **书签** [第 \(pageNumber) 页](paperreader-page://\(pageNumber))：\(label)")
+                lines.append("- **书签** \(page)：\(label)")
             case .highlight, .note:
-                lines.append("### [第 \(pageNumber) 页](paperreader-page://\(pageNumber)) · \(item.kind.displayName)（\(item.color.displayName)）")
+                lines.append("### \(page) · \(item.kind.displayName)（\(item.color.displayName)）")
                 if !item.quote.isEmpty {
                     let quoted = item.quote
                         .components(separatedBy: .newlines)

@@ -103,7 +103,11 @@ public final class ReaderViewModel: ObservableObject {
     @Published var searchDirection = 1
     @Published private(set) var navBackStack: [Int] = []
     @Published private(set) var navForwardStack: [Int] = []
-    @Published var isSplitScreenVisible = false
+    @Published var isSplitScreenVisible = false {
+        didSet {
+            if !isSplitScreenVisible { splitRequestToken = UUID() }
+        }
+    }
     @Published private(set) var splitScreenPaper: Paper?
     @Published private(set) var splitScreenAttachment: Attachment?
     @Published private(set) var splitScreenDocumentURL: URL?
@@ -125,7 +129,7 @@ public final class ReaderViewModel: ObservableObject {
     @Published private(set) var noteLoadRequest: NoteLoadRequest?
     /// 笔记防抖保存任务
     private var noteSaveTask: Task<Void, Never>?
-    private var hasUnsavedNoteChanges = false
+    @Published private(set) var hasUnsavedNoteChanges = false
     private var activeNoteLoadToken: UUID?
     private var activeSkillNoteToken: UUID?
     private let noteSaves = NoteSaveQueue()
@@ -192,7 +196,7 @@ public final class ReaderViewModel: ObservableObject {
     private let loadPaperSectionsUseCase: LoadPaperSectionsUseCase?
     private let resolvePDFReferencePreviewUseCase: ResolvePDFReferencePreviewUseCase?
     private let listPapersUseCase: ListPapersUseCase?
-    private let resolveAttachmentFileUseCase: ResolveAttachmentFileUseCase?
+    private var splitRequestToken = UUID()
     private let visualContextProvider: VisualContextProvider?
     private let chatImageAttachmentUseCase: ChatImageAttachmentUseCase?
     private let loadChatPreferencesUseCase: LoadChatPreferencesUseCase?
@@ -209,11 +213,14 @@ public final class ReaderViewModel: ObservableObject {
     private var fullTextTranslationTask: Task<Void, Never>?
     private var fullTextTranslationCompletionClearTask: Task<Void, Never>?
     private var saveReaderStateTask: Task<Void, Never>?
+    private var regionCaptureTask: Task<Void, Never>?
+    private var capturedLocation: ProjectReadingLocation?
     private var indexWarmTask: Task<Void, Never>?
     private var generateSkillNoteTask: Task<Void, Never>?
     private var noticeClearTask: Task<Void, Never>?
     private var savePreferencesTask: Task<Void, Never>?
     private var readerStateSaveGeneration = 0
+    private var lastSavedReaderState: ReaderState?
     private var attachmentSwitchToken = UUID()
     private var attachmentRefreshToken = UUID()
     private var activeTranslationRequestToken: UUID?
@@ -259,7 +266,7 @@ public final class ReaderViewModel: ObservableObject {
         loadPaperSectionsUseCase: LoadPaperSectionsUseCase? = nil,
         resolvePDFReferencePreviewUseCase: ResolvePDFReferencePreviewUseCase? = nil,
         listPapersUseCase: ListPapersUseCase? = nil,
-        resolveAttachmentFileUseCase: ResolveAttachmentFileUseCase? = nil,
+        resolveAttachmentFileUseCase _: ResolveAttachmentFileUseCase? = nil,
         visualContextProvider: VisualContextProvider? = nil,
         chatImageAttachmentUseCase: ChatImageAttachmentUseCase? = nil,
         loadChatPreferencesUseCase: LoadChatPreferencesUseCase? = nil,
@@ -305,7 +312,6 @@ public final class ReaderViewModel: ObservableObject {
         self.loadPaperSectionsUseCase = loadPaperSectionsUseCase
         self.resolvePDFReferencePreviewUseCase = resolvePDFReferencePreviewUseCase
         self.listPapersUseCase = listPapersUseCase
-        self.resolveAttachmentFileUseCase = resolveAttachmentFileUseCase
         self.visualContextProvider = visualContextProvider
         self.chatImageAttachmentUseCase = chatImageAttachmentUseCase
         self.loadChatPreferencesUseCase = loadChatPreferencesUseCase
@@ -361,6 +367,7 @@ public final class ReaderViewModel: ObservableObject {
         defer { if activeNoteLoadToken == token { activeNoteLoadToken = nil } }
         do {
             let note = try await createPaperNoteUseCase.execute(paperID: paperID, title: newNoteTitle.isEmpty ? nil : newNoteTitle)
+            NoteEditorScope.paperNote(note.id).remember(.outline)
             newNoteTitle = ""
             paperNotes.insert(note, at: 0)
             guard activeNoteLoadToken == token, !hasUnsavedNoteChanges else { return }
@@ -434,6 +441,7 @@ public final class ReaderViewModel: ObservableObject {
                 )
                 guard selectedNoteID == noteID else { return false }
                 if updated.id != noteID {
+                    NoteEditorScope.paperNote(updated.id).remember(NoteEditorScope.paperNote(noteID).mode(for: content))
                     paperNotes.insert(updated, at: 0)
                     selectedNoteID = updated.id
                     showTransientNotice("其他标签已修改原笔记，当前内容已保存到冲突副本")
@@ -454,20 +462,21 @@ public final class ReaderViewModel: ObservableObject {
     /// 重命名笔记标题（不改动正文内容）
     func renameNote(_ noteID: String, title: String) async {
         let trimmedTitle = title.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !trimmedTitle.isEmpty else {
-            return
-        }
-        do {
-            let updated = try await updatePaperNoteUseCase.execute(
-                noteID: noteID,
-                title: trimmedTitle,
-                content: nil
-            )
-            if let idx = paperNotes.firstIndex(where: { $0.id == noteID }) {
-                paperNotes[idx] = updated
+        guard !trimmedTitle.isEmpty else { return }
+        // 自动保存也会更新笔记元数据，串行执行，避免旧标题覆盖刚提交的改名。
+        _ = await noteSaves.perform { [self] in
+            do {
+                let updated = try await updatePaperNoteUseCase.execute(
+                    noteID: noteID, title: trimmedTitle, content: nil
+                )
+                if let idx = paperNotes.firstIndex(where: { $0.id == noteID }) {
+                    paperNotes[idx] = updated
+                }
+                return true
+            } catch {
+                errorMessage = error.localizedDescription
+                return false
             }
-        } catch {
-            errorMessage = error.localizedDescription
         }
     }
 
@@ -497,6 +506,7 @@ public final class ReaderViewModel: ObservableObject {
         }
         do {
             try await deletePaperNoteUseCase.execute(noteID: noteID)
+            NoteEditorScope.paperNote(noteID).forget()
             paperNotes.removeAll { $0.id == noteID }
             if selectedNoteID == noteID {
                 selectedNoteID = nil
@@ -560,6 +570,7 @@ public final class ReaderViewModel: ObservableObject {
                 )
                 try Task.checkCancellation()
                 guard let self, self.activeSkillNoteToken == token else { return }
+                NoteEditorScope.paperNote(generated.note.id).remember(.outline)
                 self.paperNotes.removeAll { $0.id == generated.note.id }
                 self.paperNotes.insert(generated.note, at: 0)
                 // 不抢走生成期间切换或编辑的笔记。
@@ -596,6 +607,7 @@ public final class ReaderViewModel: ObservableObject {
 
     deinit {
         sendTask?.cancel()
+        regionCaptureTask?.cancel()
         translationTask?.cancel()
         fullTextTranslationTask?.cancel()
         fullTextTranslationCompletionClearTask?.cancel()
@@ -609,7 +621,7 @@ public final class ReaderViewModel: ObservableObject {
         backfillAutoTitleTask?.cancel()
     }
 
-    public func load() async {
+    public func load(embeddedInProject: Bool = false) async {
         isLoading = true
         defer {
             isLoading = false
@@ -621,18 +633,25 @@ public final class ReaderViewModel: ObservableObject {
                 paperID: paperID,
                 attachmentID: attachmentID
             )
+            try Task.checkCancellation()
             paper = bundle.paper
             attachment = bundle.attachment
             allAttachments = bundle.attachments
             documentURL = bundle.fileURL
-            currentPage = pendingNavigationRequest?.page ?? initialPageOverride ?? bundle.readerState?.currentPage ?? 0
+            lastSavedReaderState = bundle.readerState
+            currentPage = max(0, pendingNavigationRequest?.page ?? initialPageOverride ?? bundle.readerState?.currentPage ?? 0)
+            if embeddedInProject, bundle.attachment.previewKind == .pdf, pendingNavigationRequest == nil {
+                pendingNavigationRequest = (currentPage, false)
+            }
             zoomScale = bundle.readerState?.zoomScale ?? 1.0
 
-            await loadNotes()
+            if !embeddedInProject { await loadNotes() }
             await reloadAnnotations()
             await reloadFallbackOutline()
             await reloadTranslationSettings()
             try Task.checkCancellation()
+            // 嵌入模式的会话、技能、笔记和检索预热由项目统一编排。
+            guard !embeddedInProject else { return }
 
             let projects: [ResearchProject]
             if let initialProjectID {
@@ -846,6 +865,12 @@ public final class ReaderViewModel: ObservableObject {
         let page = currentPage
         let zoom = zoomScale
         let total = pageCount
+        // 同一附件可同时出现在项目和单篇标签。后台未改动的标签退出时不能覆盖前台更新的进度。
+        if let last = lastSavedReaderState, last.attachmentID == attachmentID,
+           last.currentPage == page, last.zoomScale == zoom, total == 0 || last.totalPages == total {
+            return
+        }
+        let generation = readerStateSaveGeneration
 
         do {
             try await saveReaderStateUseCase.execute(
@@ -855,6 +880,12 @@ public final class ReaderViewModel: ObservableObject {
                 zoomScale: zoom,
                 totalPages: total
             )
+            if generation == readerStateSaveGeneration, self.attachment?.id == attachmentID {
+                lastSavedReaderState = ReaderState(
+                    paperID: paperID, attachmentID: attachmentID, currentPage: page,
+                    zoomScale: zoom, totalPages: total, updatedAt: Date()
+                )
+            }
         } catch {
             errorMessage = error.localizedDescription
         }
@@ -972,15 +1003,18 @@ public final class ReaderViewModel: ObservableObject {
     }
 
     func clipSelectionToCurrentNote() async {
-        guard let selectedContext else { return }
+        guard let selectedContext, selectedContext.paperID == paperID else { return }
         let quote = selectedContext.selectedText.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !quote.isEmpty else { return }
-        let pageNumber = (selectedContext.pageRange?.lowerBound ?? currentPage) + 1
+        let page = ProjectSourceLink.pageMarkdown(
+            paperID: paperID, attachmentID: selectedContext.attachmentID ?? attachment?.id,
+            pageIndex: selectedContext.pageRange?.lowerBound ?? currentPage
+        )
         var lines = quote
             .components(separatedBy: .newlines)
             .map { "> \($0)" }
             .joined(separator: "\n")
-        lines += "\n>\n> —— [第 \(pageNumber) 页](paperreader-page://\(pageNumber))"
+        lines += "\n>\n> —— \(page)"
         if let translation = translationResult?.translatedText.trimmingCharacters(in: .whitespacesAndNewlines),
            !translation.isEmpty {
             lines += "\n\n**译文**：\(translation)"
@@ -1002,6 +1036,7 @@ public final class ReaderViewModel: ObservableObject {
                     }
                 } else {
                     let note = try await createPaperNoteUseCase.execute(paperID: paperID, title: titleSuggestion)
+                    NoteEditorScope.paperNote(note.id).remember(.outline)
                     paperNotes.insert(note, at: 0)
                     selectedNoteID = note.id
                     savedNoteContent = ""
@@ -1417,6 +1452,16 @@ public final class ReaderViewModel: ObservableObject {
         currentPage = min(max(0, next), max(pageCount - 1, 0))
     }
 
+    func openReadingLocation(_ location: ProjectReadingLocation) async {
+        guard location.paperID == paperID,
+              let targetID = location.attachmentID ?? paper?.mainAttachmentID,
+              let target = allAttachments.first(where: { $0.id == targetID && $0.paperID == paperID }) else {
+            errorMessage = "在当前论文中找不到这份来源文件。"
+            return
+        }
+        await switchAttachment(target.id, targetPage: target.previewKind == .pdf ? location.pageIndex : nil)
+    }
+
     func openCitation(_ entry: ChatContextTraceEntry) {
         if entry.paperID == nil, let page = entry.pageStart {
             jumpToPage(page)
@@ -1466,6 +1511,7 @@ public final class ReaderViewModel: ObservableObject {
             guard token == attachmentSwitchToken, !Task.isCancelled else { return }
             closeFindBar()
             attachmentID = bundle.attachment.id
+            lastSavedReaderState = bundle.readerState
             attachment = bundle.attachment
             allAttachments = bundle.attachments
             pageCount = 0
@@ -1480,6 +1526,8 @@ public final class ReaderViewModel: ObservableObject {
             }
             zoomScale = bundle.readerState?.zoomScale ?? 1.0
             outlineItems = []
+            fallbackOutlineItems = []
+            annotations = []
             navBackStack = []
             navForwardStack = []
             clearSelection()
@@ -1523,6 +1571,7 @@ public final class ReaderViewModel: ObservableObject {
             if attachment?.id != bundle.attachment.id || documentURL != bundle.fileURL {
                 closeFindBar()
                 attachmentID = bundle.attachment.id
+                lastSavedReaderState = bundle.readerState
                 attachment = bundle.attachment
                 pageCount = 0
                 documentURL = bundle.fileURL
@@ -1530,6 +1579,8 @@ public final class ReaderViewModel: ObservableObject {
                 currentPage = bundle.readerState?.currentPage ?? 0
                 zoomScale = bundle.readerState?.zoomScale ?? 1.0
                 outlineItems = []
+                fallbackOutlineItems = []
+                annotations = []
                 navBackStack = []
                 navForwardStack = []
                 clearSelection()
@@ -1913,71 +1964,92 @@ public final class ReaderViewModel: ObservableObject {
     }
 
     func toggleRegionCropMode() {
-        isRegionCropMode.toggle()
-        if !isRegionCropMode {
-            capturedRegionPNGData = nil
-            regionCaptureRequest = nil
-        }
+        if isRegionCropMode { cancelRegionCrop() }
+        else { isRegionCropMode = true }
     }
 
     func cancelRegionCrop() {
         isRegionCropMode = false
+        resetRegionSelection()
+    }
+
+    func resetRegionSelection() {
+        regionCaptureTask?.cancel()
+        regionCaptureTask = nil
         capturedRegionPNGData = nil
+        capturedLocation = nil
         regionCaptureRequest = nil
     }
 
     func didCaptureRegionImage(_ data: Data?, fallbackNormalizedRect: NormalizedPDFRect? = nil) {
-        regionCaptureRequest = nil
+        resetRegionSelection()
+        capturedLocation = ProjectReadingLocation(paperID: paperID, attachmentID: attachment?.id, pageIndex: currentPage)
         if let data, !data.isEmpty {
             capturedRegionPNGData = data
             return
         }
         guard let fallbackNormalizedRect,
               let visualContextProvider else {
+            errorMessage = "截图失败，请重新框选。"
             return
         }
         let pid = paperID
         let attID = attachment?.id
         let page = currentPage
-        Task { [weak self] in
+        regionCaptureTask = Task { [weak self] in
             do {
-                let asset = try await visualContextProvider.renderPDFRegion(
+                let png = try await visualContextProvider.readerCropPNG(
                     paperID: pid,
                     attachmentID: attID,
                     pageIndex: page,
                     normalizedRect: fallbackNormalizedRect
                 )
-                let png = try Data(contentsOf: URL(fileURLWithPath: asset.filePath))
-                await visualContextProvider.release(asset: asset)
-                await MainActor.run {
-                    self?.capturedRegionPNGData = png
-                }
+                try Task.checkCancellation()
+                guard let self, isRegionCropMode, attachment?.id == attID else { return }
+                capturedRegionPNGData = png
+            } catch is CancellationError {
+                return
             } catch {
-                await MainActor.run {
-                    self?.errorMessage = error.localizedDescription
-                }
+                guard !Task.isCancelled, self?.isRegionCropMode == true else { return }
+                self?.errorMessage = error.localizedDescription
             }
         }
     }
 
     func attachCapturedRegionToChat() {
-        guard let data = capturedRegionPNGData,
-              let chatImageAttachmentUseCase else {
-            return
+        guard let data = capturedRegionPNGData else { return }
+        if addChatImage(data, caption: "第 \((capturedLocation?.pageIndex ?? currentPage) + 1) 页框选截图") {
+            cancelRegionCrop()
+        }
+    }
+
+    @discardableResult
+    func addChatImage(_ data: Data, caption: String? = nil) -> Bool {
+        guard !data.isEmpty, data.count <= 32 * 1024 * 1024 else {
+            errorMessage = "请选择不超过 32 MB 的有效图片。"
+            return false
+        }
+        guard let chatImageAttachmentUseCase else {
+            errorMessage = "图片附件服务不可用。"
+            return false
+        }
+        guard !isChangingChat else {
+            errorMessage = "正在切换对话，请稍后再添加图片。"
+            return false
         }
         do {
             let saved = try chatImageAttachmentUseCase.saveImage(
                 data: data,
                 paperID: paperID,
-                caption: "第 \(currentPage + 1) 页框选截图"
+                caption: caption
             )
             pendingChatImages.append(saved)
-            isRegionCropMode = false
-            capturedRegionPNGData = nil
             activeRightPanel = .chat
             isChatVisible = true
+            return true
         } catch {
             errorMessage = error.localizedDescription
+            return false
         }
     }
 
@@ -1986,9 +2058,12 @@ public final class ReaderViewModel: ObservableObject {
             return
         }
         let base64 = data.base64EncodedString()
-        let markdown = "![第 \(currentPage + 1) 页截图](data:image/png;base64,\(base64))\n\n> 来源：[第 \(currentPage + 1) 页](paperreader-page://\(currentPage + 1))"
-        isRegionCropMode = false
-        capturedRegionPNGData = nil
+        let page = capturedLocation?.pageIndex ?? currentPage
+        let source = ProjectSourceLink.pageMarkdown(
+            paperID: paperID, attachmentID: capturedLocation?.attachmentID ?? attachment?.id, pageIndex: page
+        )
+        let markdown = "![第 \(page + 1) 页截图](data:image/png;base64,\(base64))\n\n> 来源：\(source)"
+        cancelRegionCrop()
         await appendMarkdownToCurrentNote(
             titleSuggestion: "图表截图摘录",
             markdown: markdown,
@@ -1996,65 +2071,63 @@ public final class ReaderViewModel: ObservableObject {
         )
     }
 
-    func loadSplitScreenLibraryPapersIfNeeded() async {
-        guard splitScreenLibraryPapers.isEmpty, let listPapersUseCase else {
-            return
-        }
-        splitScreenLibraryPapers = (try? await listPapersUseCase.execute()) ?? []
-    }
-
-    func toggleSplitScreen() async {
-        if isSplitScreenVisible {
-            isSplitScreenVisible = false
-            return
-        }
-        isSplitScreenVisible = true
-        if let listPapersUseCase {
-            splitScreenLibraryPapers = (try? await listPapersUseCase.execute()) ?? []
-        }
-        if splitScreenDocumentURL == nil {
-            if let alternateAttachment = allAttachments.first(where: { $0.id != attachment?.id && $0.previewKind == .pdf }) {
-                await loadSplitScreenAttachment(alternateAttachment)
-            } else if let currentAtt = attachment, let currentURL = documentURL {
-                splitScreenPaper = paper
-                splitScreenAttachment = currentAtt
-                splitScreenDocumentURL = currentURL
-                splitScreenPage = currentPage
-            }
-        }
-    }
-
-    func loadSplitScreenAttachment(_ targetAttachment: Attachment) async {
-        await loadSplitScreenLibraryPapersIfNeeded()
-        guard let resolveAttachmentFileUseCase else {
-            if let paper,
-               let bundle = try? await loadPaperForReadingUseCase.execute(paperID: paper.id, attachmentID: targetAttachment.id) {
-                splitScreenPaper = bundle.paper
-                splitScreenAttachment = bundle.attachment
-                splitScreenDocumentURL = bundle.fileURL
-                splitScreenPage = 0
-            }
-            return
-        }
+    func loadSplitScreenLibraryPapers() async {
+        guard let listPapersUseCase else { return }
         do {
-            let fileURL = try resolveAttachmentFileUseCase.execute(attachment: targetAttachment)
-            splitScreenPaper = paper
-            splitScreenAttachment = targetAttachment
-            splitScreenDocumentURL = fileURL
-            splitScreenPage = 0
+            let papers = try await listPapersUseCase.execute()
+            guard isSplitScreenVisible, !Task.isCancelled else { return }
+            splitScreenLibraryPapers = papers
         } catch {
+            guard isSplitScreenVisible, !Task.isCancelled else { return }
             errorMessage = error.localizedDescription
         }
     }
 
-    func loadSplitScreenPaper(_ targetPaper: Paper) async {
+    func toggleSplitScreen() async {
+        isSplitScreenVisible.toggle()
+        guard isSplitScreenVisible, splitScreenDocumentURL == nil else { return }
+        if let alternate = allAttachments.first(where: { $0.id != attachment?.id && $0.previewKind == .pdf }) {
+            await loadSplitScreenAttachment(alternate)
+        } else if let attachment, let documentURL {
+            splitScreenPaper = paper
+            splitScreenAttachment = attachment
+            splitScreenDocumentURL = documentURL
+            splitScreenPage = currentPage
+            splitScreenPageCount = pageCount
+            splitScreenZoomScale = zoomScale
+        }
+    }
+
+    func loadSplitScreenAttachment(_ target: Attachment) async {
+        guard target.paperID == paperID else { return }
+        await loadSplitScreenDocument(paperID: target.paperID, attachmentID: target.id)
+    }
+
+    func loadSplitScreenPaper(_ target: Paper) async {
+        await loadSplitScreenDocument(paperID: target.id, attachmentID: nil)
+    }
+
+    private func loadSplitScreenDocument(paperID: String, attachmentID: String?) async {
+        guard isSplitScreenVisible else { return }
+        let token = UUID()
+        splitRequestToken = token
         do {
-            let bundle = try await loadPaperForReadingUseCase.execute(paperID: targetPaper.id, attachmentID: nil)
+            let bundle = try await loadPaperForReadingUseCase.execute(
+                paperID: paperID, attachmentID: attachmentID, recordOpen: false
+            )
+            guard token == splitRequestToken, !Task.isCancelled else { return }
+            guard bundle.attachment.previewKind == .pdf else {
+                throw AppError.validation("分屏对照需要 PDF 文件。")
+            }
+            guard splitScreenAttachment?.id != bundle.attachment.id || splitScreenDocumentURL != bundle.fileURL else { return }
             splitScreenPaper = bundle.paper
             splitScreenAttachment = bundle.attachment
             splitScreenDocumentURL = bundle.fileURL
             splitScreenPage = bundle.readerState?.currentPage ?? 0
+            splitScreenPageCount = bundle.readerState?.totalPages ?? 0
+            splitScreenZoomScale = bundle.readerState?.zoomScale ?? 1
         } catch {
+            guard token == splitRequestToken, !Task.isCancelled else { return }
             errorMessage = error.localizedDescription
         }
     }

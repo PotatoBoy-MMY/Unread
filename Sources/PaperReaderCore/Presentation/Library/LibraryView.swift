@@ -31,36 +31,41 @@ struct LibraryView: View {
     @State private var isLibraryDropTargeted = false
     @State private var isShowingIdentifierImportSheet = false
     @State private var identifierInput = ""
+    @State private var identifierTask: Task<Void, Never>?
+    @State private var identifierError: String?
     @State private var expandedPaperIDs: Set<String> = []
     @State private var renamingPaperID: String?
     @State private var inspectorDragStartWidth: Double?
 
-    private static let inspectorWidths: ClosedRange<Double> = 260...460
-
-    private var clampedInspectorWidth: Double {
-        min(max(inspectorWidth, Self.inspectorWidths.lowerBound), Self.inspectorWidths.upperBound)
+    static func inspectorWidth(preferred: Double, available: CGFloat) -> CGFloat {
+        // 为标题、累计时长和完整的三段阅读状态条留出空间。
+        let maxWidth = max(260, min(460, available - PaperReadingStatusSliderGeometry.trackWidth - 184 - 80))
+        return min(max(preferred, 260), maxWidth)
     }
 
     var body: some View {
         let tokens = themeManager.tokens(for: colorScheme)
 
-        VStack(alignment: .leading, spacing: 0) {
-            toolbar(tokens: tokens)
-            PaperDivider(tokens: tokens, strength: .standard)
-            filterBar(tokens: tokens)
-            PaperDivider(tokens: tokens, strength: .subtle)
-            HStack(spacing: 0) {
-                paperList(tokens: tokens)
-                    .frame(maxWidth: .infinity, maxHeight: .infinity)
+        GeometryReader { geometry in
+            let width = geometry.size.width
+            VStack(alignment: .leading, spacing: 0) {
+                toolbar(tokens: tokens, available: width)
+                PaperDivider(tokens: tokens, strength: .standard)
+                filterBar(tokens: tokens, available: width)
+                PaperDivider(tokens: tokens, strength: .subtle)
+                HStack(spacing: 0) {
+                    paperList(tokens: tokens)
+                        .frame(minWidth: 0, maxWidth: .infinity, maxHeight: .infinity)
 
-                if isInspectorVisible {
-                    inspectorResizeHandle(tokens: tokens)
-                        .zIndex(1)
-                    inspector(tokens: tokens)
-                        .frame(width: CGFloat(clampedInspectorWidth))
+                    if isInspectorVisible {
+                        inspectorResizeHandle(tokens: tokens, available: width)
+                            .zIndex(1)
+                        inspector(tokens: tokens)
+                            .frame(width: Self.inspectorWidth(preferred: inspectorWidth, available: width))
+                    }
                 }
+                .paperAnimation(PaperMotion.standard, value: isInspectorVisible)
             }
-            .paperAnimation(PaperMotion.standard, value: isInspectorVisible)
         }
         .background(tokens.backgroundPrimary)
         .task {
@@ -95,7 +100,7 @@ struct LibraryView: View {
             PaperMetadataEditorSheet(
                 item: item,
                 onSave: { title, authors, year, venue, doi, abstract, tags, status in
-                    await viewModel.updateMetadata(
+                    let saved = await viewModel.updateMetadata(
                         paperID: item.paper.id,
                         title: title,
                         authors: authors,
@@ -106,14 +111,23 @@ struct LibraryView: View {
                         tags: tags,
                         readingStatus: status
                     )
+                    if !saved {
+                        let error = viewModel.errorMessage ?? "保存题录失败。"
+                        viewModel.errorMessage = nil
+                        throw AppError.validation(error)
+                    }
                 },
-                onEnrich: { query in
-                    await viewModel.enrichMetadata(paperID: item.paper.id, queryOverride: query)
+                onEnrich: { draft, query in
+                    try await viewModel.previewMetadata(draft, query: query)
                 }
             )
         }
         .sheet(isPresented: $isShowingIdentifierImportSheet) {
             identifierImportSheet(tokens: tokens)
+                .onDisappear {
+                    identifierTask?.cancel()
+                    identifierTask = nil
+                }
         }
         .onReceive(NotificationCenter.default.publisher(for: .paperReaderProjectsDidChange)) { _ in
             Task {
@@ -129,29 +143,39 @@ struct LibraryView: View {
         .paperErrorAlert("操作失败", message: viewModel.errorMessage ?? "", isPresented: errorBinding)
     }
 
-    private func toolbar(tokens: ThemeTokens) -> some View {
-        HStack(spacing: 12) {
+    private func toolbar(tokens: ThemeTokens, available: CGFloat) -> some View {
+        let compact = available < 700
+        return HStack(spacing: compact ? 8 : 12) {
             Text("论文库")
                 .font(.title2.weight(.semibold))
                 .foregroundStyle(tokens.textPrimary)
+                .fixedSize()
 
             if let progress = viewModel.importProgress {
                 ProgressView().controlSize(.small)
                 Text(progress).font(.caption.monospacedDigit()).foregroundStyle(tokens.textSecondary)
+                    .lineLimit(1).truncationMode(.head).help(progress)
+                    .frame(maxWidth: .infinity, alignment: .leading)
             } else if let notice = viewModel.statusNoticeMessage {
                 Text(notice)
                     .font(.caption.weight(.medium))
                     .foregroundStyle(tokens.success)
+                    .lineLimit(1)
+                    .truncationMode(.tail)
+                    .help(notice)
                     .padding(.horizontal, 10)
                     .padding(.vertical, 4)
                     .background(tokens.success.opacity(0.12), in: Capsule(style: .continuous))
+                    .frame(maxWidth: .infinity, alignment: .leading)
             }
 
-            Spacer()
+            if viewModel.statusNoticeMessage == nil && viewModel.importProgress == nil {
+                Spacer(minLength: 0)
+            }
 
             PaperMenuButton(
                 tokens: tokens,
-                title: "导出文献",
+                title: compact ? "导出" : "导出文献",
                 systemImage: "square.and.arrow.up",
                 prominence: .secondary,
                 size: .regular
@@ -167,11 +191,15 @@ struct LibraryView: View {
 
             Button {
                 identifierInput = ""
+                identifierError = nil
                 isShowingIdentifierImportSheet = true
             } label: {
-                Label("DOI / arXiv 导入", systemImage: "link.badge.plus")
+                Label(compact ? "DOI / arXiv" : "DOI / arXiv 导入", systemImage: "link.badge.plus")
             }
             .buttonStyle(PaperGlassButtonStyle(.secondary))
+            .fixedSize()
+            .help("通过 DOI 或 arXiv 导入")
+            .accessibilityLabel("通过 DOI 或 arXiv 导入")
 
             Button {
                 choosePDF()
@@ -179,6 +207,7 @@ struct LibraryView: View {
                 Label("导入 PDF", systemImage: "plus")
             }
             .buttonStyle(PaperGlassButtonStyle(.primary))
+            .fixedSize()
 
             Button {
                 isInspectorVisible.toggle()
@@ -201,12 +230,12 @@ struct LibraryView: View {
         .background(tokens.backgroundPrimary)
     }
 
-    private func filterBar(tokens: ThemeTokens) -> some View {
+    private func filterBar(tokens: ThemeTokens, available: CGFloat) -> some View {
         HStack(spacing: 10) {
             HStack(spacing: 6) {
                 Image(systemName: "magnifyingglass")
                     .foregroundStyle(tokens.textTertiary)
-                TextField("搜索标题、作者、期刊、DOI 或标签…", text: $viewModel.filterCriteria.searchQuery)
+                TextField(available < 700 ? "搜索论文" : "搜索标题、作者、期刊、DOI 或标签…", text: $viewModel.filterCriteria.searchQuery)
                     .textFieldStyle(.plain)
                     .focused($searchFocused)
                     .onExitCommand {
@@ -274,14 +303,14 @@ struct LibraryView: View {
             }
             .help("按阅读状态筛选")
 
-            if !viewModel.availableTags.isEmpty {
+            if viewModel.showsTagFilter {
                 PaperMenuButton(
                     tokens: tokens,
                     title: viewModel.filterCriteria.selectedTag ?? "标签筛选",
                     systemImage: "tag",
                     prominence: viewModel.filterCriteria.selectedTag == nil ? .secondary : .primary,
                     size: .small,
-                    maxLabelWidth: 140
+                    maxLabelWidth: min(140, max(65, available - 545))
                 ) {
                     Button {
                         viewModel.filterCriteria.selectedTag = nil
@@ -305,7 +334,7 @@ struct LibraryView: View {
                         }
                     }
                 }
-                .help("按标签筛选")
+                .help(viewModel.filterCriteria.selectedTag ?? "按标签筛选")
             }
 
             PaperMenuButton(
@@ -379,6 +408,11 @@ struct LibraryView: View {
         if viewModel.isLoading && viewModel.items.isEmpty {
             ProgressView()
                 .frame(maxWidth: .infinity, maxHeight: .infinity)
+        } else if viewModel.listLoadFailed {
+            PaperEmptyState(tokens: tokens, systemImage: "exclamationmark.triangle", title: "论文列表加载失败", message: nil) {
+                Button("重新加载") { Task { await viewModel.load() } }
+                    .buttonStyle(PaperGlassButtonStyle(.secondary))
+            }
         } else if viewModel.allItems.isEmpty {
             PaperEmptyState(
                 tokens: tokens,
@@ -401,7 +435,7 @@ struct LibraryView: View {
                 message: nil
             ) {
                 Button("清除筛选") {
-                    viewModel.filterCriteria = LibraryFilterCriteria()
+                    viewModel.clearFilters()
                 }
                 .buttonStyle(PaperGlassButtonStyle(.secondary))
             }
@@ -429,7 +463,7 @@ struct LibraryView: View {
             isExpanded: expandedPaperIDs.contains(item.id),
             isDropTargeted: dropTargetPaperID == item.id,
             isEditingTitle: renamingPaperID == item.id,
-            isEnriching: viewModel.isEnrichingPaperID == item.id,
+            isEnriching: viewModel.enrichingPaperIDs.contains(item.id),
             onToggleExpanded: { toggleExpanded(item.id) },
             onSelect: { viewModel.selectPaper(item.id) },
             onOpenPaper: { openResult(item.paper) },
@@ -526,7 +560,7 @@ struct LibraryView: View {
             tokens: tokens,
             fullTextSnippet: item.flatMap { viewModel.searchMatches[$0.id]?.snippet },
             onOpenMatch: openResult,
-            isEnriching: item.map { viewModel.isEnrichingPaperID == $0.id } ?? false,
+            isEnriching: item.map { viewModel.enrichingPaperIDs.contains($0.id) } ?? false,
             onClose: { isInspectorVisible = false },
             onOpenPaper: onOpenPaper,
             onEditMetadata: { viewModel.editingMetadataItem = $0 },
@@ -548,7 +582,7 @@ struct LibraryView: View {
         .id(item?.id)
     }
 
-    private func inspectorResizeHandle(tokens: ThemeTokens) -> some View {
+    private func inspectorResizeHandle(tokens: ThemeTokens, available: CGFloat) -> some View {
         PaperHorizontalResizeHandle(
             tokens: tokens,
             layoutWidth: 1,
@@ -556,16 +590,16 @@ struct LibraryView: View {
             helpText: "拖动调整信息栏宽度",
             accessibilityLabel: "调整信息栏宽度",
             onDragBegan: {
-                inspectorDragStartWidth = clampedInspectorWidth
+                inspectorDragStartWidth = Self.inspectorWidth(preferred: inspectorWidth, available: available)
             },
             onDragChanged: { deltaX in
-                let startWidth = inspectorDragStartWidth ?? clampedInspectorWidth
+                let startWidth = inspectorDragStartWidth ?? Self.inspectorWidth(preferred: inspectorWidth, available: available)
                 inspectorDragStartWidth = startWidth
                 let width = startWidth - Double(deltaX)
                 var transaction = Transaction()
                 transaction.disablesAnimations = true
                 withTransaction(transaction) {
-                    inspectorWidth = min(max(width, Self.inspectorWidths.lowerBound), Self.inspectorWidths.upperBound)
+                    inspectorWidth = Self.inspectorWidth(preferred: width, available: available)
                 }
             },
             onDragEnded: {
@@ -636,8 +670,9 @@ struct LibraryView: View {
 
         if panel.runModal() == .OK {
             let urls = panel.urls
+            let folderID = viewModel.selectedFolderID
             Task {
-                await viewModel.importPDFs(from: urls)
+                await viewModel.importPDFs(from: urls, targetFolderID: folderID)
             }
         }
     }
@@ -665,11 +700,12 @@ struct LibraryView: View {
     }
 
     private func importDroppedPDFsToLibrary(_ providers: [NSItemProvider]) -> Bool {
+        let folderID = viewModel.selectedFolderID
         DroppedFileURLLoader.loadFileURLs(from: providers) { urls in
             let pdfURLs = urls.filter { $0.pathExtension.lowercased() == "pdf" }
             guard !pdfURLs.isEmpty else { return }
             Task {
-                await viewModel.importPDFs(from: pdfURLs)
+                await viewModel.importPDFs(from: pdfURLs, targetFolderID: folderID)
             }
         }
         return true
@@ -700,13 +736,23 @@ struct LibraryView: View {
 
     private func identifierImportSheet(tokens: ThemeTokens) -> some View {
         let submitAction: () -> Void = {
-            guard !viewModel.isImportingIdentifier,
+            guard identifierTask == nil, !viewModel.isImportingIdentifier,
                   !identifierInput.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else {
                 return
             }
-            Task {
-                if await viewModel.importFromIdentifier(identifierInput) {
+            let input = identifierInput
+            let folderID = viewModel.selectedFolderID
+            identifierError = nil
+            identifierTask = Task {
+                guard !Task.isCancelled else { return }
+                let saved = await viewModel.importFromIdentifier(input, targetFolderID: folderID)
+                guard !Task.isCancelled else { return }
+                identifierTask = nil
+                if saved {
                     isShowingIdentifierImportSheet = false
+                } else {
+                    identifierError = viewModel.errorMessage ?? "未能导入这篇论文。"
+                    viewModel.errorMessage = nil
                 }
             }
         }
@@ -738,10 +784,19 @@ struct LibraryView: View {
                     onSubmit: submitAction
                 )
             }
+            .disabled(identifierTask != nil)
+
+            if let identifierError {
+                Text(identifierError)
+                    .font(.callout)
+                    .foregroundStyle(tokens.danger)
+                    .fixedSize(horizontal: false, vertical: true)
+            }
 
             HStack(spacing: PaperSpacing.sm) {
                 Spacer()
                 Button("取消") {
+                    identifierTask?.cancel()
                     isShowingIdentifierImportSheet = false
                 }
                 .buttonStyle(PaperGlassButtonStyle(.secondary))
@@ -877,6 +932,8 @@ private struct PaperRowView: View {
                 enrichmentIndicator
             } else {
                 titleTarget
+                PaperReadingTimeLabel(paper: item.paper, tokens: tokens)
+                    .fixedSize()
                 PaperReadingStatusSlider(
                     status: item.paper.readingStatus,
                     tokens: tokens,

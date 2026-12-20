@@ -172,11 +172,14 @@ struct PaperInspectorView: View {
 
     private func readingSection(for item: PaperLibraryItem) -> some View {
         section("阅读状态与进度") {
-            PaperReadingStatusSlider(
-                status: item.paper.readingStatus,
-                tokens: tokens
-            ) { status in
-                onSetReadingStatus(status, item.paper.id)
+            HStack(spacing: PaperSpacing.sm) {
+                PaperReadingStatusSlider(
+                    status: item.paper.readingStatus,
+                    tokens: tokens
+                ) { status in
+                    onSetReadingStatus(status, item.paper.id)
+                }
+                PaperReadingTimeLabel(paper: item.paper, tokens: tokens)
             }
             if let state = item.readerState, let progress = state.progressFraction {
                 ProgressView(value: progress)

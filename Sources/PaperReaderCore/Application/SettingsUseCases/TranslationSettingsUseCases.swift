@@ -120,7 +120,8 @@ public struct SaveTranslationSettingsUseCase: Sendable {
         llmMaxTokens: Int? = nil,
         glossary: [TranslationGlossaryEntry]? = nil,
         enableOCRFallback: Bool? = nil,
-        llmAPIProtocol: LLMAPIProtocol? = nil
+        llmAPIProtocol: LLMAPIProtocol? = nil,
+        retainExistingLLMKey: Bool = true
     ) async throws -> TranslationSettings {
         let targetLanguage = targetLanguage.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !targetLanguage.isEmpty else {
@@ -128,46 +129,58 @@ public struct SaveTranslationSettingsUseCase: Sendable {
         }
 
         let existing = try await repository.load()
+        let provider = llmProviderKind ?? existing.llmProviderKind
+        let normalizedBase = llmBaseURL?.trimmingCharacters(in: .whitespacesAndNewlines).emptyAsNil
+        let address = llmBaseURL == nil && provider == existing.llmProviderKind ? existing.llmBaseURL : normalizedBase
+        let msAddress = microsoftEndpointURL == nil ? existing.microsoftEndpointURL
+            : microsoftEndpointURL?.trimmingCharacters(in: .whitespacesAndNewlines).emptyAsNil
+        var staged: [String] = []
+        var committed = false
+        defer {
+            if !committed {
+                for account in staged { try? keychainService?.deleteSecret(service: KeychainConstants.translationService, account: account) }
+            }
+        }
         let apiKeyRef: String?
         if let apiKey = llmAPIKey?.trimmingCharacters(in: .whitespacesAndNewlines), !apiKey.isEmpty {
             guard let keychainService else {
                 throw AppError.credential("Keychain 服务不可用。")
             }
-            let account = "translation-llm-api-key"
+            let account = existing.llmAPIKeyRef == nil ? "translation-llm-api-key" : "translation-llm-\(UUID().uuidString)"
             try keychainService.saveSecret(apiKey, service: KeychainConstants.translationService, account: account)
+            staged.append(account)
             apiKeyRef = account
         } else {
-            apiKeyRef = existing.llmAPIKeyRef
+            apiKeyRef = retainExistingLLMKey && existing.matchesLLMEndpoint(provider: provider, address: address)
+                ? existing.llmAPIKeyRef : nil
         }
 
         let resolvedMicrosoftAPIKeyRef: String?
         if clearMicrosoftAPIKey {
-            if let existingRef = existing.microsoftAPIKeyRef, let keychainService {
-                try keychainService.deleteSecret(service: KeychainConstants.translationService, account: existingRef)
-            }
             resolvedMicrosoftAPIKeyRef = nil
         } else if let msKey = microsoftAPIKey?.trimmingCharacters(in: .whitespacesAndNewlines), !msKey.isEmpty {
             guard let keychainService else {
                 throw AppError.credential("Keychain 服务不可用。")
             }
-            let account = "translation-microsoft-api-key"
+            let account = existing.microsoftAPIKeyRef == nil ? "translation-microsoft-api-key" : "translation-microsoft-\(UUID().uuidString)"
             try keychainService.saveSecret(msKey, service: KeychainConstants.translationService, account: account)
+            staged.append(account)
             resolvedMicrosoftAPIKeyRef = account
         } else {
-            resolvedMicrosoftAPIKeyRef = existing.microsoftAPIKeyRef
+            resolvedMicrosoftAPIKeyRef = ServiceEndpoint.matches(
+                existing.microsoftEndpointURL, msAddress, fallback: TranslationSettings.defaultMicrosoftEndpointURL
+            ) ? existing.microsoftAPIKeyRef : nil
         }
 
-        let normalizedMicrosoftEndpoint = microsoftEndpointURL?.trimmingCharacters(in: .whitespacesAndNewlines).emptyAsNil
         let normalizedMicrosoftRegion = microsoftRegion?.trimmingCharacters(in: .whitespacesAndNewlines).emptyAsNil
-        let normalizedBaseURL = llmBaseURL?.trimmingCharacters(in: .whitespacesAndNewlines).emptyAsNil
         let settings = TranslationSettings(
             serviceKind: serviceKind,
             targetLanguage: targetLanguage,
-            microsoftEndpointURL: microsoftEndpointURL == nil ? existing.microsoftEndpointURL : normalizedMicrosoftEndpoint,
+            microsoftEndpointURL: msAddress,
             microsoftRegion: microsoftRegion == nil ? existing.microsoftRegion : normalizedMicrosoftRegion,
             microsoftAPIKeyRef: resolvedMicrosoftAPIKeyRef,
-            llmProviderKind: llmProviderKind ?? existing.llmProviderKind,
-            llmBaseURL: llmBaseURL == nil ? existing.llmBaseURL : normalizedBaseURL,
+            llmProviderKind: provider,
+            llmBaseURL: address,
             llmModelName: llmModelName?.trimmingCharacters(in: .whitespacesAndNewlines) ?? existing.llmModelName,
             llmAPIKeyRef: apiKeyRef,
             llmTemperature: llmTemperature ?? existing.llmTemperature,
@@ -177,6 +190,13 @@ public struct SaveTranslationSettingsUseCase: Sendable {
             llmAPIProtocol: llmAPIProtocol ?? existing.llmAPIProtocol
         )
         try await repository.save(settings)
+        committed = true
+        if let old = existing.llmAPIKeyRef, old != settings.llmAPIKeyRef {
+            try? keychainService?.deleteSecret(service: KeychainConstants.translationService, account: old)
+        }
+        if let old = existing.microsoftAPIKeyRef, old != settings.microsoftAPIKeyRef {
+            try keychainService?.deleteSecret(service: KeychainConstants.translationService, account: old)
+        }
         return settings
     }
 }

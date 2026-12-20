@@ -237,14 +237,14 @@ struct FolderTreeNodeView: View {
             }
 
             guard let provider = providers.first else { return false }
-            let keepInSource = NSEvent.modifierFlags.contains(.option)
+            let sourceID = NSEvent.modifierFlags.contains(.option) ? nil : viewModel.selectedFolderID
             _ = provider.loadObject(ofClass: NSString.self) { nsString, _ in
                 if let paperID = nsString as? String {
                     Task {
                         await viewModel.movePaper(
                             paperID: paperID,
-                            toFolderID: node.id,
-                            keepInSource: keepInSource
+                            fromFolderID: sourceID,
+                            toFolderID: node.id
                         )
                     }
                 }

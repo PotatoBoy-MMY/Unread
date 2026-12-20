@@ -92,6 +92,30 @@ public final class LocalFileStorageService: FileStorageService, @unchecked Senda
         return (url, try Data(contentsOf: url, options: .mappedIfSafe))
     }
 
+    static func browserConnectorExtensionURL() -> URL? {
+        let fm = FileManager.default
+        var candidates: [URL] = []
+
+        if let resourceURL = Bundle.main.resourceURL {
+            candidates.append(resourceURL.appendingPathComponent("ChromeExtension/PaperReaderConnector", isDirectory: true))
+        }
+        candidates.append(
+            URL(fileURLWithPath: fm.currentDirectoryPath, isDirectory: true)
+                .appendingPathComponent("ChromeExtension/PaperReaderConnector", isDirectory: true)
+        )
+
+        var cursor = URL(fileURLWithPath: #filePath)
+        for _ in 0..<6 {
+            cursor = cursor.deletingLastPathComponent()
+            candidates.append(cursor.appendingPathComponent("ChromeExtension/PaperReaderConnector", isDirectory: true))
+        }
+
+        for candidate in candidates where fm.fileExists(atPath: candidate.appendingPathComponent("manifest.json").path) {
+            return candidate
+        }
+        return nil
+    }
+
     static func readAttachment(at url: URL, limit: Int) throws -> Data {
         let handle = try FileHandle(forReadingFrom: url)
         defer { try? handle.close() }

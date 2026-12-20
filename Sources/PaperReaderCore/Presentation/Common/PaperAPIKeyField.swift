@@ -148,7 +148,7 @@ public struct PaperAPIKeyField: View {
     }
 
     private func pasteFromClipboard() {
-        guard let raw = NSPasteboard.general.string(forType: .string),
+        guard let raw = PaperPasteboardText.read(from: .general),
               let sanitized = APIKeyPasteSanitizer.sanitizePastedText(raw) else {
             return
         }
@@ -166,6 +166,7 @@ private protocol APIKeyPasteableField: NSTextField {
 }
 
 private struct AppKitAPIKeyTextField<Field: APIKeyPasteableField>: NSViewRepresentable {
+    @Environment(\.isEnabled) private var isEnabled
     let placeholder: String
     @Binding var text: String
     var autoFocus: Bool = false
@@ -179,15 +180,17 @@ private struct AppKitAPIKeyTextField<Field: APIKeyPasteableField>: NSViewReprese
     func makeNSView(context: Context) -> APIKeyContainerView<Field> {
         let field = Field()
         field.configureAPIKeyAppearance(placeholder: placeholder)
+        field.isEnabled = isEnabled
         field.delegate = context.coordinator
         field.stringValue = text
         bindCallbacks(field: field, coordinator: context.coordinator)
-        return APIKeyContainerView(textField: field, shouldAutoFocus: autoFocus)
+        return APIKeyContainerView(textField: field, shouldAutoFocus: autoFocus && isEnabled)
     }
 
     func updateNSView(_ nsView: APIKeyContainerView<Field>, context: Context) {
         context.coordinator.updateBindings(text: $text, onPaste: onPaste, onSubmit: onSubmit)
-        nsView.shouldAutoFocus = autoFocus
+        nsView.textField.isEnabled = isEnabled
+        nsView.shouldAutoFocus = autoFocus && isEnabled
         nsView.attemptAutoFocusIfNeeded()
         let field = nsView.textField
         bindCallbacks(field: field, coordinator: context.coordinator)
@@ -253,7 +256,8 @@ private final class APIKeyContainerView<Field: NSTextField>: NSView {
         }
         hasAutoFocused = true
         DispatchQueue.main.async { [weak self, weak targetWindow] in
-            guard let self, let targetWindow, self.window === targetWindow else {
+            guard let self, self.shouldAutoFocus, self.textField.isEnabled,
+                  let targetWindow, self.window === targetWindow else {
                 return
             }
             targetWindow.makeFirstResponder(self.textField)
@@ -390,8 +394,9 @@ private extension NSTextField {
         guard event.type == .keyDown else {
             return false
         }
-        guard let window,
-              window.firstResponder === self || window.firstResponder === currentEditor() else {
+        guard isEnabled, isEditable, !isHiddenOrHasHiddenAncestor, let window,
+              let responder = window.firstResponder,
+              responder === self || responder === currentEditor() else {
             return false
         }
         let modifiers = event.modifierFlags.intersection(.deviceIndependentFlagsMask)
@@ -405,10 +410,9 @@ private extension NSTextField {
         let isShift = modifiers.contains(.shift)
         switch key {
         case "v" where !isShift:
-            guard let raw = NSPasteboard.general.string(forType: .string),
-                  let sanitized = APIKeyPasteSanitizer.sanitizePastedText(raw) else {
-                return true
-            }
+            guard (currentEditor() as? NSTextView)?.hasMarkedText() != true,
+                  let raw = PaperPasteboardText.read(from: .general) else { return false }
+            guard let sanitized = APIKeyPasteSanitizer.sanitizePastedText(raw) else { return true }
             if let editor = currentEditor() as? NSTextView {
                 let range = editor.selectedRange()
                 if editor.shouldChangeText(in: range, replacementString: sanitized) {

@@ -14,8 +14,8 @@ import SwiftUI
 
 struct PaperMetadataEditorSheet: View {
     let item: PaperLibraryItem
-    let onSave: (String, [String], Int?, String?, String?, String?, [String], PaperReadingStatus) async -> Bool
-    let onEnrich: (String?) async -> Paper?
+    let onSave: (String, [String], Int?, String?, String?, String?, [String], PaperReadingStatus) async throws -> Void
+    let onEnrich: (Paper, String?) async throws -> Paper
 
     @Environment(\.dismiss) private var dismiss
     @EnvironmentObject private var themeManager: ThemeManager
@@ -32,13 +32,14 @@ struct PaperMetadataEditorSheet: View {
     @State private var enrichQuery: String = ""
     @State private var isSaving = false
     @State private var isEnriching = false
+    @State private var enrichment: Task<Void, Never>?
     @State private var feedbackMessage: String?
     @State private var validationError: String?
 
     init(
         item: PaperLibraryItem,
-        onSave: @escaping (String, [String], Int?, String?, String?, String?, [String], PaperReadingStatus) async -> Bool,
-        onEnrich: @escaping (String?) async -> Paper?
+        onSave: @escaping (String, [String], Int?, String?, String?, String?, [String], PaperReadingStatus) async throws -> Void,
+        onEnrich: @escaping (Paper, String?) async throws -> Paper
     ) {
         self.item = item
         self.onSave = onSave
@@ -99,12 +100,22 @@ struct PaperMetadataEditorSheet: View {
                 }
 
                 Button {
-                    Task {
-                        isEnriching = true
+                    let draft = draftPaper()
+                    let query = enrichQuery
+                    validationError = nil
+                    feedbackMessage = nil
+                    isEnriching = true
+                    enrichment = Task {
                         defer { isEnriching = false }
-                        if let updated = await onEnrich(enrichQuery.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ? nil : enrichQuery) {
+                        do {
+                            let updated = try await onEnrich(draft, query)
+                            try Task.checkCancellation()
                             applyPaper(updated)
-                            feedbackMessage = "已在线补全题录信息"
+                            feedbackMessage = "已填入补全结果，尚未保存"
+                        } catch is CancellationError {
+                            return
+                        } catch {
+                            if !Task.isCancelled { validationError = error.localizedDescription }
                         }
                     }
                 } label: {
@@ -115,8 +126,8 @@ struct PaperMetadataEditorSheet: View {
                     }
                 }
                 .buttonStyle(PaperGlassButtonStyle(.secondary, compact: true))
-                .disabled(isEnriching)
             }
+            .disabled(isEnriching || isSaving)
 
             PaperCard(tokens: tokens, padding: PaperSpacing.md) {
                 VStack(alignment: .leading, spacing: 0) {
@@ -183,13 +194,15 @@ struct PaperMetadataEditorSheet: View {
                 }
             }
 
+            .disabled(isEnriching || isSaving)
+
             if let validationError {
                 Text(validationError)
                     .font(.caption)
                     .foregroundStyle(tokens.danger)
             }
 
-            if let feedbackMessage {
+            if let feedbackMessage, validationError == nil {
                 Text(feedbackMessage)
                     .font(.caption)
                     .foregroundStyle(tokens.success)
@@ -197,9 +210,10 @@ struct PaperMetadataEditorSheet: View {
 
             HStack(spacing: PaperSpacing.sm) {
                 Spacer()
-                Button("取消") { dismiss() }
+                Button("取消") { enrichment?.cancel(); dismiss() }
                     .buttonStyle(PaperGlassButtonStyle(.secondary))
                     .keyboardShortcut(.cancelAction)
+                    .disabled(isSaving)
 
                 Button {
                     let trimmedYear = yearText.trimmingCharacters(in: .whitespacesAndNewlines)
@@ -214,13 +228,16 @@ struct PaperMetadataEditorSheet: View {
                     }
                     validationError = nil
 
+                    isSaving = true
                     Task {
-                        isSaving = true
                         defer { isSaving = false }
                         let authors = splitList(authorsText)
                         let tags = splitList(tagsText)
-                        if await onSave(title, authors, year, venue, doi, abstractText, tags, readingStatus) {
+                        do {
+                            try await onSave(title, authors, year, venue, doi, abstractText, tags, readingStatus)
                             dismiss()
+                        } catch {
+                            validationError = error.localizedDescription
                         }
                     }
                 } label: {
@@ -231,12 +248,14 @@ struct PaperMetadataEditorSheet: View {
                     }
                 }
                 .buttonStyle(PaperGlassButtonStyle(.primary))
-                .disabled(isSaving || title.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
+                .disabled(isSaving || isEnriching || title.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
             }
         }
         .padding(22)
         .frame(width: 580)
         .background(tokens.backgroundPrimary)
+        .interactiveDismissDisabled(isSaving)
+        .onDisappear { enrichment?.cancel() }
     }
 
     private func splitList(_ raw: String) -> [String] {

@@ -41,10 +41,10 @@ final class ProjectDetailViewModel: ObservableObject {
     @Published private(set) var actionNoticeMessage: String?
 
     // MARK: - 项目多篇对话
-    @Published var isChatDrawerVisible = false
+    @Published var isChatDrawerVisible = true
     @Published private(set) var chatSession: ChatSession?
     @Published private var conversation = ChatTurnState()
-    private var drafts: [String: String] = [:]
+    private var drafts: [String: ChatDraft] = [:]
     var chatMessages: [ChatMessage] { conversation.messages }
     var isSending: Bool { conversation.isSending }
     var isStopping: Bool { conversation.isStopping }
@@ -52,7 +52,11 @@ final class ProjectDetailViewModel: ObservableObject {
     var activeToolSteps: [AgentToolStep] { conversation.steps }
     @Published private(set) var chatSessions: [ChatSession] = []
     @Published var isShowingSessionList = false
-    @Published var chatInput = ""
+    @Published var draft = ChatDraft(text: "")
+    var chatInput: String {
+        get { draft.text }
+        set { draft.text = newValue }
+    }
     @Published private(set) var isChangingChat = false
     @Published private(set) var agentToolsSummary: AgentToolsSummary = .empty
     private var previouslyOfferedTools: Set<String> = []
@@ -97,9 +101,11 @@ final class ProjectDetailViewModel: ObservableObject {
     private let loadChatPreferencesUseCase: LoadChatPreferencesUseCase?
     private let saveChatPreferencesUseCase: SaveChatPreferencesUseCase?
     private let loadAgentToolsStatusUseCase: LoadAgentToolsStatusUseCase?
+    let chatImageAttachmentUseCase: ChatImageAttachmentUseCase?
 
     private var warmIndexTask: Task<Void, Never>?
     private var warmIndexToken: UUID?
+    private var sourceRefreshToken = UUID()
     private var addPaperCandidatesRequestToken = UUID()
     private var sendTask: Task<Void, Never>?
     private var saveConfigurationTask: Task<Void, Never>?
@@ -112,6 +118,7 @@ final class ProjectDetailViewModel: ObservableObject {
     private var noteSaveTask: Task<Void, Never>?
     private let noteSaves = NoteSaveQueue()
     @Published private(set) var hasLoadedNote = false
+    @Published private(set) var isLoadingNote = false
     private var hasUnsavedNoteChanges = false
 
     init(
@@ -147,7 +154,8 @@ final class ProjectDetailViewModel: ObservableObject {
         exportLibraryUseCase: ExportLibraryUseCase? = nil,
         loadChatPreferencesUseCase: LoadChatPreferencesUseCase? = nil,
         saveChatPreferencesUseCase: SaveChatPreferencesUseCase? = nil,
-        loadAgentToolsStatusUseCase: LoadAgentToolsStatusUseCase? = nil
+        loadAgentToolsStatusUseCase: LoadAgentToolsStatusUseCase? = nil,
+        chatImageAttachmentUseCase: ChatImageAttachmentUseCase? = nil
     ) {
         self.projectID = projectID
         self.loadProjectDetailUseCase = loadProjectDetailUseCase
@@ -182,6 +190,7 @@ final class ProjectDetailViewModel: ObservableObject {
         self.loadChatPreferencesUseCase = loadChatPreferencesUseCase
         self.saveChatPreferencesUseCase = saveChatPreferencesUseCase
         self.loadAgentToolsStatusUseCase = loadAgentToolsStatusUseCase
+        self.chatImageAttachmentUseCase = chatImageAttachmentUseCase
     }
 
     deinit {
@@ -290,22 +299,39 @@ final class ProjectDetailViewModel: ObservableObject {
         defer { isLoading = false }
         do {
             try await reloadProjectMetadata()
-            if !hasLoadedNote {
-                let note = try await loadProjectNoteUseCase.execute(projectID: projectID)
-                try Task.checkCancellation()
-                if !hasLoadedNote && !hasUnsavedNoteChanges {
-                    noteContent = note.content
-                    noteStatusMessage = nil
-                    noteLoadRequest = NoteLoadRequest(markdown: note.content)
-                }
-                hasLoadedNote = true
-            }
+            try Task.checkCancellation()
+            await loadNoteIfNeeded()
+            try Task.checkCancellation()
             await refreshSourceIndexStatusesReportingError()
+            try Task.checkCancellation()
             await reloadProjectChatIfAvailable()
         } catch is CancellationError {
             return
         } catch {
             errorMessage = error.localizedDescription
+        }
+    }
+
+    func loadNoteIfNeeded() async {
+        guard project != nil, !hasLoadedNote, !isLoadingNote, !isDeletingProject else { return }
+        isLoadingNote = true
+        defer { isLoadingNote = false }
+        do {
+            let note = try await loadProjectNoteUseCase.execute(projectID: projectID)
+            try Task.checkCancellation()
+            guard !hasUnsavedNoteChanges, !isDeletingProject else { return }
+            if note.note == nil {
+                let scope = NoteEditorScope.project(projectID)
+                scope.remember(scope.mode(for: ""))
+            }
+            noteContent = note.content
+            noteStatusMessage = nil
+            noteLoadRequest = NoteLoadRequest(markdown: note.content)
+            hasLoadedNote = true
+        } catch is CancellationError {
+            return
+        } catch {
+            errorMessage = "项目笔记读取失败：\(error.localizedDescription)"
         }
     }
 
@@ -359,6 +385,7 @@ final class ProjectDetailViewModel: ObservableObject {
         await sendTask?.value
         do {
             try await deleteProjectUseCase.execute(projectID: projectID)
+            NoteEditorScope.project(projectID).forget()
             NotificationCenter.default.post(name: .paperReaderProjectsDidChange, object: nil)
             return true
         } catch {
@@ -369,10 +396,10 @@ final class ProjectDetailViewModel: ObservableObject {
 
     private func reloadProjectMetadata() async throws {
         let detail = try await loadProjectDetailUseCase.execute(projectID: projectID)
+        try Task.checkCancellation()
         project = detail.project
         projectPapers = detail.papers
         projectPaperRefs = detail.paperRefs
-        try await refreshAddPaperSources()
     }
 
     func addSelectedPaper() async {
@@ -398,6 +425,8 @@ final class ProjectDetailViewModel: ObservableObject {
     }
 
     func resetAddPaperPickerState() {
+        addPaperCandidatesRequestToken = UUID()
+        isLoadingAddPaperCandidates = false
         paperSearchText = ""
         selectedPaperIDsToAdd = []
     }
@@ -410,7 +439,9 @@ final class ProjectDetailViewModel: ObservableObject {
         isAddingPapers = true
         defer { isAddingPapers = false }
         let existingIDs = Set(projectPapers.map(\.id))
-        let toAdd = Array(selectedPaperIDsToAdd.subtracting(existingIDs))
+        var remaining = selectedPaperIDsToAdd.subtracting(existingIDs)
+        let ordered = (addPaperCandidates + allPapers).compactMap { remaining.remove($0.id) }
+        let toAdd = ordered + remaining.sorted()
         guard !toAdd.isEmpty else {
             selectedPaperIDsToAdd = []
             return true
@@ -433,6 +464,7 @@ final class ProjectDetailViewModel: ObservableObject {
     }
 
     func prepareAddPaperPicker() async {
+        addPaperCandidates = []
         let token = UUID()
         addPaperCandidatesRequestToken = token
         isLoadingAddPaperCandidates = true
@@ -457,6 +489,7 @@ final class ProjectDetailViewModel: ObservableObject {
             return
         }
         selectedAddPaperFolderID = folderID
+        addPaperCandidates = []
         let token = UUID()
         addPaperCandidatesRequestToken = token
         isLoadingAddPaperCandidates = true
@@ -659,10 +692,10 @@ final class ProjectDetailViewModel: ObservableObject {
 
     private func applyChat(_ loaded: LoadedChat) {
         if let previous = chatSession?.id, previous != loaded.session.id {
-            drafts[previous] = chatInput.isEmpty ? nil : chatInput
-            chatInput = drafts.removeValue(forKey: loaded.session.id) ?? ""
-        } else if let draft = drafts.removeValue(forKey: loaded.session.id) {
-            chatInput = draft
+            drafts[previous] = draft.isEmpty ? nil : draft
+            draft = drafts.removeValue(forKey: loaded.session.id) ?? ChatDraft(text: "")
+        } else if let saved = drafts.removeValue(forKey: loaded.session.id) {
+            draft = saved
         }
         chatSession = loaded.session
         conversation = ChatTurnState(messages: loaded.messages)
@@ -942,7 +975,7 @@ final class ProjectDetailViewModel: ObservableObject {
             if chatSession?.id == sessionID {
                 chatSession = nil
                 conversation = ChatTurnState()
-                chatInput = ""
+                draft = ChatDraft(text: "")
                 await loadProjectChat()
             }
         } catch {
@@ -950,16 +983,21 @@ final class ProjectDetailViewModel: ObservableObject {
         }
     }
 
-    func sendProjectChatMessage() {
+    func sendProjectChatMessage(reading: ProjectTurnContext = ProjectTurnContext()) {
         guard !isSending, !isChangingChat, !isDeletingProject else { return }
         let trimmed = chatInput.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !trimmed.isEmpty else { return }
+        guard !trimmed.isEmpty || !draft.images.isEmpty || !draft.references.isEmpty else { return }
         guard let chatSession else {
             errorMessage = "项目对话尚未就绪，请稍后重试。"
             return
         }
+        let turn = ProjectTurnContext(
+            scope: draft.scope, current: reading.current, comparison: reading.comparison, previous: reading.previous
+        )
         let message = ChatMessage(
-            id: UUID().uuidString, sessionID: chatSession.id, role: .user, content: trimmed, createdAt: Date()
+            id: UUID().uuidString, sessionID: chatSession.id, role: .user,
+            content: trimmed.isEmpty ? "请结合所附材料解释关键信息。" : trimmed,
+            contextRefs: draft.references, attachments: draft.images, projectTurn: turn, createdAt: Date()
         )
         startProjectStreamingSend(ChatTurn(user: message, prior: chatMessages))
     }
@@ -976,7 +1014,9 @@ final class ProjectDetailViewModel: ObservableObject {
     }
 
     @discardableResult
-    func saveProjectChatMessageToNote(_ content: String, liveNoteContent: String? = nil) async -> Bool {
+    func saveProjectChatMessageToNote(
+        _ content: String, liveNoteContent: String? = nil, question: String? = nil
+    ) async -> Bool {
         let trimmed = content.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !trimmed.isEmpty else { return false }
         guard hasLoadedNote else {
@@ -985,7 +1025,8 @@ final class ProjectDetailViewModel: ObservableObject {
         }
         let baseContent = liveNoteContent ?? noteContent
         let sep = baseContent.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ? "" : "\n\n"
-        let updatedContent = baseContent + "\(sep)### 项目 AI 对话摘录\n\n\(trimmed)"
+        let heading = question.flatMap { ChatSessionTitlePolicy.sanitize($0, maxDisplayWidth: 76) } ?? "项目 AI 对话摘录"
+        let updatedContent = baseContent + "\(sep)### \(heading)\n\n\(trimmed)"
         noteContent = updatedContent
         noteLoadRequest = NoteLoadRequest(markdown: updatedContent)
         hasUnsavedNoteChanges = true
@@ -1084,7 +1125,7 @@ final class ProjectDetailViewModel: ObservableObject {
             return
         }
         guard conversation.begin(turn, sessionID: session.id) else { return }
-        if turn.replaced.isEmpty { chatInput = "" }
+        if turn.replaced.isEmpty { draft = ChatDraft(text: "") }
         session.modelProfileID = selectedModelProfileID
         session.thinkingEnabled = true
         session.thinkingEffort = thinkingEffort
@@ -1095,18 +1136,26 @@ final class ProjectDetailViewModel: ObservableObject {
             updateModelProfileID: selectedModelProfileID != nil, thinkingEffort: thinkingEffort
         )
         sendTask = turn.send(
-            using: sendChatMessageUseCase, session: session, currentPage: 0,
-            attachmentID: nil, allowToolCalls: allowToolCalls,
+            using: sendChatMessageUseCase, session: session,
+            currentPage: turn.user.projectTurn?.current?.pageIndex ?? 0,
+            attachmentID: turn.user.projectTurn?.current?.attachmentID, allowToolCalls: allowToolCalls,
             previouslyOfferedTools: previouslyOfferedTools,
+            prepare: { [weak self] in
+                guard let self else { throw CancellationError() }
+                if turn.user.projectTurn?.scope != .selectionsOnly, !self.hasExcludedSources,
+                   self.hasUnsavedNoteChanges, !(await self.flushNoteSave()) {
+                    throw AppError.validation("未能保存最新的项目笔记，问题已退回输入框。")
+                }
+            },
             receive: { [weak self] event in
                 guard let self, self.chatSession?.id == turn.user.sessionID else { return }
                 self.conversation.receive(event, for: turn)
             },
             finish: { [weak self] error in
                 guard let self, self.conversation.isCurrent(turn) else { return }
-                var draft = ChatDraft(text: self.chatInput)
+                var draft = self.draft
                 self.conversation.finish(turn, draft: &draft)
-                self.chatInput = draft.text
+                self.draft = draft
                 self.sendTask = nil
                 if let error { self.errorMessage = error }
                 if let currentSession = self.chatSession, currentSession.id == turn.user.sessionID {
@@ -1168,6 +1217,7 @@ final class ProjectDetailViewModel: ObservableObject {
 
     @discardableResult
     func saveNote(overrideContent: String? = nil) async -> Bool {
+        guard hasLoadedNote, !isDeletingProject else { return false }
         noteSaveTask?.cancel()
         noteSaveTask = nil
         if let overrideContent {
@@ -1195,6 +1245,7 @@ final class ProjectDetailViewModel: ObservableObject {
 
     /// 延迟自动保存笔记（防抖 1 秒）
     func scheduleNoteSave() {
+        guard hasLoadedNote, !isDeletingProject else { return }
         hasUnsavedNoteChanges = true
         noteStatusMessage = "未保存"
         noteSaveTask?.cancel()
@@ -1225,8 +1276,16 @@ final class ProjectDetailViewModel: ObservableObject {
         return await saveNote() && !hasUnsavedNoteChanges
     }
 
+    func refreshWorkspaceSources() async {
+        await refreshSourceIndexStatusesReportingError()
+    }
+
     private func refreshSourceIndexStatuses() async throws {
+        let token = UUID()
+        sourceRefreshToken = token
         let statuses = try await listProjectSourceIndexStatusUseCase.execute(projectID: projectID)
+        try Task.checkCancellation()
+        guard token == sourceRefreshToken else { return }
         sourceIndexStatusesByPaperID = Dictionary(grouping: statuses, by: { $0.paper.id })
     }
 

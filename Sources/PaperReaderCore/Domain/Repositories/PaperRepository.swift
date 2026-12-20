@@ -1,5 +1,10 @@
 import Foundation
 
+public protocol PaperReadingTimeRepository: Sendable {
+    /// 原子累加并返回最新总时长。论文已被删除时返回 nil。
+    func addReadingTime(paperID: String, seconds: TimeInterval) async throws -> TimeInterval?
+}
+
 public protocol PaperRepository: Sendable {
     func insert(_ paper: Paper) async throws
     func update(_ paper: Paper) async throws

@@ -97,15 +97,26 @@ public struct ConfigurableTextEmbeddingProvider: TextEmbeddingProvider {
             let trimmedModel = settings.modelName.trimmingCharacters(in: .whitespacesAndNewlines)
             let effectiveModel = trimmedModel.isEmpty ? settings.providerKind.defaultModelName : trimmedModel
             let dimSuffix = settings.dimensions.map { "-d\($0)" } ?? ""
+            let origin = ServiceEndpoint.identifier(settings.baseURL, fallback: settings.providerKind.defaultBaseURL)
+            let serverSuffix = ServiceEndpoint.matches(settings.baseURL, nil, fallback: settings.providerKind.defaultBaseURL)
+                ? "" : origin.map { "-\($0)" } ?? ""
             return TextEmbeddingIdentity(
                 providerID: settings.providerKind.rawValue,
                 modelID: effectiveModel,
-                version: "v1\(dimSuffix)"
+                version: "v1\(dimSuffix)\(serverSuffix)"
             )
         }
     }
 
     public func testConnection(settings: EmbeddingSettings, apiKeyOverride: String?) async throws -> Int {
+        var settings = settings
+        if let ref = settings.apiKeyRef, ref != LoadEmbeddingSettingsUseCase.accountSlot(for: settings.providerKind, baseURL: settings.baseURL) {
+            let stored = try await settingsRepository.load()
+            if stored.apiKeyRef != ref || stored.providerKind != settings.providerKind ||
+                !ServiceEndpoint.matches(stored.baseURL, settings.baseURL, fallback: settings.providerKind.defaultBaseURL) {
+                settings.apiKeyRef = nil
+            }
+        }
         let testTexts = ["PaperReader embedding connectivity probe."]
         let result: [TextEmbedding]
         switch settings.providerKind {
@@ -131,8 +142,7 @@ public struct ConfigurableTextEmbeddingProvider: TextEmbeddingProvider {
            !secret.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
             return secret
         }
-        let base = settings.baseURL?.lowercased() ?? ""
-        if base.contains("127.0.0.1") || base.contains("localhost") || base.contains("::1") {
+        if LLMProviderKind.isLocalHostURL(settings.baseURL) {
             return ""
         }
         throw AppError.validation("未配置向量模型 API Key。")
